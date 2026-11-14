@@ -1,3 +1,4 @@
+# Maintainer: Ivan Delgado
 pkgname=omaneon
 pkgver=0.1.0
 pkgrel=1
@@ -11,9 +12,12 @@ install=omaneon.install
 makedepends=('gcc' 'make')
 source=()
 sha256sums=()
+# The recipe builds the checkout it lives in, so paths resolve from this file, not from
+# where makepkg was started.
+_repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
 build() {
-  cd "$startdir/.."
+  cd "$_repo"
   mkdir -p build
   cd build
   # System libraries need no embedded search path in a distribution package.
@@ -24,9 +28,9 @@ build() {
 }
 
 package() {
-  cd "$startdir/.."
+  cd "$_repo"
   install -Dm755 build/omaneon "$pkgdir/usr/bin/omaneon"
-  install -Dm644 "$startdir/omaneon.service" "$pkgdir/usr/lib/systemd/user/omaneon.service"
+  install -Dm644 "$_repo/pkgbuild/omaneon.service" "$pkgdir/usr/lib/systemd/user/omaneon.service"
   # Copy whole trees so future shaders, assets and plugin support files ship too.
   install -d "$pkgdir/usr/share/omaneon"
   cp -a effects plugins "$pkgdir/usr/share/omaneon/"
@@ -36,9 +40,9 @@ package() {
     install -Dm644 "$doc" "$pkgdir/usr/share/doc/omaneon/${doc##*/}"
   done
   install -Dm644 THIRD_PARTY_LICENSES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES.md"
-  install -Dm644 "$startdir/60-omaneon.rules" "$pkgdir/usr/lib/udev/rules.d/60-omaneon.rules"
-  install -Dm644 "$startdir/omaneon-i2c.conf" "$pkgdir/usr/lib/modules-load.d/omaneon.conf"
+  install -Dm644 "$_repo/pkgbuild/60-omaneon.rules" "$pkgdir/usr/lib/udev/rules.d/60-omaneon.rules"
+  install -Dm644 "$_repo/pkgbuild/omaneon-i2c.conf" "$pkgdir/usr/lib/modules-load.d/omaneon.conf"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 "$startdir/omaneon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omaneon.svg"
-  install -Dm644 "$startdir/omaneon.desktop" "$pkgdir/usr/share/applications/omaneon.desktop"
+  install -Dm644 "$_repo/pkgbuild/omaneon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omaneon.svg"
+  install -Dm644 "$_repo/pkgbuild/omaneon.desktop" "$pkgdir/usr/share/applications/omaneon.desktop"
 }
