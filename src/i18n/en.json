@@ -1,1 +1,8 @@
-{}
+{
+  "Omaneon": "Omaneon",
+  "Daemon is running": "Daemon is running",
+  "Daemon is not running": "Daemon is not running",
+  "Version: %1\nPID: %2\nUptime: %3 seconds": "Version: %1\nPID: %2\nUptime: %3 seconds",
+  "Start the daemon with:\nsystemctl --user start omaneon": "Start the daemon with:\nsystemctl --user start omaneon",
+  "? — Show shortcuts\nQ — Quit": "? — Show shortcuts\nQ — Quit"
+}

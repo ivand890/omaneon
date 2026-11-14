@@ -1,9 +1,9 @@
-QT += core gui quick quickcontrols2 testlib dbus
+QT += network core gui quick quickcontrols2 testlib dbus
 CONFIG += c++17 testcase
 TARGET = omaneon_tests
 TEMPLATE = app
 
 INCLUDEPATH += ../src
 
-HEADERS += ../src/backend.h ../src/theme.h ../src/translator.h
-SOURCES += omaneon_tests.cpp ../src/backend.cpp ../src/theme.cpp ../src/translator.cpp
+HEADERS += ../src/cli.h ../src/daemon.h ../src/daemonclient.h ../src/theme.h ../src/translator.h
+SOURCES += omaneon_tests.cpp ../src/cli.cpp ../src/daemon.cpp ../src/daemonclient.cpp ../src/theme.cpp ../src/translator.cpp

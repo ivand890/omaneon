@@ -2,7 +2,7 @@
 
 ## MVP
 
-1. **Daemon skeleton.** `omaneon daemon`, the local socket, `omaneon status`,
+1. **Daemon skeleton (done).** `omaneon daemon`, the local socket, `omaneon status`,
    the systemd user unit.
 2. **Plugin host.** `docs/PLUGIN-API.md`, the JS host, a virtual device plugin
    used by tests, hidraw/libusb/i2c access with udev rules.
