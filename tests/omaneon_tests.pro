@@ -61,3 +61,7 @@ SOURCES += installation_tests.cpp
 
 HEADERS += ../src/outputcorrection.h
 SOURCES += ../src/outputcorrection.cpp
+
+HEADERS += ../src/displaytext.h
+SOURCES += ../src/displaytext.cpp
+SOURCES += i18n_tests.cpp

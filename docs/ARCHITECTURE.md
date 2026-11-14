@@ -406,3 +406,23 @@ No device or bus transaction is performed, including when the daemon is absent.
 Warnings and problems both yield exit 1; all-ok results yield exit 0. The GUI's
 Start daemon action runs an injectable QProcess command, defaulting to
 `systemctl --user start omaneon`, without blocking its event loop.
+
+## Translation of plugin and effect strings
+
+The window translates daemon metadata at display time with `Translator::dynamic`,
+using exact English source keys and falling back to the source. QML bindings read
+`translator.language` to track language changes. Combo boxes retain their original
+values on the wire. The daemon does not select the window's language.
+
+`DisplayText::error` conservatively splits the existing PluginHost diagnostic
+`file:line: Error: message` (one line, decimal line number) into file, line and
+message. The window translates the message as a whole and composes its own
+translated device/effect wrapper and location. Other diagnostics remain opaque.
+The existing error string remains the CLI and compatibility representation;
+separate error kind, message, file and line snapshot fields would remove this
+format dependency in a future protocol revision.
+
+The catalog test loads plugin/effect metadata through their normal probe/discovery
+paths without opening hardware. Fixed throws are extracted with the documented
+`throw\s+new\s+Error\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)`
+regular expression. Computed messages fall back to their original source text.

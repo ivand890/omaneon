@@ -46,8 +46,9 @@ public:
     void setPreviewEnabled(bool enabled);
     Q_INVOKABLE void setPlacement(const QString &id, const QVariantMap &placement, bool commit = true);
     Q_INVOKABLE void resetPlacement(const QString &id = {});
-    Q_INVOKABLE void beginLayoutDrag() { m_dragging = true; }
+    Q_INVOKABLE void beginLayoutDrag();
     Q_INVOKABLE void endLayoutDrag();
+    Q_INVOKABLE void cancelLayoutDrag();
     Q_INVOKABLE void selectEffect(const QString &id);
     Q_INVOKABLE void setParameter(const QString &device, const QString &property, const QVariant &value);
     void connectToDaemon();
@@ -85,6 +86,7 @@ private:
     quint64 m_layoutRevision = 0;
     int m_layoutPending = 0;
     bool m_dragging = false;
+    QVariantMap m_dragOrigin;
     QTimer m_previewTimer;
     QTimer m_editTimer;
     bool m_previewPending = false;

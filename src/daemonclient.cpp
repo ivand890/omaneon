@@ -2,6 +2,7 @@
 #include "daemon.h"
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <algorithm>
 
 DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     : QObject(parent), m_path(socketPath)
@@ -32,6 +33,7 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     connect(&m_socket, &QLocalSocket::connected, this, &DaemonClient::changed);
     connect(&m_socket, &QLocalSocket::readyRead, this, &DaemonClient::readReplies);
     connect(&m_socket, &QLocalSocket::disconnected, this, [this] {
+        cancelLayoutDrag();
         m_buffer.clear();
         m_status = {};
         m_devices.clear();
@@ -51,7 +53,10 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     });
     connect(&m_retry, &QTimer::timeout, this, [this] {
         connectToDaemon();
-        if (connected() && m_pending.isEmpty()) {
+        // Preview requests run at the monitoring cadence and must not starve state polling.
+        const bool statePending = std::any_of(m_pending.cbegin(), m_pending.cend(),
+            [](const Pending &pending) { return pending.method != "canvas.get"; });
+        if (connected() && !statePending) {
             refresh();
         }
     });
@@ -313,7 +318,7 @@ void DaemonClient::setPlacement(const QString &id, const QVariantMap &placement,
     emit changed();
     if (commit) {
         sendPlacements();
-    } else if (!m_layoutTimer.isActive()) {
+    } else if (!m_dragging && !m_layoutTimer.isActive()) {
         m_layoutTimer.start();
     }
 }
@@ -334,10 +339,37 @@ void DaemonClient::sendPlacements()
     }
 }
 
+void DaemonClient::beginLayoutDrag()
+{
+    if (!m_dragging) {
+        sendPlacements();
+        m_dragOrigin = m_layout;
+        m_dragging = true;
+    }
+}
+
+void DaemonClient::cancelLayoutDrag()
+{
+    if (!m_dragging) {
+        return;
+    }
+    m_dragging = false;
+    m_layoutTimer.stop();
+    m_layoutEdits.clear();
+    m_layout = m_dragOrigin;
+    m_dragOrigin.clear();
+    ++m_layoutRevision;
+    emit changed();
+    if (connected()) {
+        refresh();
+    }
+}
+
 void DaemonClient::endLayoutDrag()
 {
     sendPlacements();
     m_dragging = false;
+    m_dragOrigin.clear();
 }
 
 void DaemonClient::resetPlacement(const QString &id)
