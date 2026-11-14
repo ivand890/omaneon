@@ -291,6 +291,23 @@ ApplicationWindow {
                             Label { text: qsTr("Output"); font.pixelSize: 20 }
                             OutputControls { }
                             Button {
+                                id: whiteBalanceToggle
+                                objectName: "whiteBalanceToggle"
+                                text: qsTr("White balance") + (checked ? " ▾" : " ▸")
+                                checkable: true
+                                checked: false
+                                Accessible.expanded: checked
+                            }
+                            ColumnLayout {
+                                visible: whiteBalanceToggle.checked
+                                Layout.fillWidth: true
+                                OutputControls { whiteBalance: true }
+                                Button {
+                                    text: qsTr("Reset white balance")
+                                    onClicked: daemonClient.resetWhiteBalance()
+                                }
+                            }
+                            Button {
                                 text: qsTr("Reset output defaults")
                                 onClicked: daemonClient.resetOutput()
                             }
@@ -348,7 +365,6 @@ ApplicationWindow {
                                         text: modelData.error
                                         color: "#ff9999"
                                     }
-                                    OutputControls { deviceId: deviceFrame.modelData.id }
                                     ColumnLayout {
                                         Repeater {
                                             model: deviceFrame.modelData.parameters.length
@@ -358,6 +374,45 @@ ApplicationWindow {
                                                 deviceId: deviceFrame.modelData.id
                                                 Layout.preferredWidth: 240
                                             }
+                                        }
+                                    }
+                                    Button {
+                                        id: advancedToggle
+                                        objectName: "advanced-" + deviceFrame.modelData.id
+                                        text: qsTr("Advanced") + (checked ? " ▾" : " ▸")
+                                        checkable: true
+                                        checked: false
+                                        Accessible.expanded: checked
+                                        RowLayout {
+                                            anchors.right: parent.right
+                                            anchors.rightMargin: 8
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            Rectangle {
+                                                width: 6
+                                                height: 6
+                                                radius: 3
+                                                color: theme.accent
+                                                visible: Object.keys((daemonClient.output.devices ?? {})[
+                                                    deviceFrame.modelData.id] ?? {}).length > 0
+                                                Accessible.name: qsTr("Customized output")
+                                            }
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        visible: advancedToggle.checked
+                                        Layout.fillWidth: true
+                                        Label {
+                                            text: qsTr("Match this device to the others: lower the channel that looks "
+                                                + "too strong.")
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.Wrap
+                                            font.pixelSize: 12
+                                        }
+                                        OutputControls { deviceId: deviceFrame.modelData.id }
+                                        Label { text: qsTr("White balance"); font.bold: true }
+                                        OutputControls {
+                                            deviceId: deviceFrame.modelData.id
+                                            whiteBalance: true
                                         }
                                     }
                                 }

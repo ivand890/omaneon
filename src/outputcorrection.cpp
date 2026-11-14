@@ -3,7 +3,8 @@
 
 QJsonObject OutputCorrection::defaults()
 {
-    return {{"gamma", 2.2}, {"saturation", 1.0}, {"brightness", 1.0}};
+    return {{"gamma", 2.2}, {"saturation", 1.0}, {"brightness", 1.0},
+            {"red", 1.0}, {"green", 1.0}, {"blue", 1.0}};
 }
 
 bool OutputCorrection::valid(const QString &key, const QJsonValue &value)
@@ -18,7 +19,8 @@ bool OutputCorrection::valid(const QString &key, const QJsonValue &value)
     if (key == "saturation") {
         return number >= 0 && number <= 2;
     }
-    return key == "brightness" && number >= 0 && number <= 1;
+    return (key == "brightness" || key == "red" || key == "green" || key == "blue")
+        && number >= 0 && number <= 1;
 }
 
 OutputCorrection::OutputCorrection()
@@ -37,12 +39,18 @@ void OutputCorrection::configure(const QJsonObject &values)
             m_gammaTable[i] = qRound(255 * std::pow(i / 255.0, gamma));
         }
     }
-    if (brightness != m_brightness) {
-        m_brightness = brightness;
-        for (int i = 0; i < 256; ++i) {
-            m_brightnessTable[i] = qRound(i * brightness);
+    const std::array<double, 3> gains{{values.value("red").toDouble(1),
+                                     values.value("green").toDouble(1),
+                                     values.value("blue").toDouble(1)}};
+    for (int channel = 0; channel < 3; ++channel) {
+        if (brightness != m_brightness || gains[channel] != m_gains[channel]) {
+            for (int i = 0; i < 256; ++i) {
+                m_outputTables[channel][i] = qRound(qRound(i * brightness) * gains[channel]);
+            }
         }
     }
+    m_brightness = brightness;
+    m_gains = gains;
 }
 
 QRgb OutputCorrection::apply(QRgb color) const
@@ -54,8 +62,8 @@ QRgb OutputCorrection::apply(QRgb color) const
             channel = qBound(0, qRound(luma + m_saturation * (channel - luma)), 255);
         }
     }
-    for (int &channel : channels) {
-        channel = m_brightnessTable[m_gammaTable[channel]];
+    for (int i = 0; i < 3; ++i) {
+        channels[i] = m_outputTables[i][m_gammaTable[channels[i]]];
     }
     return qRgb(channels[0], channels[1], channels[2]);
 }

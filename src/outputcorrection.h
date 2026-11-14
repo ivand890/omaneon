@@ -4,7 +4,7 @@
 #include <QJsonObject>
 #include <array>
 
-// Display-space chroma adjustment, followed by LED transfer and final intensity.
+// Display-space chroma adjustment, followed by LED transfer intensity and white balance.
 class OutputCorrection
 {
 public:
@@ -19,5 +19,6 @@ private:
     double m_saturation = 1;
     double m_brightness = -1;
     std::array<int, 256> m_gammaTable;
-    std::array<int, 256> m_brightnessTable;
+    std::array<double, 3> m_gains{{-1, -1, -1}};
+    std::array<std::array<int, 256>, 3> m_outputTables;
 };

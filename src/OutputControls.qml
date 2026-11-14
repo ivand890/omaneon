@@ -5,10 +5,15 @@ import QtQuick.Layouts
 ColumnLayout {
     id: root
     property string deviceId: ""
+    property bool whiteBalance: false
     readonly property var overrides: (daemonClient.output.devices ?? {})[deviceId] ?? {}
     Layout.fillWidth: true
     Repeater {
-        model: [
+        model: root.whiteBalance ? [
+            {key: "red", label: qsTr("Red"), min: 0, max: 1, fallback: 1},
+            {key: "green", label: qsTr("Green"), min: 0, max: 1, fallback: 1},
+            {key: "blue", label: qsTr("Blue"), min: 0, max: 1, fallback: 1}
+        ] : [
             {key: "brightness", label: qsTr("Brightness"), min: 0, max: 1, fallback: 1},
             {key: "gamma", label: qsTr("Gamma"), min: 1, max: 3, fallback: 2.2},
             {key: "saturation", label: qsTr("Saturation"), min: 0, max: 2, fallback: 1}
@@ -34,6 +39,7 @@ ColumnLayout {
                 }
             }
             Slider {
+                objectName: "output-" + root.deviceId + "-" + control.modelData.key
                 Layout.fillWidth: true
                 from: control.modelData.min
                 to: control.modelData.max

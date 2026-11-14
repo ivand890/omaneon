@@ -6,6 +6,9 @@
 DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     : QObject(parent), m_path(socketPath)
 {
+    m_outputTimer.setInterval(60);
+    m_outputTimer.setSingleShot(true);
+    connect(&m_outputTimer, &QTimer::timeout, this, &DaemonClient::sendOutputEdits);
     m_layoutTimer.setInterval(60);
     m_layoutTimer.setSingleShot(true);
     connect(&m_layoutTimer, &QTimer::timeout, this, &DaemonClient::sendPlacements);
@@ -387,21 +390,41 @@ void DaemonClient::startDaemon()
 void DaemonClient::setOutput(const QString &device, const QString &key, const QVariant &value)
 {
     const auto json = value.isValid() ? QJsonValue::fromVariant(value) : QJsonValue(QJsonValue::Null);
-    QJsonObject params{{key, json}};
-    if (!device.isEmpty()) {
-        params.insert("device", device);
+    m_outputEdits[device].insert(key, json);
+    if (!m_outputTimer.isActive()) {
+        m_outputTimer.start();
     }
-    request("output.set", params, [this](const QJsonObject &result, const QString &error) {
-        m_error = error;
-        if (error.isEmpty()) {
-            m_output = result.toVariantMap();
+}
+
+void DaemonClient::sendOutputEdits()
+{
+    const auto edits = m_outputEdits;
+    m_outputEdits.clear();
+    for (auto it = edits.begin(); it != edits.end(); ++it) {
+        auto params = it.value();
+        if (!it.key().isEmpty()) {
+            params.insert("device", it.key());
         }
-        emit changed();
-    });
+        request("output.set", params, [this](const QJsonObject &result, const QString &error) {
+            m_error = error;
+            if (error.isEmpty()) {
+                m_output = result.toVariantMap();
+            }
+            emit changed();
+        });
+    }
+}
+
+void DaemonClient::resetWhiteBalance()
+{
+    for (const auto &key : {"red", "green", "blue"}) {
+        setOutput({}, key, 1.0);
+    }
 }
 
 void DaemonClient::resetOutput()
 {
+    m_outputEdits.remove(QString());
     request("output.set", OutputCorrection::defaults(),
         [this](const QJsonObject &result, const QString &error) {
             m_error = error;

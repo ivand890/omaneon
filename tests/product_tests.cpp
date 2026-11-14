@@ -110,6 +110,66 @@ private slots:
         QCOMPARE(correction.apply(qRgb(255, 0, 0)), qRgb(6, 6, 6));
     }
 
+    void whiteBalanceMath()
+    {
+        OutputCorrection correction;
+        for (int i = 0; i < 256; ++i) {
+            correction.configure({{"gamma", 1}, {"red", 1}, {"green", 1}, {"blue", 1}});
+            QCOMPARE(correction.apply(qRgb(i, 255 - i, i)), qRgb(i, 255 - i, i));
+            correction.configure({{"gamma", 1}, {"brightness", .5},
+                                  {"red", .5}, {"green", .25}, {"blue", 0}});
+            QCOMPARE(correction.apply(qRgb(i, i, i)),
+                     qRgb(qRound(qRound(i * .5) * .5), qRound(qRound(i * .5) * .25), 0));
+        }
+        correction.configure({{"gamma", 2}, {"saturation", 0}, {"brightness", .5},
+                              {"red", .5}, {"green", .25}, {"blue", 1}});
+        // Saturation: 54; gamma: 11; brightness: 6; gains: 3, 2, 6.
+        QCOMPARE(correction.apply(qRgb(255, 0, 0)), qRgb(3, 2, 6));
+        correction.configure({{"gamma", 1}, {"brightness", .5},
+                              {"red", .5}, {"green", .5}, {"blue", .5}});
+        QCOMPARE(correction.apply(qRgb(1, 3, 5)), qRgb(1, 1, 2));
+        correction.configure({{"gamma", 1}});
+        QCOMPARE(correction.apply(qRgb(1, 3, 5)), qRgb(1, 3, 5));
+    }
+
+    void whiteBalanceValidation_data()
+    {
+        QTest::addColumn<QString>("key");
+        QTest::addColumn<QJsonValue>("value");
+        for (const auto &key : {"red", "green", "blue"}) {
+            const QList<QJsonValue> invalid{-0.01, 1.01, "0.5", true, QJsonValue::Null};
+            for (int i = 0; i < invalid.size(); ++i) {
+                QTest::newRow(qPrintable(QString("%1-%2").arg(key).arg(i))) << QString(key) << invalid[i];
+            }
+        }
+    }
+
+    void whiteBalanceValidation()
+    {
+        QFETCH(QString, key);
+        QFETCH(QJsonValue, value);
+        QTemporaryDir runtime("/tmp/omw.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QTRY_COMPARE(call(socket, "devices.list")["result"].toArray().size(), 1);
+        const QJsonValue before = call(socket, "output.get")["result"];
+        QCOMPARE(call(socket, "output.set", {{key, value}})["error"].toObject()["code"],
+                 QJsonValue("invalid_params"));
+        QCOMPARE(call(socket, "output.get")["result"], before);
+        if (!value.isNull()) {
+            QCOMPARE(call(socket, "output.set", {{"device", "virtual:0"}, {key, value}})
+                         ["error"].toObject()["code"], QJsonValue("invalid_params"));
+            QCOMPARE(call(socket, "output.get")["result"], before);
+        }
+    }
+
     void outputCli()
     {
         QCOMPARE(Cli::parse({"output"}).command, Cli::Command::Output);
@@ -123,12 +183,63 @@ private slots:
         QVERIFY(values.value("gamma").isNull());
         QCOMPARE(Cli::parse({"output", "gamma=2.2", "saturation=1.2", "brightness=0.8"}).command,
                  Cli::Command::Output);
-        for (const auto &args : QList<QStringList>{{"--device"}, {"--device", "--json"},
+        options = Cli::parse({"output", "--device", "virtual:0", "red=inherit", "green=0.5", "blue=0"});
+        QCOMPARE(options.command, Cli::Command::Output);
+        values = {};
+        QVERIFY(Cli::outputValues(options, &values, &error));
+        QCOMPARE(values, (QJsonObject{{"red", QJsonValue::Null}, {"green", .5}, {"blue", 0}}));
+        QCOMPARE(Cli::parse({"output", "red=1", "green=0.5", "blue=0"}).command, Cli::Command::Output);
+        auto output = OutputCorrection::defaults();
+        output.insert("devices", QJsonObject{{"virtual:0", QJsonObject{{"red", .5}}}});
+        QCOMPARE(Cli::humanOutput(output), QString(
+            "DEVICE\tBRIGHTNESS\tGAMMA\tSATURATION\tRED\tGREEN\tBLUE\n"
+            "Global\t1.00\t2.20\t1.00\t1.00\t1.00\t1.00\n"
+            "virtual:0\t-\t-\t-\t0.50\t-\t-\n"));
+        for (const auto &args : QList<QStringList>{{"red=-0.1"}, {"green=1.1"}, {"blue=no"},
+                 {"red=inherit"}, {"--device"}, {"--device", "--json"},
                  {"gamma=inherit"}, {"gamma=nan"}, {"gamma=0.9"}, {"gamma=3.1"},
                  {"saturation=-1"}, {"saturation=2.1"}, {"brightness=1.1"},
                  {"brightness=-0.1"}, {"other=1"}, {"gamma=2=3"}, {"--device", "x", "--device", "y"}}) {
             QCOMPARE(Cli::parse(QStringList{"output"} + args).command, Cli::Command::Error);
         }
+    }
+
+    void outputCliProcess()
+    {
+        QTemporaryDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/cli.XXXXXX");
+        QVERIFY(runtime.isValid());
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("omaneon/daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("omaneon/daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QTRY_COMPARE(call(socket, "devices.list")["result"].toArray().size(), 1);
+        QProcess process;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("XDG_RUNTIME_DIR", runtime.path());
+        process.setProcessEnvironment(environment);
+        const auto binary = QFINDTESTDATA("../build/omaneon");
+        const QString expected =
+            "DEVICE\tBRIGHTNESS\tGAMMA\tSATURATION\tRED\tGREEN\tBLUE\n"
+            "Global\t1.00\t2.20\t1.00\t1.00\t1.00\t1.00\n"
+            "virtual:0\t-\t-\t-\t0.50\t-\t-\n";
+        process.start(binary, {"output", "--device", "virtual:0", "red=0.5"});
+        QTRY_COMPARE(process.state(), QProcess::NotRunning);
+        QCOMPARE(process.exitCode(), 0);
+        QCOMPARE(QString::fromUtf8(process.readAllStandardOutput()), expected);
+        process.start(binary, {"output"});
+        QTRY_COMPARE(process.state(), QProcess::NotRunning);
+        QCOMPARE(process.exitCode(), 0);
+        QCOMPARE(QString::fromUtf8(process.readAllStandardOutput()), expected);
+        process.start(binary, {"output", "--json"});
+        QTRY_COMPARE(process.state(), QProcess::NotRunning);
+        QCOMPARE(process.exitCode(), 0);
+        QCOMPARE(QJsonDocument::fromJson(process.readAllStandardOutput()).object(),
+                 call(socket, "output.get")["result"].toObject());
     }
 
     void outputRoundTrip()
@@ -165,6 +276,18 @@ private slots:
                 && enumerator.packets("virtual:0").last().bytes == raw);
             QTRY_VERIFY(!enumerator.packets("virtual:1").isEmpty()
                 && enumerator.packets("virtual:1").last().bytes == corrected);
+            QVERIFY(!call(socket, "output.set", {{"red", .5}, {"green", .5}, {"blue", .5}})
+                         .contains("error"));
+            QVERIFY(!call(socket, "output.set", {{"device", "virtual:1"}, {"red", 1}, {"green", 0},
+                                                 {"blue", .25}}).contains("error"));
+            QByteArray balanced0(1, char(0xa5));
+            QByteArray balanced1(1, char(0xa5));
+            for (int i = 0; i < 4; ++i) {
+                balanced0.append(QByteArray::fromHex("3d517c"));
+                balanced1.append(QByteArray::fromHex("32003c"));
+            }
+            QTRY_COMPARE(enumerator.packets("virtual:0").last().bytes, balanced0);
+            QTRY_COMPARE(enumerator.packets("virtual:1").last().bytes, balanced1);
             const QJsonValue before = call(socket, "output.get").value("result");
             for (const auto &params : QList<QJsonObject>{ {}, {{"device", "virtual:0"}},
                      {{"device", 1}, {"gamma", 2}}, {{"device", "missing"}, {"gamma", 2}},
@@ -177,13 +300,15 @@ private slots:
                          QJsonValue("invalid_params"));
                 QCOMPARE(call(socket, "output.get")["result"], before);
             }
-            QVERIFY(!call(socket, "output.set", {{"device", "virtual:1"}, {"gamma", QJsonValue::Null}})
+            QVERIFY(!call(socket, "output.set", {{"device", "virtual:1"}, {"gamma", QJsonValue::Null},
+                {"red", QJsonValue::Null}, {"green", QJsonValue::Null}, {"blue", QJsonValue::Null}})
                          .contains("error"));
             QVERIFY(call(socket, "output.get")["result"].toObject()["devices"].toObject().isEmpty());
-            QTRY_COMPARE(enumerator.packets("virtual:1").last().bytes, raw);
+            QTRY_COMPARE(enumerator.packets("virtual:1").last().bytes, balanced0);
             QVERIFY(!call(socket, "output.set", {{"gamma", 2}, {"saturation", 1.2}, {"brightness", .8}})
                          .contains("error"));
-            QVERIFY(!call(socket, "output.set", {{"device", "virtual:0"}, {"brightness", .3}})
+            QVERIFY(!call(socket, "output.set", {{"device", "virtual:0"}, {"brightness", .3},
+                {"red", .8}, {"green", .7}, {"blue", .6}})
                          .contains("error"));
             saved = call(socket, "output.get")["result"].toObject();
         }
@@ -711,18 +836,19 @@ private slots:
         QTest::qWait(200);
         window->setHeight(1100);
         QTest::qWait(150);
-        std::function<QQuickItem *(QQuickItem *)> findToggle = [&](QQuickItem *item) -> QQuickItem * {
-            if (item->objectName() == "themeToggle") {
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
                 return item;
             }
             for (auto *child : item->childItems()) {
-                if (auto *found = findToggle(child)) {
+                if (auto *found = findItem(child, name)) {
                     return found;
                 }
             }
             return nullptr;
         };
-        auto *toggle = findToggle(window->contentItem());
+        auto *toggle = findItem(window->contentItem(), "themeToggle");
         QVERIFY(toggle);
         QVERIFY(toggle->property("checked").toBool());
         const auto togglePoint = toggle->mapToScene(QPointF(toggle->width() / 2, toggle->height() / 2));
@@ -735,6 +861,46 @@ private slots:
         QCOMPARE(window->grabWindow().pixelColor(35, 12), QColor("#0e0e10"));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-theme.png"));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-output.png"));
+        auto *advanced = findItem(window->contentItem(), "advanced-virtual:0");
+        auto *whiteBalance = findItem(window->contentItem(), "whiteBalanceToggle");
+        QVERIFY(advanced);
+        QVERIFY(whiteBalance);
+        QVERIFY(!advanced->property("checked").toBool());
+        QVERIFY(!whiteBalance->property("checked").toBool());
+        auto *saturation = findItem(window->contentItem(), "output--saturation");
+        QVERIFY(saturation);
+        QVERIFY(saturation->isVisible());
+        client.setOutput({}, "red", .8);
+        client.setOutput({}, "green", .7);
+        client.setOutput({}, "blue", .6);
+        QTRY_COMPARE(client.output().value("blue").toDouble(), .6);
+        client.resetWhiteBalance();
+        QTRY_COMPARE(client.output().value("red").toDouble(), 1.0);
+        QCOMPARE(client.output().value("green").toDouble(), 1.0);
+        QCOMPARE(client.output().value("blue").toDouble(), 1.0);
+        QCOMPARE(client.output().value("gamma").toDouble(), 2.2);
+        whiteBalance->setProperty("checked", true);
+        window->setHeight(1500);
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-output.png"));
+        whiteBalance->setProperty("checked", false);
+        advanced->setProperty("checked", true);
+        window->setHeight(1800);
+        client.setOutput("virtual:0", "red", .75);
+        QTRY_COMPARE(client.output().value("devices").toMap().value("virtual:0")
+                         .toMap().value("red").toDouble(), .75);
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-advanced.png"));
+        auto *redSlider = findItem(window->contentItem(), "output-virtual:0-red");
+        QVERIFY(redSlider);
+        QVERIFY(redSlider->isEnabled());
+        redSlider->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(client.output().value("devices").toMap().value("virtual:0")
+                         .toMap().value("red").toDouble(), .76);
+        client.setOutput("virtual:0", "red", QVariant());
+        QTRY_VERIFY(client.output().value("devices").toMap().isEmpty());
+        advanced->setProperty("checked", false);
         window->setHeight(800);
 
         client.selectEffect("rainbow");
