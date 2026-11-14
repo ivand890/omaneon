@@ -221,6 +221,8 @@ private slots:
         QLocalSocket socket;
         socket.connectToServer(runtime.filePath("daemon.sock"));
         QVERIFY(socket.waitForConnected());
+        // Compare theme colors directly, independently of LED output correction.
+        QVERIFY(!request(socket, "output.set", {{"gamma", 1.0}}).contains("error"));
         auto color = [&] {
             auto canvas = request(socket, "canvas.get")["result"].toObject();
             return QImage::fromData(QByteArray::fromBase64(canvas["data"].toString().toLatin1()))
@@ -518,6 +520,8 @@ Item {
         QLocalSocket socket;
         socket.connectToServer(runtime.filePath("daemon.sock"));
         QVERIFY(socket.waitForConnected());
+        // This test compares the effect sampler's raw bytes.
+        QVERIFY(!request(socket, "output.set", {{"gamma", 1.0}}).contains("error"));
         QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty());
         auto result = request(socket, "effect.set", {{"id", "gradient"}});
         QVERIFY2(!result.contains("error"), qPrintable(QJsonDocument(result).toJson()));

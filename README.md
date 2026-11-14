@@ -69,6 +69,7 @@ Alternatively reboot and reconnect devices to apply the new udev rules.
 | `omaneon effects [--json]` | List effects and rejected effects with errors |
 | `omaneon effect [id] [name=value ...] [--json]` | Read or select an effect and update its parameters |
 | `omaneon color [#rrggbb] [--json]` | Read or select the solid fill; quote hex colors in the shell |
+| `omaneon output [--device <id-prefix>] [gamma=value saturation=value brightness=value] [--json]` | Show or adjust LED correction; device values accept `inherit` |
 | `omaneon theme [--json]` | Read the active Omarchy palette |
 | `omaneon layout [id] [field=value ...] [--json]` | Read layout or set x, y, width, height, rotation |
 | `omaneon layout reset [id] [--json]` | Reset one placement or all remembered placements |
@@ -91,7 +92,7 @@ overridden by `OMANEON_CONFIG_DIR`.
 
 | File | Contents |
 |---|---|
-| `state.json` | Saved effect selection, per-effect values and device parameters |
+| `state.json` | Saved effect selection, per-effect values, device parameters and output correction |
 | `layout.json` | Remembered device positions, sizes and rotations |
 | `config.json` | Optional host configuration; `{"smbus":false}` disables SMBus |
 
@@ -112,6 +113,16 @@ chipset SMBus and RAM SPD buses are excluded. A plugin must positively identify 
 fixed slave address before any write. The ASUS plugin supports specific firmware
 identities rather than arbitrary GPUs. Disable SMBus with `{"smbus":false}` in
 `config.json`, or `OMANEON_SMBUS=0` in the daemon environment, then restart.
+
+**Colors look pale?** LED output uses gamma 2.2 by default to keep mid-tones and
+pastels from washing out. In Output, adjust gamma (1–3), saturation (0–2) and
+brightness (0–1); reset restores 2.2, 1 and 1. Gamma 1 disables the transfer curve.
+Saturation boosts or softens chroma, and brightness scales the final LED intensity.
+Each device can inherit global values or override individual controls. The canvas
+preview and LED dots show effect colors before correction. For example:
+`omaneon output gamma=2.2 saturation=1.2 brightness=0.8`,
+`omaneon output --device virtual:0 gamma=2.0`, then
+`omaneon output --device virtual:0 gamma=inherit` to follow global gamma again.
 
 Run `omaneon doctor` first. For logs:
 

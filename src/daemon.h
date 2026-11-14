@@ -4,6 +4,7 @@
 #include "effectrenderer.h"
 #include "layout.h"
 #include "settings.h"
+#include "outputcorrection.h"
 #include "theme.h"
 #include "sleepnotifier.h"
 #include "conflictdetector.h"
@@ -57,6 +58,8 @@ private:
     Theme m_theme{{}, nullptr, {}, false};
     Settings m_settings;
     Settings m_layoutSettings{nullptr, "layout.json"};
+    QJsonObject m_output = OutputCorrection::defaults();
+    QHash<QString, OutputCorrection> m_corrections;
     QJsonObject m_effectValues;
     QJsonObject m_deviceValues;
     QSet<QString> m_restoredDevices;

@@ -69,6 +69,134 @@ private slots:
         qputenv("OMANEON_CONFIG_DIR", m_previousConfig);
     }
 
+    void outputMath()
+    {
+        OutputCorrection correction;
+        correction.configure({{"gamma", 1}, {"saturation", 1}, {"brightness", 1}});
+        for (int i = 0; i < 256; ++i) {
+            QCOMPARE(correction.apply(qRgb(i, 255 - i, i / 2)), qRgb(i, 255 - i, i / 2));
+        }
+        for (int step = 0; step <= 200; ++step) {
+            correction.configure({{"gamma", 1 + step / 100.0}});
+            QCOMPARE(correction.apply(qRgb(0, 255, 0)), qRgb(0, 255, 0));
+            int previous = -1;
+            for (int i = 0; i < 256; ++i) {
+                const int value = qRed(correction.apply(qRgb(i, i, i)));
+                QVERIFY(value >= previous);
+                previous = value;
+            }
+        }
+        correction.configure({{"gamma", 2.2}});
+        const auto pastel = correction.apply(qRgb(122, 162, 247));
+        QVERIFY(qAbs(qRed(pastel) - 50) <= 1);
+        QVERIFY(qAbs(qGreen(pastel) - 94) <= 1);
+        QVERIFY(qAbs(qBlue(pastel) - 238) <= 1);
+        correction.configure({{"gamma", 1}, {"saturation", 0}});
+        QCOMPARE(correction.apply(qRgb(255, 0, 0)), qRgb(54, 54, 54));
+        QCOMPARE(correction.apply(qRgb(0, 255, 0)), qRgb(182, 182, 182));
+        QCOMPARE(correction.apply(qRgb(0, 0, 255)), qRgb(18, 18, 18));
+        correction.configure({{"gamma", 1}, {"saturation", 2}});
+        const auto saturated = correction.apply(qRgb(80, 120, 160));
+        QVERIFY(qRed(saturated) < qGreen(saturated));
+        QVERIFY(qGreen(saturated) < qBlue(saturated));
+        QVERIFY(qBlue(saturated) - qRed(saturated) > 80);
+        QCOMPARE(correction.apply(qRgb(0, 128, 255)), qRgb(0, 146, 255));
+        correction.configure({{"gamma", 1}, {"brightness", .5}});
+        QCOMPARE(correction.apply(qRgb(100, 200, 0)), qRgb(50, 100, 0));
+        correction.configure({{"brightness", 0}});
+        QCOMPARE(correction.apply(qRgb(255, 128, 99)), qRgb(0, 0, 0));
+        correction.configure({{"gamma", 2}, {"saturation", 0}, {"brightness", .5}});
+        // Gray rounds to 54, gamma rounds to 11, final half intensity rounds to 6.
+        QCOMPARE(correction.apply(qRgb(255, 0, 0)), qRgb(6, 6, 6));
+    }
+
+    void outputCli()
+    {
+        QCOMPARE(Cli::parse({"output"}).command, Cli::Command::Output);
+        auto options = Cli::parse({"output", "--device", "virtual:0", "gamma=inherit", "--json"});
+        QCOMPARE(options.command, Cli::Command::Output);
+        QVERIFY(options.json);
+        QCOMPARE(options.device, QString("virtual:0"));
+        QJsonObject values;
+        QString error;
+        QVERIFY(Cli::outputValues(options, &values, &error));
+        QVERIFY(values.value("gamma").isNull());
+        QCOMPARE(Cli::parse({"output", "gamma=2.2", "saturation=1.2", "brightness=0.8"}).command,
+                 Cli::Command::Output);
+        for (const auto &args : QList<QStringList>{{"--device"}, {"--device", "--json"},
+                 {"gamma=inherit"}, {"gamma=nan"}, {"gamma=0.9"}, {"gamma=3.1"},
+                 {"saturation=-1"}, {"saturation=2.1"}, {"brightness=1.1"},
+                 {"brightness=-0.1"}, {"other=1"}, {"gamma=2=3"}, {"--device", "x", "--device", "y"}}) {
+            QCOMPARE(Cli::parse(QStringList{"output"} + args).command, Cli::Command::Error);
+        }
+    }
+
+    void outputRoundTrip()
+    {
+        QTemporaryDir runtime("/tmp/omo.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        QJsonObject saved;
+        {
+            VirtualEnumerator enumerator(2);
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            daemon.setFrameSource([](const QJsonObject &device) {
+                return QList<QRgb>(device.value("leds").toArray().size(), qRgb(122, 162, 247));
+            });
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QTRY_COMPARE(call(socket, "devices.list")["result"].toArray().size(), 2);
+            auto defaults = OutputCorrection::defaults();
+            defaults.insert("devices", QJsonObject{});
+            QCOMPARE(call(socket, "output.get")["result"].toObject(), defaults);
+            QVERIFY(!call(socket, "output.set", {{"gamma", 1.0}}).contains("error"));
+            QVERIFY(!call(socket, "output.set", {{"device", "virtual:1"}, {"gamma", 2.2}})
+                         .contains("error"));
+            QByteArray raw(1, char(0xa5));
+            QByteArray corrected(1, char(0xa5));
+            for (int i = 0; i < 4; ++i) {
+                raw.append(QByteArray::fromHex("7aa2f7"));
+                corrected.append(QByteArray::fromHex("325eee"));
+            }
+            QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty()
+                && enumerator.packets("virtual:0").last().bytes == raw);
+            QTRY_VERIFY(!enumerator.packets("virtual:1").isEmpty()
+                && enumerator.packets("virtual:1").last().bytes == corrected);
+            const QJsonValue before = call(socket, "output.get").value("result");
+            for (const auto &params : QList<QJsonObject>{ {}, {{"device", "virtual:0"}},
+                     {{"device", 1}, {"gamma", 2}}, {{"device", "missing"}, {"gamma", 2}},
+                     {{"gamma", QJsonValue::Null}}, {{"gamma", "2"}}, {{"gamma", true}},
+                     {{"gamma", .9}}, {{"gamma", 3.1}}, {{"saturation", -.1}},
+                     {{"saturation", 2.1}}, {{"brightness", -.1}}, {{"brightness", 1.1}},
+                     {{"other", 1}}, {{"gamma", 2}, {"brightness", false}},
+                     {{"device", "virtual:0"}, {"other", QJsonValue::Null}}}) {
+                QCOMPARE(call(socket, "output.set", params)["error"].toObject()["code"],
+                         QJsonValue("invalid_params"));
+                QCOMPARE(call(socket, "output.get")["result"], before);
+            }
+            QVERIFY(!call(socket, "output.set", {{"device", "virtual:1"}, {"gamma", QJsonValue::Null}})
+                         .contains("error"));
+            QVERIFY(call(socket, "output.get")["result"].toObject()["devices"].toObject().isEmpty());
+            QTRY_COMPARE(enumerator.packets("virtual:1").last().bytes, raw);
+            QVERIFY(!call(socket, "output.set", {{"gamma", 2}, {"saturation", 1.2}, {"brightness", .8}})
+                         .contains("error"));
+            QVERIFY(!call(socket, "output.set", {{"device", "virtual:0"}, {"brightness", .3}})
+                         .contains("error"));
+            saved = call(socket, "output.get")["result"].toObject();
+        }
+        VirtualEnumerator enumerator(2);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QCOMPARE(call(socket, "output.get")["result"].toObject(), saved);
+    }
+
     void backendDecision()
     {
         QString error;
@@ -606,6 +734,7 @@ private slots:
         QTest::qWait(150);
         QCOMPARE(window->grabWindow().pixelColor(35, 12), QColor("#0e0e10"));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-theme.png"));
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-output.png"));
         window->setHeight(800);
 
         client.selectEffect("rainbow");
@@ -615,6 +744,8 @@ private slots:
         QLocalSocket socket;
         socket.connectToServer(runtime.filePath("daemon.sock"));
         QVERIFY(socket.waitForConnected());
+        // Layout dots and packets are compared to the uncorrected sampled canvas here.
+        QVERIFY(!call(socket, "output.set", {{"gamma", 1.0}}).contains("error"));
         QCOMPARE(parameter(call(socket, "effect.get").value("result").toObject(), "speed"), QJsonValue(2));
         auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
         QVERIFY(editor);

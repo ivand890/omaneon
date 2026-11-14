@@ -17,6 +17,7 @@ class DaemonClient : public QObject
     Q_PROPERTY(QString fillColor READ fillColor NOTIFY changed)
     Q_PROPERTY(QVariantList effects READ effects NOTIFY effectsChanged)
     Q_PROPERTY(QVariantMap effect READ effect NOTIFY changed)
+    Q_PROPERTY(QVariantMap output READ output NOTIFY changed)
     Q_PROPERTY(QVariantMap layout READ layout NOTIFY changed)
     Q_PROPERTY(QString preview READ preview NOTIFY previewChanged)
     Q_PROPERTY(bool previewEnabled READ previewEnabled WRITE setPreviewEnabled)
@@ -35,6 +36,9 @@ public:
     QString error() const { return m_startError.isEmpty() ? m_error : m_startError; }
     QVariantList effects() const { return m_effects; }
     QVariantMap effect() const { return m_effect; }
+    QVariantMap output() const { return m_output; }
+    Q_INVOKABLE void setOutput(const QString &device, const QString &key, const QVariant &value);
+    Q_INVOKABLE void resetOutput();
     QVariantMap layout() const { return m_layout; }
     QString preview() const { return m_preview; }
     bool previewEnabled() const { return m_previewTimer.isActive(); }
@@ -83,6 +87,7 @@ private:
     QVariantList m_effects;
     QVariantMap m_effect;
     QVariantMap m_layout;
+    QVariantMap m_output;
     QString m_preview;
     QMap<QString, QJsonObject> m_edits;
     QString m_path;

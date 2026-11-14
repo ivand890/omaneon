@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QRegularExpression>
 #include "parameters.h"
+#include "outputcorrection.h"
 #include <cmath>
 
 Cli::Options Cli::parse(const QStringList &arguments)
@@ -13,7 +14,8 @@ Cli::Options Cli::parse(const QStringList &arguments)
         return result;
     }
     const QString command = arguments.first();
-    const QHash<QString, Command> commands{{"doctor", Command::Doctor}, {"daemon", Command::Daemon}, {"status", Command::Status},
+    const QHash<QString, Command> commands{{"output", Command::Output}, {"doctor", Command::Doctor},
+                                          {"daemon", Command::Daemon}, {"status", Command::Status},
                                           {"devices", Command::Devices}, {"device", Command::Device},
                                           {"color", Command::Color},
                                           {"layout", Command::Layout}, {"effects", Command::Effects},
@@ -26,13 +28,20 @@ Cli::Options Cli::parse(const QStringList &arguments)
     }
     for (int i = 1; i < arguments.size(); ++i) {
         const auto &argument = arguments[i];
-        const bool jsonCommand = result.command == Command::Doctor || result.command == Command::Status || result.command == Command::Devices
+        const bool jsonCommand = result.command == Command::Doctor || result.command == Command::Status
+            || result.command == Command::Devices
             || result.command == Command::Device || result.command == Command::Color
             || result.command == Command::Effects
             || result.command == Command::Theme || result.command == Command::Effect
-            || result.command == Command::Layout;
+            || result.command == Command::Layout || result.command == Command::Output;
         if (jsonCommand && argument == "--json" && !result.json) {
             result.json = true;
+        } else if (result.command == Command::Output && argument == "--device"
+                   && result.device.isEmpty() && i + 1 < arguments.size()
+                   && !arguments[i + 1].startsWith('-') && !arguments[i + 1].contains('=')) {
+            result.device = arguments[++i];
+        } else if (result.command == Command::Output && argument.contains('=')) {
+            result.assignments.append(argument);
         } else if (result.command == Command::Layout && argument == "reset"
                    && result.device.isEmpty() && !result.reset && result.assignments.isEmpty()) {
             result.reset = true;
@@ -63,7 +72,31 @@ Cli::Options Cli::parse(const QStringList &arguments)
         result.command = Command::Error;
         result.error = QCoreApplication::translate("Cli", "Expected device id.");
     }
+    if (result.command == Command::Output) {
+        QJsonObject values;
+        if (!outputValues(result, &values, &result.error)) {
+            result.command = Command::Error;
+        }
+    }
     return result;
+}
+
+bool Cli::outputValues(const Options &options, QJsonObject *values, QString *error)
+{
+    for (const auto &assignment : options.assignments) {
+        const auto key = assignment.section('=', 0, 0);
+        const auto text = assignment.section('=', 1);
+        const bool inherit = text == "inherit" && !options.device.isEmpty();
+        bool ok = false;
+        const double number = text.toDouble(&ok);
+        if (!OutputCorrection::defaults().contains(key)
+            || (!inherit && (!ok || !OutputCorrection::valid(key, number)))) {
+            *error = QCoreApplication::translate("Cli", "Invalid output parameter: %1").arg(key);
+            return false;
+        }
+        values->insert(key, inherit ? QJsonValue(QJsonValue::Null) : QJsonValue(number));
+    }
+    return true;
 }
 
 bool Cli::typedValues(const QStringList &assignments, const QJsonArray &specs,

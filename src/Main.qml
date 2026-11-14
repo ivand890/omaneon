@@ -288,6 +288,18 @@ ApplicationWindow {
                                     onClicked: daemonClient.resetPlacement()
                                 }
                             }
+                            Label { text: qsTr("Output"); font.pixelSize: 20 }
+                            OutputControls { }
+                            Button {
+                                text: qsTr("Reset output defaults")
+                                onClicked: daemonClient.resetOutput()
+                            }
+                            Label {
+                                text: qsTr("Preview shows effect colors before LED correction.")
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                font.pixelSize: 12
+                            }
                             Label { text: qsTr("Effect parameters"); font.pixelSize: 20 }
                             Repeater {
                                 model: (daemonClient.effect.parameters ?? []).length
@@ -336,6 +348,7 @@ ApplicationWindow {
                                         text: modelData.error
                                         color: "#ff9999"
                                     }
+                                    OutputControls { deviceId: deviceFrame.modelData.id }
                                     ColumnLayout {
                                         Repeater {
                                             model: deviceFrame.modelData.parameters.length

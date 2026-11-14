@@ -58,3 +58,6 @@ HEADERS += ../src/doctor.h
 SOURCES += ../src/doctor.cpp
 
 SOURCES += installation_tests.cpp
+
+HEADERS += ../src/outputcorrection.h
+SOURCES += ../src/outputcorrection.cpp
