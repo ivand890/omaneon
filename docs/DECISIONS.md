@@ -16,18 +16,10 @@ Settled with the owner on 2026-11-13. Change one only by asking the owner.
 | 10 | Language | Interface, docs, code and commits in English. |
 | 11 | Repository | Private on GitHub until an MVP exists and the licensing review is done, then public. |
 | 12 | Name | `omaneon`: binary, package, `.desktop` file, icon and Wayland app id. |
-
-## Working assumptions
-
-Chosen by the architect, not yet confirmed by the owner. Raise them before
-building on them.
-
-- One binary. `omaneon daemon` runs the service, `omaneon` opens the window,
-  and other subcommands (`omaneon status`, `omaneon effect set ...`) drive the
-  daemon without a display, each with `--json`.
-- The window talks to the daemon over a local socket in `$XDG_RUNTIME_DIR`.
-- Plugins run in `QJSEngine`, one engine per device, off the render thread.
-- Device access is through `hidraw`, `libusb` and `i2c-dev`, granted by udev
-  rules shipped in the package. The daemon never runs as root.
-- SMBus writes go only to addresses a plugin has positively identified. A
-  wrong write on that bus can affect other components.
+| 13 | Binary | One binary. `omaneon daemon` runs the service, `omaneon` opens the window, and other subcommands (`omaneon status`, `omaneon effect set ...`) drive the daemon without a display, each with `--json`. |
+| 14 | Control channel | The window and the CLI talk to the daemon over a local socket in `$XDG_RUNTIME_DIR`. |
+| 15 | Plugin runtime | Plugins run in `QJSEngine`, one engine per device, off the render thread. |
+| 16 | Device access | `hidraw`, `libusb` and `i2c-dev`, granted by udev rules shipped in the package. The daemon never runs as root. SMBus writes go only to addresses a plugin has positively identified; a wrong write on that bus can affect other components. |
+| 17 | Effect rendering | The daemon renders QML/shader effects offscreen on the GPU with `QQuickRenderControl`, so it starts inside the graphical session. |
+| 18 | Protocol sources | Port from Hypercolor (Apache-2.0/MIT, attribution kept) where it covers a device; otherwise read OpenRGB, write notes in `docs/protocols/`, and code from the notes. See [CLEAN-ROOM.md](CLEAN-ROOM.md). |
+| 19 | Delivery | One branch and one pull request per roadmap milestone, pushed once build, tests and review pass. |
