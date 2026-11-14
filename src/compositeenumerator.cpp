@@ -22,7 +22,9 @@ std::unique_ptr<Transport> CompositeEnumerator::open(const DeviceEndpoint &endpo
 {
     for (auto *child : m_children) {
         for (const auto &candidate : child->endpoints()) {
-            if (candidate.id() == endpoint.id()) {
+            if (candidate.id() == endpoint.id()
+                || (candidate.bus == "smbus" && endpoint.bus == "smbus"
+                    && candidate.path == endpoint.path)) {
                 return child->open(endpoint, error);
             }
         }

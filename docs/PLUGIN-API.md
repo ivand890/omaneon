@@ -25,7 +25,7 @@ parameter globals before initialization.
 | `Validate(endpoint)` | Optional, hid only: boolean indicating whether to open this endpoint. |
 | `Initialize()` | Required; called once before rendering. |
 | `Render()` | Required; called once per frame. |
-| `Shutdown(systemSuspending)` | Required; called once after successful initialization, with a boolean. |
+| `Shutdown(systemSuspending)` | Required; called once after successful initialization, with a boolean (SMBus cleanup exception below). |
 
 Repeated LED positions and names are allowed. `device.color` returns the first
 LED at a repeated position. Coordinates are device cells, not normalized canvas
@@ -127,8 +127,9 @@ plugin or opens a device. Probe code attempting transport I/O gets an Error.
 Each probe and device host has an independent module instance.
 
 After successful load, call initialize once, render repeatedly, then shutdown
-once. Shutdown is explicit, never invoked by the destructor. Failed hosts do not
-execute further lifecycle calls, including shutdown; later renders return false
+once. Shutdown is explicit, never invoked by the destructor. Failed HID/virtual hosts do not
+execute further lifecycle calls, including shutdown; SMBus hosts attempt one
+Shutdown after Initialize was attempted, with bus I/O disabled on failure; later renders return false
 without executing JavaScript. Lifecycle exceptions record file, line, and error
 message. Non-Error thrown values are normalized to Errors at the host invocation
 boundary; their diagnostic location identifies that boundary rather than the
@@ -217,5 +218,131 @@ export function Render() {
 
 export function Shutdown(systemSuspending) {
     device.log(systemSuspending ? "Example suspending" : "Example stopped");
+}
+```
+
+## SMBus plugins
+
+SMBus plugins require three additional exports:
+
+| Export | Contract |
+| --- | --- |
+| `Addresses()` | Array of 1–4 distinct integer 7-bit addresses, each `0x08`–`0x77`. Reserved addresses, duplicates and other values reject the plugin. |
+| `MatchAdapter(adapter)` | Strict boolean; pure metadata filtering, before a bus object or device node is opened. |
+| `Probe(bus)` | Strict boolean; positive read-only identification of the bound slave. Only `true` grants write authority for this session. |
+
+`adapter` contains `{name, pciVendor, pciDevice, pciSubsystemVendor,
+pciSubsystemDevice, pciClass}`. PCI fields are integers read from sysfs, with
+`pciClass` containing the full 24-bit class code. The host exposes only adapters
+whose nearest PCI ancestor has complete readable identity and display-controller
+class `0x03xxxx`. Chipset SMBus controllers (`0x0c05xx`) and adapters without
+PCI identity are denied before plugins see them. A plugin cannot override this
+policy. MatchAdapter should further narrow the adapter and PCI identity to its
+supported hardware. Metadata and module top level cannot access `device.smbus`.
+
+For every matching adapter and declared address, Probe runs on a device worker,
+using a new module instance. Its argument is a frozen object with exactly one
+method: `readByteData(command)`. Every other operation is unavailable and calling
+it throws. There is no slave-address argument, adapter selector, raw I2C, quick
+command, send/receive byte, process call, word read or block read. Commands are
+integer bytes (0–255). A probe permits at most 64 read transactions and has the
+normal 1000 ms watchdog budget. A bus error (including NACK or timeout), thrown
+exception, nonboolean result or exceeded limit rejects the candidate. Catching
+a bus error or read-limit exception and returning true still rejects it.
+Absence is normal: these failures create no failed device, have no automatic
+retry, and do not run Initialize or Shutdown. After a false probe the same
+(plugin, adapter, address) is tried again only after the adapter set changes or
+the daemon restarts. Unrelated HID hotplug does not re-probe unchanged adapters.
+All plugins' probes on a single adapter are serialized. Waiting workers check
+for stop requests; waiting for this lock is outside the JS execution budget.
+
+After a true Probe, that same module instance runs Initialize, Render and
+Shutdown with a full `device.smbus` object:
+
+| Method | Result and bounds |
+| --- | --- |
+| `readByteData(command)` | Integer byte, 0–255. |
+| `writeByteData(command, value)` | `true`; integer value 0–255. |
+| `writeWordData(command, word)` | `true`; integer word 0–65535, SMBus low byte first. |
+| `writeBlockData(command, bytes)` | `true`; number array or Uint8Array of 1–32 integer bytes, using counted SMBus block-write semantics. |
+
+All commands must be integer bytes. Validation and transport errors throw.
+The address and adapter are fixed by the host and cannot be changed by a
+plugin; each operation targets only the positively identified address.
+`device.write`, `read`, `sendFeatureReport` and `getFeatureReport` throw for
+SMBus plugins. `device.smbus` is undefined for HID and virtual plugins, and
+until a successful Probe for SMBus plugins. A retained Probe argument grants
+no additional operations.
+
+Each adapter shares one mutex and backend across all of its device workers.
+The lock covers slave selection and the entire individual bus operation. A
+sequence such as pointer write, pause, then data is **not atomic against other
+programs**, kernel traffic, or other logical adapters connected to the same
+wires. Plugins must not assume global ownership; stop competing RGB programs
+before manual hardware checks. Separate Omaneon devices on the same adapter
+may interleave between operations, so plugins must declare each slave only once.
+The first plugin returning true for an adapter/address owns its lifecycle;
+later plugins are not probed for that claimed address.
+
+An SMBus Initialize exception publishes a failed device and prevents Render
+and further bus I/O. Shutdown is still invoked exactly once, including after
+failed Initialize. Plugins are responsible for writing nothing if they never
+took over; the host also refuses all SMBus I/O during failed-host cleanup.
+Normal healthy Shutdown can use the full bound interface. Watchdog interruption
+is cleared only to allow this single cleanup callback; cleanup has its own
+budget. The failed device remains visible until adapter removal/change.
+
+Endpoint IDs are `smbus:<PCI address>:<adapter-name hash>:0x<slave>`. The hash
+is the first 16 hex digits of SHA-256 over the UTF-8 adapter name. Kernel adapter
+numbers are excluded, so renumbering across reboots preserves identity. A name
+change changes identity. Duplicate names under the same PCI function are denied
+because they cannot be assigned an unambiguous stable ID. `devices.list` includes
+`type: "smbus"` and `adapter` (the adapter name); `plugins.list` includes `type`.
+Each probe result and device creation has a journal audit line with adapter name,
+PCI IDs/class, slave address and plugin path, without bus data.
+
+### Complete fictional SMBus plugin
+
+This original example describes invented hardware, not an ASUS protocol. It
+requires two read-only identity bytes before any writes and retains that state
+in the same module for Initialize. Its metadata intentionally uses fictional
+PCI IDs and adapter name, so it cannot match the owner's hardware.
+
+```js
+// Source: original fictional protocol for Omaneon; no external protocol.
+let takenOver = false;
+
+export function Name() { return "Fictional GPU light"; }
+export function Type() { return "smbus"; }
+export function Addresses() { return [0x60]; }
+export function MatchAdapter(adapter) {
+    return adapter.name === "Fictional display lighting adapter"
+        && adapter.pciVendor === 0x1234 && adapter.pciDevice === 0x5678
+        && adapter.pciSubsystemVendor === 0x1234
+        && adapter.pciSubsystemDevice === 0x0001
+        && adapter.pciClass === 0x030000;
+}
+export function Probe(bus) {
+    return bus.readByteData(0xa0) === 0x46 && bus.readByteData(0xa1) === 0x4c;
+}
+export function Size() { return [1, 1]; }
+export function LedNames() { return ["Light"]; }
+export function LedPositions() { return [[0, 0]]; }
+export function Initialize() {
+    if (device.smbus.readByteData(0xa2) !== 1) {
+        throw new Error("Unsupported fictional firmware");
+    }
+    device.smbus.writeWordData(0x10, 0x0100);
+    device.smbus.writeByteData(0x11, 1);
+    takenOver = true;
+}
+export function Render() {
+    device.smbus.writeBlockData(0x20, device.colors());
+}
+export function Shutdown(systemSuspending) {
+    if (takenOver) {
+        device.smbus.writeByteData(0x11, 0);
+        takenOver = false;
+    }
 }
 ```

@@ -1,5 +1,6 @@
 #include "pluginhost.h"
 #include "parameters.h"
+#include "smbustransport.h"
 
 #include <QFileInfo>
 #include <QJSEngine>
@@ -77,6 +78,15 @@ PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
                                'color', 'colors', 'setLeds', 'setSize', 'pause', 'log', 'property']) {
                 device[key] = function(...args) { return bridge[key](...args); };
             }
+            const smbus = Object.freeze({
+                readByteData: command => bridge.smbusOperation(0, command, undefined),
+                writeByteData: (command, value) => bridge.smbusOperation(1, command, value),
+                writeWordData: (command, word) => bridge.smbusOperation(2, command, word),
+                writeBlockData: (command, bytes) => bridge.smbusOperation(3, command, bytes)
+            });
+            Object.defineProperty(device, 'smbus', {
+                get: function() { return bridge.smbusAvailable() ? smbus : undefined; }
+            });
             Object.defineProperty(device, 'name', {
                 get: function() { return bridge.name; },
                 set: function(value) { bridge.name = value; }
@@ -258,6 +268,27 @@ bool PluginHost::loadMetadata(const QString &path)
             }
         }
     }
+    if (m_metadata.type == "smbus") {
+        if (!call("Addresses", &value)) {
+            return false;
+        }
+        if (!value.isArray() || value.property("length").toUInt() == 0
+            || value.property("length").toUInt() > 4) {
+            return fail(tr("Addresses must return 1..4 distinct 7-bit addresses (0x08..0x77)"));
+        }
+        for (uint i = 0; i < value.property("length").toUInt(); ++i) {
+            const auto address = value.property(i);
+            if (!integer(address, 0x08, 0x77) || m_metadata.addresses.contains(address.toInt())) {
+                return fail(tr("Addresses must contain distinct integers in 0x08..0x77"));
+            }
+            m_metadata.addresses.append(address.toInt());
+        }
+        for (const auto &key : {QStringLiteral("MatchAdapter"), QStringLiteral("Probe")}) {
+            if (!m_module.property(key).isCallable()) {
+                return fail(tr("missing or non-function export %1").arg(key));
+            }
+        }
+    }
     QJSValue size;
     QJSValue names;
     QJSValue positions;
@@ -331,6 +362,103 @@ bool PluginHost::probe(const QString &path, PluginMetadata *metadata, QString *e
     return ok;
 }
 
+bool PluginHost::matchAdapter(const QVariantMap &adapter, bool *accepted)
+{
+    *accepted = false;
+    if (!m_loaded || m_failed || m_metadata.type != "smbus" || m_transport) {
+        return false;
+    }
+    QJSValue value;
+    if (!call("MatchAdapter", &value, {m_engine->toScriptValue(adapter)})) {
+        return false;
+    }
+    if (!value.isBool()) {
+        return fail(tr("MatchAdapter must return a boolean"));
+    }
+    *accepted = value.toBool();
+    return true;
+}
+
+bool PluginHost::probeSmbus()
+{
+    auto *transport = dynamic_cast<SmbusTransport *>(m_transport);
+    if (!m_loaded || m_failed || !transport || m_metadata.type != "smbus"
+        || transport->m_authorized || m_probeAttempted) {
+        return false;
+    }
+    m_probeAttempted = true;
+    m_probeReads = 0;
+    m_probeError = false;
+    m_probeActive = true;
+    auto factory = m_engine->evaluate(QStringLiteral(R"JS(
+        (bridge => new Proxy(Object.freeze(Object.assign(Object.create(null), {
+            readByteData: command => bridge.smbusOperation(0, command, undefined)
+        })), {
+            get(target, key) {
+                if (key !== 'readByteData') throw new TypeError('Probe permits only readByteData');
+                return target[key];
+            }
+        }))
+    )JS"));
+    auto bus = factory.call({m_engine->newQObject(this)});
+    QJSValue value;
+    const bool ok = call("Probe", &value, {bus});
+    m_probeActive = false;
+    if (ok && !m_probeError && value.isBool() && value.toBool()) {
+        transport->m_authorized = true;
+        return true;
+    }
+    return false;
+}
+
+bool PluginHost::smbusAvailable() const
+{
+    const auto *transport = dynamic_cast<SmbusTransport *>(m_transport);
+    return m_metadata.type == "smbus" && transport && transport->m_authorized && !m_probeActive;
+}
+
+QJSValue PluginHost::smbusOperation(int kind, QJSValue command, QJSValue value)
+{
+    auto *transport = dynamic_cast<SmbusTransport *>(m_transport);
+    if (!transport || m_metadata.type != "smbus" || m_failed || m_engine->isInterrupted()
+        || (m_probeActive ? kind != 0 : !transport->m_authorized)) {
+        return jsError(tr("SMBus operation unavailable before positive identification or after failure"));
+    }
+    if (!integer(command, 0, 255) || kind < 0 || kind > 3) {
+        return jsError(tr("SMBus command must be an integer byte"));
+    }
+    QByteArray bytes;
+    if (kind == 1 || kind == 2) {
+        if (!integer(value, 0, kind == 1 ? 255 : 65535)) {
+            return jsError(tr("SMBus value is out of range"));
+        }
+    } else if (kind == 3) {
+        auto isBytes = m_engine->evaluate(
+            QStringLiteral("(v => Array.isArray(v) || v instanceof Uint8Array)"));
+        if (!isBytes.call({value}).toBool() || !integer(value.property("length"), 1, 32)) {
+            return jsError(tr("SMBus block must contain 1..32 bytes"));
+        }
+        for (uint i = 0; i < value.property("length").toUInt(); ++i) {
+            const auto byte = value.property(i);
+            if (!integer(byte, 0, 255)) {
+                return jsError(tr("SMBus block elements must be integer bytes"));
+            }
+            bytes.append(char(byte.toInt()));
+        }
+    }
+    if (m_probeActive && ++m_probeReads > 64) {
+        m_probeError = true;
+        return jsError(tr("SMBus probe exceeded 64 read transactions"));
+    }
+    const auto result = transport->operation(kind, command.toInt(),
+                                              kind == 1 || kind == 2 ? value.toInt() : 0, bytes);
+    if (!result.ok) {
+        m_probeError = m_probeActive;
+        return jsError(result.error);
+    }
+    return kind == 0 ? QJSValue(result.value) : QJSValue(true);
+}
+
 bool PluginHost::validateEndpoint(const QVariantMap &endpoint, bool *accepted)
 {
     if (!m_loaded || m_failed || !accepted) {
@@ -362,7 +490,11 @@ bool PluginHost::initialize()
     if (!m_loaded || m_failed || m_initialized || m_stopped) {
         return false;
     }
+    if (m_metadata.type == "smbus" && !smbusAvailable()) {
+        return fail(tr("SMBus initialization requires positive identification"));
+    }
     QJSValue result;
+    m_initializeAttempted = true;
     m_initialized = call("Initialize", &result);
     return m_initialized;
 }
@@ -407,12 +539,23 @@ bool PluginHost::renderFrame(const QList<QRgb> &colors)
 
 bool PluginHost::shutdown(bool suspending)
 {
-    if (!m_initialized || m_failed || m_stopped) {
+    const bool smbusCleanup = m_metadata.type == "smbus" && m_initializeAttempted;
+    if (m_stopped || (!smbusCleanup && (!m_initialized || m_failed))) {
         return false;
     }
     m_stopped = true;
+    const QString previous = m_error;
+    const bool wasFailed = m_failed;
+    if (smbusCleanup && wasFailed) {
+        // Cleanup still runs once, but the native gate refuses all bus operations.
+        m_engine->setInterrupted(false);
+    }
     QJSValue result;
-    return call("Shutdown", &result, {QJSValue(suspending)});
+    const bool ok = call("Shutdown", &result, {QJSValue(suspending)});
+    if (wasFailed) {
+        m_error = previous;
+    }
+    return ok;
 }
 
 bool PluginHost::setProperty(const QString &property, const QVariant &value)
@@ -472,6 +615,9 @@ QJSValue PluginHost::byteArray(const QByteArray &bytes)
 
 QJSValue PluginHost::transfer(QJSValue bytes, QJSValue length, bool feature)
 {
+    if (m_metadata.type == "smbus") {
+        return jsError(tr("HID operations are unavailable on SMBus devices"));
+    }
     if (!integer(length, 0, 1048576)) {
         return jsError(tr("Packet length must be an integer (0..1048576)"));
     }
@@ -512,6 +658,9 @@ QJSValue PluginHost::sendFeatureReport(QJSValue bytes, QJSValue length)
 
 QJSValue PluginHost::read(QJSValue length, QJSValue timeoutMs)
 {
+    if (m_metadata.type == "smbus") {
+        return jsError(tr("HID operations are unavailable on SMBus devices"));
+    }
     if (!integer(length, 0, 1048576) || !integer(timeoutMs, 0, 1000)) {
         return jsError(tr("Read requires length (0..1048576) and timeout (0..1000 ms)"));
     }
@@ -525,6 +674,9 @@ QJSValue PluginHost::read(QJSValue length, QJSValue timeoutMs)
 
 QJSValue PluginHost::getFeatureReport(QJSValue reportId, QJSValue length)
 {
+    if (m_metadata.type == "smbus") {
+        return jsError(tr("HID operations are unavailable on SMBus devices"));
+    }
     if (!integer(reportId, 0, 255) || !integer(length, 0, 1048576)) {
         return jsError(tr("Feature report requires byte ID and length (0..1048576)"));
     }

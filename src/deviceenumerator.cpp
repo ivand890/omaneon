@@ -2,6 +2,9 @@
 
 QString DeviceEndpoint::id() const
 {
+    if (bus == "smbus") {
+        return QString("smbus:%1:0x%2").arg(path).arg(address, 2, 16, QChar('0'));
+    }
     if (bus == "virtual") {
         return "virtual:" + path;
     }
@@ -11,7 +14,7 @@ QString DeviceEndpoint::id() const
 
 QVariantMap DeviceEndpoint::properties() const
 {
-    return {{"bus", bus}, {"vendorId", vendorId}, {"productId", productId},
+    return {{"bus", bus}, {"adapter", adapter}, {"address", address}, {"vendorId", vendorId}, {"productId", productId},
             {"interface", interface}, {"usage", usage}, {"usagePage", usagePage},
             {"collection", collection}, {"path", path}, {"serial", serial}, {"name", name}};
 }

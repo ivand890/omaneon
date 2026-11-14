@@ -5,6 +5,8 @@
 #include "virtualenumerator.h"
 #include "hidrawenumerator.h"
 #include "compositeenumerator.h"
+#include "smbusenumerator.h"
+#include "hostconfig.h"
 #include <QCoreApplication>
 #include <QBuffer>
 #include <QDir>
@@ -41,8 +43,10 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     if (!enumerator) {
         bool valid = false;
         const int count = qEnvironmentVariableIntValue("OMANEON_VIRTUAL_DEVICES", &valid);
-        m_ownedEnumerator = std::make_unique<CompositeEnumerator>(QList<DeviceEnumerator *>{
-            new VirtualEnumerator(valid ? qMax(0, count) : 0), new HidrawEnumerator});
+        QList<DeviceEnumerator *> children{
+            new VirtualEnumerator(valid ? qMax(0, count) : 0), new HidrawEnumerator};
+        HostConfig::addSmbus(&children, HostConfig::directory(), [] { return new SmbusEnumerator; });
+        m_ownedEnumerator = std::make_unique<CompositeEnumerator>(children);
         enumerator = m_ownedEnumerator.get();
     }
     QString layoutError;

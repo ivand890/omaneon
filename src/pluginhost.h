@@ -17,6 +17,7 @@ struct PluginMetadata
     QString name;
     QString publisher;
     QString type;
+    QList<int> addresses;
     int vendorId = 0;
     int productId = 0;
     QSize size;
@@ -38,6 +39,8 @@ public:
     // Probe engines have no transport and cannot perform device I/O.
     static bool probe(const QString &path, PluginMetadata *metadata, QString *error,
                       const QVariantMap &endpoint = {}, bool *accepted = nullptr, int budgetMs = 1000);
+    bool matchAdapter(const QVariantMap &adapter, bool *accepted);
+    bool probeSmbus();
     bool validateEndpoint(const QVariantMap &endpoint, bool *accepted);
     void attachTransport(Transport *transport);
     bool initialize();
@@ -52,6 +55,8 @@ public:
     QString name() const;
     void setName(const QString &name);
 
+    Q_INVOKABLE bool smbusAvailable() const;
+    Q_INVOKABLE QJSValue smbusOperation(int kind, QJSValue command, QJSValue value);
     Q_INVOKABLE QJSValue write(QJSValue bytes, QJSValue length);
     Q_INVOKABLE QJSValue read(QJSValue length, QJSValue timeoutMs);
     Q_INVOKABLE QJSValue sendFeatureReport(QJSValue bytes, QJSValue length);
@@ -80,6 +85,11 @@ private:
     QString m_name;
     QString m_path;
     int m_budgetMs;
+    bool m_probeAttempted = false;
+    bool m_probeActive = false;
+    bool m_probeError = false;
+    int m_probeReads = 0;
+    bool m_initializeAttempted = false;
     bool m_guardActive = false;
     bool m_loaded = false;
     bool m_initialized = false;

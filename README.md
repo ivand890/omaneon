@@ -72,6 +72,17 @@ Reboot, then reconnect the device so the rules take effect. Currently the file
 covers Nollie 8 v2 and MSI MPG Z690 CARBON WIFI; the daemon opens only endpoints
 accepted by a matching plugin.
 
+SMBus host support permits only GPU display-controller adapters with readable
+PCI identity; motherboard SMBus/RAM SPD buses are excluded. Plugins must pass a
+bounded read-only identity probe before the host permits any writes, and each
+slave address is fixed for its session. No SMBus device plugin is bundled yet.
+The package supplies an NVIDIA GPU adapter uaccess rule and an i2c-dev module-load
+snippet; the daemon always runs unprivileged. To disable SMBus entirely, set
+`OMANEON_SMBUS=0` for the daemon or put `{"smbus": false}` in
+`~/.config/omaneon/config.json`, then restart it. The config directory follows
+`XDG_CONFIG_HOME` and can be overridden by `OMANEON_CONFIG_DIR`. Disabling it
+prevents SMBus enumeration and all I2C device-node opens.
+
 ## Shortcuts
 
 | Key | Action |

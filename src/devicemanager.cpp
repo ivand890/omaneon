@@ -1,9 +1,12 @@
 #include "devicemanager.h"
+#include "smbustransport.h"
+#include <QDebug>
 
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QThread>
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -39,8 +42,8 @@ class DeviceWorker final : public QThread
 {
     Q_OBJECT
 public:
-    DeviceWorker(DeviceEnumerator *enumerator, DeviceEndpoint endpoint, DevicePlugin plugin)
-        : m_enumerator(enumerator), m_endpoint(std::move(endpoint)), m_plugin(std::move(plugin)) {}
+    DeviceWorker(DeviceEnumerator *enumerator, DeviceEndpoint endpoint, QList<DevicePlugin> plugins)
+        : m_enumerator(enumerator), m_endpoint(std::move(endpoint)), m_candidates(std::move(plugins)) {}
 
     void stop()
     {
@@ -81,45 +84,97 @@ protected:
     {
         // Locals are destroyed in reverse order, all on this thread.
         std::unique_ptr<Transport> transport;
-        PluginHost device;
-        // Plugin log lines go to the journal, tagged with the device they came from.
-        connect(&device, &PluginHost::messageLogged, &device, [this](const QString &message) {
-            qInfo().noquote() << m_endpoint.id() + ":" << message;
-        });
-        bool accepted = true;
-        bool ok = device.load(m_plugin.path);
-        if (stopping()) {
-            return;
+        std::unique_ptr<PluginHost> host;
+        DevicePlugin selected;
+        bool ok = false;
+        QString error;
+        for (const auto &plugin : m_candidates) {
+            if (stopping()) {
+                return;
+            }
+            host = std::make_unique<PluginHost>();
+            bool accepted = true;
+            ok = host->load(plugin.path);
+            if (m_endpoint.bus == "smbus") {
+                ok = ok && host->matchAdapter(m_endpoint.adapter, &accepted);
+            } else if (ok) {
+                ok = host->validateEndpoint(m_endpoint.properties(), &accepted);
+            }
+            if (stopping()) {
+                return;
+            }
+            if (m_endpoint.bus == "smbus" && (!ok || !accepted)) {
+                continue;
+            }
+            if (ok && !accepted) {
+                emit updated({});
+                return;
+            }
+            if (ok) {
+                transport = m_enumerator->open(m_endpoint, &error);
+                ok = bool(transport);
+            }
+            if (m_endpoint.bus == "smbus") {
+                bool identified = false;
+                if (ok) {
+                    auto *bus = dynamic_cast<SmbusTransport *>(transport.get());
+                    auto lock = bus ? bus->probeLock() : std::unique_lock<std::timed_mutex>();
+                    while (bus && !lock.owns_lock() && !stopping()) {
+                        lock = bus->probeLock();
+                    }
+                    if (lock.owns_lock() && !stopping()) {
+                        host->attachTransport(transport.get());
+                        identified = host->probeSmbus();
+                    }
+                }
+                // Identity and outcome only: never include reply bytes or plugin diagnostics.
+                const auto &pci = m_endpoint.adapter;
+                qInfo().noquote() << tr("SMBus probe") << m_endpoint.name
+                    << pci.value("pciVendor") << pci.value("pciDevice")
+                    << pci.value("pciSubsystemVendor") << pci.value("pciSubsystemDevice")
+                    << pci.value("pciClass") << QString("0x%1").arg(m_endpoint.address, 2, 16, QChar('0'))
+                    << plugin.path << (identified ? "true" : "false");
+                if (!identified) {
+                    host.reset();
+                    transport.reset();
+                    continue;
+                }
+                qInfo().noquote() << tr("SMBus device created") << m_endpoint.name
+                    << pci.value("pciVendor") << pci.value("pciDevice")
+                    << pci.value("pciSubsystemVendor") << pci.value("pciSubsystemDevice")
+                    << pci.value("pciClass") << QString("0x%1").arg(m_endpoint.address, 2, 16, QChar('0'))
+                    << plugin.path;
+            }
+            selected = plugin;
+            break;
         }
-        if (ok) {
-            ok = device.validateEndpoint(m_endpoint.properties(), &accepted);
-        }
-        if (stopping()) {
-            return;
-        }
-        if (ok && !accepted) {
+        if (selected.path.isEmpty()) {
             emit updated({});
             return;
         }
-        QString error;
-        if (ok) {
-            transport = m_enumerator->open(m_endpoint, &error);
-            ok = bool(transport);
-        }
+        auto &device = *host;
+        connect(&device, &PluginHost::messageLogged, &device, [this](const QString &message) {
+            qInfo().noquote() << m_endpoint.id() + ":" << message;
+        });
         if (!ok) {
-            emit updated(snapshot(m_endpoint.id(), m_plugin, nullptr, "failed",
+            emit updated(snapshot(m_endpoint.id(), selected, nullptr, "failed",
                                   error.isEmpty() ? device.error() : error));
             return;
         }
         if (stopping()) {
             return;
         }
-        device.attachTransport(transport.get());
+        if (m_endpoint.bus != "smbus") {
+            device.attachTransport(transport.get());
+        }
         ok = device.initialize();
         QJsonObject last;
         auto publish = [&] {
-            auto current = snapshot(m_endpoint.id(), m_plugin, &device,
+            auto current = snapshot(m_endpoint.id(), selected, &device,
                                     ok ? "running" : "failed", ok ? QString() : device.error());
+            if (m_endpoint.bus == "smbus") {
+                current.insert("adapter", m_endpoint.name);
+            }
             if (current != last) {
                 last = current;
                 emit updated(current);
@@ -174,7 +229,7 @@ private:
     };
     DeviceEnumerator *m_enumerator;
     DeviceEndpoint m_endpoint;
-    DevicePlugin m_plugin;
+    QList<DevicePlugin> m_candidates;
     std::mutex m_mutex;
     std::condition_variable m_ready;
     std::optional<QList<QRgb>> m_frame;
@@ -216,12 +271,12 @@ void DeviceManager::start()
             const bool loaded = PluginHost::probe(plugin.path, &plugin.metadata, &error);
             const QString claim = QString("%1:%2:%3").arg(plugin.metadata.type)
                 .arg(plugin.metadata.vendorId).arg(plugin.metadata.productId);
-            const bool conflict = loaded && claims.contains(claim);
+            const bool conflict = loaded && plugin.metadata.type != "smbus" && claims.contains(claim);
             if (conflict) {
                 error = tr("An earlier plugin already claims this bus and VID/PID.");
             }
             m_pluginList.append(QJsonObject{{"name", loaded ? plugin.metadata.name : file},
-                                           {"path", plugin.path}, {"error", error},
+                                           {"path", plugin.path}, {"type", plugin.metadata.type}, {"error", error},
                                            {"state", loaded && !conflict ? "loaded" : "rejected"}});
             if (loaded && !conflict) {
                 claims.insert(claim);
@@ -237,20 +292,71 @@ void DeviceManager::discover()
     if (!m_started || m_stopping) {
         return;
     }
-    QSet<QString> present;
-    for (const auto &endpoint : m_enumerator->endpoints()) {
-        const QString id = endpoint.id();
-        present.insert(id);
-        if (m_devices.contains(id)) {
+    const auto endpoints = m_enumerator->endpoints();
+    QMap<QString, QVariantMap> adapters;
+    for (const auto &endpoint : endpoints) {
+        if (endpoint.bus == "smbus") {
+            adapters.insert(endpoint.path, endpoint.properties());
+        }
+    }
+    if (adapters != m_smbusAdapters) {
+        m_smbusAdapters = adapters;
+        m_smbusSeen.clear();
+        const auto ids = m_devices.keys();
+        for (const auto &id : ids) {
+            if (id.startsWith("smbus:")) {
+                remove(id);
+            }
+        }
+    }
+    QList<DeviceEndpoint> candidates;
+    for (const auto &endpoint : endpoints) {
+        if (endpoint.bus != "smbus") {
+            candidates.append(endpoint);
             continue;
         }
+        QSet<int> addresses;
+        for (const auto &plugin : m_plugins) {
+            if (plugin.metadata.type == "smbus") {
+                for (int address : plugin.metadata.addresses) {
+                    addresses.insert(address);
+                }
+            }
+        }
+        auto sorted = addresses.values();
+        std::sort(sorted.begin(), sorted.end());
+        for (int address : sorted) {
+            auto bound = endpoint;
+            bound.address = address;
+            candidates.append(bound);
+        }
+    }
+    QSet<QString> present;
+    for (const auto &endpoint : candidates) {
+        const QString id = endpoint.id();
+        present.insert(id);
+        if (m_devices.contains(id) || (endpoint.bus == "smbus" && m_smbusSeen.contains(id))) {
+            continue;
+        }
+        QList<DevicePlugin> matching;
         for (const auto &plugin : m_plugins) {
             const auto &metadata = plugin.metadata;
             if (metadata.type != endpoint.bus || (endpoint.bus == "hid"
-                && (metadata.vendorId != endpoint.vendorId || metadata.productId != endpoint.productId))) {
+                && (metadata.vendorId != endpoint.vendorId || metadata.productId != endpoint.productId))
+                || (endpoint.bus == "smbus" && !metadata.addresses.contains(endpoint.address))) {
                 continue;
             }
-            auto *worker = new DeviceWorker(m_enumerator, endpoint, plugin);
+            matching.append(plugin);
+            if (endpoint.bus != "smbus") {
+                break;
+            }
+        }
+        if (!matching.isEmpty()) {
+            const auto &plugin = matching.first();
+            if (endpoint.bus == "smbus") {
+                m_smbusSeen.insert(id);
+            }
+            auto *worker = new DeviceWorker(m_enumerator, endpoint, matching);
             m_workers.insert(worker);
             m_devices.insert(id, {worker, snapshot(id, plugin, nullptr, "starting")});
             connect(worker, &DeviceWorker::updated, this, [this, id, worker](const QJsonObject &value) {
@@ -295,7 +401,6 @@ void DeviceManager::discover()
                 delete worker;
             });
             worker->start();
-            break;
         }
     }
     const auto ids = m_devices.keys();
@@ -344,6 +449,9 @@ QJsonArray DeviceManager::devices() const
 {
     QJsonArray result;
     for (const auto &device : m_devices) {
+        if (device.snapshot.value("type") == "smbus" && device.snapshot.value("state") == "starting") {
+            continue;
+        }
         result.append(device.snapshot);
     }
     return result;

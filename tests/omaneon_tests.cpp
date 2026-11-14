@@ -277,6 +277,7 @@ private:
 
 int runPluginTests(int argc, char **argv);
 int runDeviceTests(int argc, char **argv);
+int runSmbusTests(int argc, char **argv);
 int runHidrawTests(int argc, char **argv);
 
 int runNollieTests(int argc, char **argv);
@@ -288,6 +289,7 @@ int runProductTests(int argc, char **argv);
 
 int main(int argc, char **argv)
 {
+    qputenv("OMANEON_SMBUS", "0");
     QTemporaryDir theme;
     qputenv("OMANEON_THEME_DIR", theme.path().toUtf8());
     QTemporaryDir config;
@@ -299,6 +301,7 @@ int main(int argc, char **argv)
     result |= runPluginTests(argc, argv);
     result |= runDeviceTests(argc, argv);
     result |= runHidrawTests(argc, argv);
+    result |= runSmbusTests(argc, argv);
     result |= runNollieTests(argc, argv);
     result |= runMsiTests(argc, argv);
     result |= runEffectTests(argc, argv);

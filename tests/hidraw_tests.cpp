@@ -488,10 +488,19 @@ private slots:
         QFile file(rulesPath);
         QVERIFY(file.open(QIODevice::ReadOnly));
         QSet<QString> rules;
+        bool smbusRule = false;
         const QRegularExpression rule("ATTRS\\{idVendor\\}==\"([0-9a-f]{4})\".*"
                                       "ATTRS\\{idProduct\\}==\"([0-9a-f]{4})\"");
         for (const auto &line : QString::fromUtf8(file.readAll()).split('\n')) {
             if (line.trimmed().isEmpty() || line.trimmed().startsWith('#')) {
+                continue;
+            }
+            if (line.contains("SUBSYSTEM==\"i2c-dev\"")) {
+                QVERIFY(!smbusRule);
+                QVERIFY(line.contains("ATTR{name}==\"NVIDIA i2c adapter*\""));
+                QVERIFY(line.contains("ATTRS{class}==\"0x03????\""));
+                QVERIFY(line.contains("TAG+=\"uaccess\""));
+                smbusRule = true;
                 continue;
             }
             const auto match = rule.match(line);
@@ -502,12 +511,25 @@ private slots:
             QVERIFY(!rules.contains(id));
             rules.insert(id);
         }
+        QVERIFY(smbusRule);
         QSet<QString> plugins;
         QDir dir(QFileInfo(QFINDTESTDATA("../plugins/virtual.js")).absolutePath());
         for (const auto &name : dir.entryList({"*.js"}, QDir::Files)) {
             PluginMetadata metadata;
             QString error;
             QVERIFY2(PluginHost::probe(dir.filePath(name), &metadata, &error), qPrintable(error));
+            if (metadata.type == "smbus") {
+                // A future bundled SMBus plugin must declare a packaged adapter rule.
+                QVERIFY(smbusRule);
+                PluginHost host;
+                QVERIFY(host.load(dir.filePath(name)));
+                bool matched = false;
+                const QVariantMap nvidia{{"name", "NVIDIA i2c adapter 0 at 1:00.0"},
+                    {"pciVendor", 0x10de}, {"pciDevice", 0x2504}, {"pciSubsystemVendor", 0x1043},
+                    {"pciSubsystemDevice", 0x87f3}, {"pciClass", 0x030000}};
+                QVERIFY(host.matchAdapter(nvidia, &matched));
+                QVERIFY2(matched, "Bundled SMBus plugin needs a corresponding packaged adapter rule/test");
+            }
             if (metadata.type == "hid") {
                 plugins.insert(QString("%1:%2").arg(metadata.vendorId, 4, 16, QChar('0'))
                                .arg(metadata.productId, 4, 16, QChar('0')));

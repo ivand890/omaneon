@@ -105,7 +105,8 @@ main thread. Worker completion resolves unapplied parameter requests with an
 error. Replug starts a separate worker; late snapshots cannot modify it.
 
 On shutdown all workers are stopped together, discard pending frames and call
-Shutdown on their own threads if initialized and healthy. Workers are joined
+Shutdown on their own threads if initialized and healthy (SMBus also attempts
+one cleanup after a failed Initialize, with I/O blocked). Workers are joined
 before the enumerator or manager is destroyed. Each host has a persistent native
 watchdog independent of its event loop; each JS call has a 1000 ms budget. Stops
 are checked between startup stages, so shutdown waits at most an active JS call
@@ -115,7 +116,7 @@ cannot preempt blocked C++; future transports must bound every native operation.
 
 ## Device access
 
-The daemon combines VirtualEnumerator with HidrawEnumerator. The latter reads
+The daemon combines VirtualEnumerator, HidrawEnumerator and (unless disabled) SmbusEnumerator. The latter reads
 USB endpoints from sysfs without opening device nodes. It finds the USB interface
 number in an ancestor's `bInterfaceNumber` and the first top-level collection's
 usage page and usage in the HID report descriptor. Non-USB buses are ignored.
@@ -150,8 +151,62 @@ a fresh worker.
 The package ships `60-omaneon.rules` with per-device hidraw `uaccess` grants for
 the active local session. Source users install that file manually (see README).
 Access errors explain the rules requirement; the daemon never needs root.
-Libusb and i2c-dev will be introduced by the first milestones needing them,
-including i2c-dev for the ASUS Aura GPU plugin.
+Libusb remains reserved for a future device. SMBus host support is implemented;
+no SMBus hardware plugin is bundled yet.
+
+### SMBus access
+
+SmbusEnumerator reads the i2c-adapter sysfs class, names, and the nearest PCI
+ancestor's vendor, device, subsystem vendor/device and full class code. It never
+opens a device node or performs a bus transaction during enumeration. Only
+complete, readable PCI display-controller identities (`0x03xxxx`) are exposed.
+Chipset SMBus controllers (`0x0c05xx`, including RAM SPD buses) and adapters with
+missing identity are denied before plugin code. Roots and backend factories are
+injectable; tests use temporary trees and fake backends exclusively. Directory
+changes are debounced 250 ms; unchanged metadata emits no changed signal. Removal or changed PCI identity
+revokes old transports before further operations.
+Stable identity uses PCI address and an adapter-name hash, never the global
+kernel adapter number. Ambiguous duplicate adapter names are excluded.
+
+Each candidate worker loads metadata and runs MatchAdapter without I/O. Only
+accepted adapters can obtain a transport, bound permanently to one of at most
+four validated plugin addresses (`0x08..0x77`). Probe receives only
+readByteData; a host gate prevents all writes until strict true, in that same
+module/session. The host caps reads at 64 and uses the normal 1000 ms watchdog.
+Bus errors, exceptions and false results are ordinary absence; no device failure
+or retry loop results. Probes run off the main thread, serialized per adapter,
+at startup and after adapter-set changes. Unrelated HID changes do not repeat
+them. The first positive plugin owns the address. Device creation and probe
+outcomes are audited with adapter name, PCI IDs, slave and plugin path, never
+reply bytes. Initialize failures publish failed snapshots, suppress Render and
+bus access, and still attempt one bounded Shutdown callback.
+
+SmbusTransport exposes four bound operations through device.smbus. Every device
+on an adapter shares one backend and mutex, covering slave selection and one
+complete operation. A plugin's pointer-write/data sequence is not atomic against
+other programs or kernel traffic. I2cDevBus lazily opens i2c-dev unprivileged,
+checks the exact byte-read and byte/word/block-write functionality mask once,
+selects slaves without overriding kernel ownership, and uses only SMBus ioctls.
+Block writes include the SMBus count byte, with 1–32 data bytes. No raw I2C,
+quick command, receive/send byte, or general bus scan exists. Kernel timeout
+and retry settings remain unchanged. A persistent helper bounds each request
+(including open/setup) to 250 ms. After a deadline its backend refuses further
+work; detached helper state retains the descriptor/buffers until the kernel
+returns, then closes it. The already submitted kernel operation cannot be
+cancelled; no subsequent payload is submitted by that helper. Adapter mutex
+waits are also bounded to 250 ms. EINTR is handled within the deadline.
+
+SMBus defaults to enabled. `OMANEON_SMBUS=0` or `{"smbus":false}` in
+`<config dir>/config.json` disables construction of the SMBus enumerator, so no
+I2C node can be opened. The config directory is `OMANEON_CONFIG_DIR` when set,
+otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. This small optional
+JSON object is read at daemon construction; missing, unreadable or malformed
+files use defaults, and only boolean false disables SMBus. It is separate from
+saved state and requires a daemon restart. Environment disabling takes priority.
+The package loads i2c-dev through `/usr/lib/modules-load.d/omaneon.conf` and grants
+uaccess only to NVIDIA-named adapters with display-class PCI ancestry. Other
+GPU vendors require separately reviewed permission rules before hardware use.
+The daemon never elevates privileges.
 
 ## Theme
 
@@ -192,7 +247,7 @@ Missing IDs and unparseable requests use a null response ID.
 | `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
 | `devices.list` | Array of device snapshots (below) |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
-| `plugins.list` | Array of `{"name":"…","path":"…","state":"loaded" or "rejected","error":"…"}` |
+| `plugins.list` | Array of `{"name":"…","path":"…","type":"hid/smbus/virtual","state":"loaded" or "rejected","error":"…"}` |
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `layout.get` | Object keyed by connected device ID containing effective `{x, y, width, height, rotation, automatic}` |
