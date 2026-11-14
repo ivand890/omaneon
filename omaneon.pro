@@ -48,3 +48,6 @@ SOURCES += src/sleepnotifier.cpp src/conflictdetector.cpp
 
 HEADERS += src/doctor.h
 SOURCES += src/doctor.cpp
+
+HEADERS += src/outputcorrection.h
+SOURCES += src/outputcorrection.cpp

@@ -246,6 +246,69 @@ int deviceCommand(QCoreApplication &app, const Cli::Options &options)
     return app.exec();
 }
 
+int outputCommand(QCoreApplication &app, const Cli::Options &options)
+{
+    if (options.device.isEmpty()) {
+        QJsonObject values;
+        QString error;
+        Cli::outputValues(options, &values, &error);
+        return sendOneRequest(app, values.isEmpty() ? "output.get" : "output.set", values,
+            options.json, [&](const QJsonValue &value, QTextStream &out) {
+                out << QJsonDocument(value.toObject()).toJson(options.json
+                    ? QJsonDocument::Compact : QJsonDocument::Indented) << Qt::endl;
+            });
+    }
+    DaemonClient client(daemonSocketPath());
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &app, [&] { app.exit(1); });
+    QObject::connect(&client, &DaemonClient::connectionFailed, &app,
+        [&](bool unavailable, const QString &message) {
+            QTextStream(stderr) << message << Qt::endl;
+            app.exit(unavailable ? 3 : 1);
+        });
+    bool requested = false;
+    QObject::connect(&client, &DaemonClient::changed, &app, [&] {
+        if (!client.connected() || requested) {
+            return;
+        }
+        requested = true;
+        client.requestValue("devices.list", {}, [&](const QJsonValue &result, const QString &failure) {
+            QString error = failure;
+            QStringList ids;
+            for (const auto &device : result.toArray()) {
+                ids.append(device.toObject().value("id").toString());
+            }
+            const auto id = Cli::resolveDevice(options.device, ids, &error);
+            if (!error.isEmpty()) {
+                QTextStream(stderr) << error << Qt::endl;
+                app.exit(1);
+                return;
+            }
+            QJsonObject values;
+            Cli::outputValues(options, &values, &error);
+            const bool update = !values.isEmpty();
+            if (update) {
+                values.insert("device", id);
+            }
+            client.request(update ? "output.set" : "output.get", values,
+                [&](const QJsonObject &output, const QString &failure) {
+                    if (!failure.isEmpty()) {
+                        QTextStream(stderr) << failure << Qt::endl;
+                        app.exit(1);
+                        return;
+                    }
+                    QTextStream(stdout) << QJsonDocument(output).toJson(options.json
+                        ? QJsonDocument::Compact : QJsonDocument::Indented) << Qt::endl;
+                    app.exit(0);
+                });
+        });
+    });
+    deadline.start(6000);
+    QTimer::singleShot(0, &client, &DaemonClient::connectToDaemon);
+    return app.exec();
+}
+
 int layoutCommand(QCoreApplication &app, const Cli::Options &options)
 {
     DaemonClient client(daemonSocketPath());
@@ -482,6 +545,8 @@ int main(int argc, char *argv[])
     case Cli::Command::Effects:
     case Cli::Command::Effect:
         return effectCommand(app, options);
+    case Cli::Command::Output:
+        return outputCommand(app, options);
     case Cli::Command::Layout:
         return layoutCommand(app, options);
     case Cli::Command::Color:
@@ -491,6 +556,7 @@ int main(int argc, char *argv[])
                                           "device <device-id> [name=value ...] [--json] | "
                                           "theme [--json] | color [#rrggbb] [--json] | effects [--json] | "
                                           "effect [id] [name=value ...] [--json] | "
+                                          "output [--device id] [gamma=value saturation=value brightness=value] [--json] | "
                                           "layout [reset] [device-id] [field=value ...] [--json] | "
                                           "--help | --version]") << Qt::endl;
         return 0;

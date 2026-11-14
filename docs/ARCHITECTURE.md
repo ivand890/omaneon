@@ -13,6 +13,8 @@ workers, Linux hidraw access and the effect engine core are implemented
   |  Effect renderer  ->  Canvas  ->  Sampler   |
   |  (QML / shaders)     (RGBA)     (layout)    |
   |                                    |        |
+  |                          Output correction  |
+  |                                    |        |
   |                             Device manager  |
   |                                    |        |
   |                        Plugin host (JS)     |
@@ -26,8 +28,9 @@ workers, Linux hidraw access and the effect engine core are implemented
 1. The effect renderer draws the active effect to an offscreen RGBA canvas at
    a fixed rate.
 2. The sampler reads the canvas at each LED's position, taken from the layout.
-3. The device manager hands each device its colors.
-4. The plugin for that device turns colors into packets and writes them.
+3. OutputCorrection transforms sampled colors with global or per-device settings.
+4. The device manager hands each device its corrected colors.
+5. The plugin for that device turns colors into packets and writes them.
 
 The daemon uses QGuiApplication and a hidden QQuickRenderControl canvas at
 320×200. EffectRenderer selects OpenGL once at startup, or software for headless
@@ -39,6 +42,33 @@ At 30 fps, the main thread renders one canvas, then samples every running device
 A single-shot timer schedules the next future deadline after rendering: overrun
 frames are skipped. Device workers independently replace pending frames in their
 existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
+
+## Output correction
+
+The sampler produces display-space RGB bytes. Before DeviceManager::setFrame,
+OutputCorrection applies saturation, gamma, then brightness to every LED. Canvas
+snapshots and layout editor LED dots retain the original effect colors.
+
+Saturation uses Rec.709 luma `Y = 0.2126 R + 0.7152 G + 0.0722 B` and maps each
+channel to `clamp(round(Y + saturation * (channel - Y)), 0, 255)`. This scales
+chroma without reordering hue channels; clipping can reduce chroma at gamut edges.
+Saturation 1 bypasses the arithmetic for exact identity. Gamma maps each resulting
+byte to `round(255 * (channel / 255)^gamma)`; endpoints are exactly 0 and 255.
+Brightness maps that byte to `round(channel * brightness)`. Separate 256-entry
+lookup tables rebuild only when their respective value changes. Cached effective
+transforms operate in place on the sampled output list without per-LED allocation.
+
+Defaults are gamma 2.2 (range 1–3), saturation 1 (0–2), brightness 1 (0–1).
+`state.json.output` contains these globals and a `devices` object keyed by device
+ID with partial overrides. Missing keys inherit globals; absent devices retain
+saved overrides. Old state without output settings uses defaults. Invalid stored
+output fields are ignored. Changes use the existing 500 ms atomic save debounce.
+
+`output.get` returns `{gamma, saturation, brightness, devices: {id: {overrides}}}`.
+`output.set` accepts one or more numeric fields and optional exact connected
+`device` ID; null clears a device override. Global nulls, unknown fields, invalid
+types/ranges, unknown devices and empty updates return `invalid_params` atomically.
+The reply has the same shape as get; changes affect the next frame.
 
 ## Layout
 
@@ -257,6 +287,7 @@ Missing IDs and unparseable requests use a null response ID.
 
 | Method | Result |
 |---|---|
+| `output.get` / `output.set` | Global output values and partial device overrides (see Output correction) |
 | `theme.get` | `{mode, accent, background, foreground, palette: {red, yellow, orange, green, cyan, blue, magenta}}` |
 | `ping` | `{}` |
 | `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"effect":"solid","renderBackend":"software","renderMs":0.2}` |

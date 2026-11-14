@@ -9,7 +9,7 @@ class DaemonClient;
 
 namespace Cli {
 enum class Command {
-    Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Help, Version, Error
+    Output, Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Help, Version, Error
 };
 
 struct Options {
@@ -23,6 +23,7 @@ struct Options {
     QString error;
 };
 
+bool outputValues(const Options &options, QJsonObject *values, QString *error);
 bool typedValues(const QStringList &assignments, const QJsonArray &specs,
                  QJsonObject *values, QString *error, bool effect = true);
 QString resolveDevice(const QString &prefix, const QStringList &ids, QString *error);

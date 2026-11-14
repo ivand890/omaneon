@@ -52,6 +52,27 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     QString layoutError;
     Layout::fromJson(m_layoutSettings.state().value("placements").toObject(), &m_layout, &layoutError);
     m_devices = std::make_unique<DeviceManager>(enumerator, pluginPaths);
+    const auto savedOutput = m_settings.state().value("output").toObject();
+    for (auto it = savedOutput.begin(); it != savedOutput.end(); ++it) {
+        if (OutputCorrection::valid(it.key(), it.value())) {
+            m_output.insert(it.key(), it.value());
+        }
+    }
+    QJsonObject overrides;
+    const auto savedDevices = savedOutput.value("devices").toObject();
+    for (auto it = savedDevices.begin(); it != savedDevices.end(); ++it) {
+        QJsonObject values;
+        const auto saved = it.value().toObject();
+        for (auto v = saved.begin(); v != saved.end(); ++v) {
+            if (OutputCorrection::valid(v.key(), v.value())) {
+                values.insert(v.key(), v.value());
+            }
+        }
+        if (!values.isEmpty()) {
+            overrides.insert(it.key(), values);
+        }
+    }
+    m_output.insert("devices", overrides);
     m_effectValues = m_settings.state().value("effects").toObject();
     m_deviceValues = m_settings.state().value("devices").toObject();
     connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::restoreDevices);
@@ -210,8 +231,17 @@ void Daemon::renderFrame()
         const auto device = value.toObject();
         if (device.value("state") == "running") {
             const auto id = device.value("id").toString();
-            const auto colors = m_frameSource ? m_frameSource(device)
+            auto colors = m_frameSource ? m_frameSource(device)
                 : Sampler::sample(image, device, m_layout.placement(id, devices));
+            if (!m_corrections.contains(id)) {
+                auto values = m_output;
+                const auto overrides = m_output.value("devices").toObject().value(id).toObject();
+                for (auto it = overrides.begin(); it != overrides.end(); ++it) {
+                    values.insert(it.key(), it.value());
+                }
+                m_corrections[id].configure(values);
+            }
+            m_corrections[id].apply(colors);
             m_devices->setFrame(id, colors);
         }
     }
@@ -222,6 +252,62 @@ void Daemon::renderFrame()
 
 void Daemon::registerMethods()
 {
+    m_methods.insert("output.get", [this](const QJsonObject &, Reply reply) {
+        reply({m_output, {}, {}});
+    });
+    m_methods.insert("output.set", [this](const QJsonObject &params, Reply reply) {
+        const bool perDevice = params.contains("device");
+        const auto id = params.value("device").toString();
+        bool found = false;
+        for (const auto &value : m_devices->devices()) {
+            found |= value.toObject().value("id") == id;
+        }
+        if (params.isEmpty() || (perDevice && (id.isEmpty() || !found))) {
+            reply({{}, "invalid_params", tr("Expected output values and a known device id.")});
+            return;
+        }
+        auto devices = m_output.value("devices").toObject();
+        auto candidate = perDevice ? devices.value(id).toObject() : m_output;
+        int updates = 0;
+        for (auto it = params.begin(); it != params.end(); ++it) {
+            if (it.key() == "device") {
+                continue;
+            }
+            if (perDevice && it.value().isNull() && OutputCorrection::defaults().contains(it.key())) {
+                candidate.remove(it.key());
+            } else if (OutputCorrection::valid(it.key(), it.value())) {
+                candidate.insert(it.key(), it.value());
+            } else {
+                reply({{}, "invalid_params", tr("Invalid output parameter: %1").arg(it.key())});
+                return;
+            }
+            ++updates;
+        }
+        if (!updates) {
+            reply({{}, "invalid_params", tr("Expected output values.")});
+            return;
+        }
+        if (perDevice) {
+            if (candidate.isEmpty()) {
+                devices.remove(id);
+            } else {
+                devices.insert(id, candidate);
+            }
+            m_output.insert("devices", devices);
+        } else {
+            m_output = candidate;
+        }
+        for (auto it = m_corrections.begin(); it != m_corrections.end(); ++it) {
+            auto values = m_output;
+            const auto overrides = m_output.value("devices").toObject().value(it.key()).toObject();
+            for (auto v = overrides.begin(); v != overrides.end(); ++v) {
+                values.insert(v.key(), v.value());
+            }
+            it.value().configure(values);
+        }
+        saveState();
+        reply({m_output, {}, {}});
+    });
     m_methods.insert("theme.get", [this](const QJsonObject &, Reply reply) {
         auto result = m_theme.palette();
         QJsonObject colors;
@@ -415,7 +501,7 @@ void Daemon::dispatch(const QByteArray &line, std::function<void(const QJsonObje
 void Daemon::saveState()
 {
     m_settings.setState({{"version", 1}, {"activeEffect", m_renderer.id()},
-                         {"effects", m_effectValues}, {"devices", m_deviceValues}});
+                         {"effects", m_effectValues}, {"devices", m_deviceValues}, {"output", m_output}});
 }
 
 bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString *error)

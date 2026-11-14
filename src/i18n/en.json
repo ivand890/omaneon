@@ -65,5 +65,10 @@
   "Render: %1 ms": "Render: %1 ms",
   "Start daemon": "Start daemon",
   "Dismiss": "Dismiss",
-  "Competing RGB programs: %1. Stop them to avoid corrupted lighting.": "Competing RGB programs: %1. Stop them to avoid corrupted lighting."
+  "Competing RGB programs: %1. Stop them to avoid corrupted lighting.": "Competing RGB programs: %1. Stop them to avoid corrupted lighting.",
+  "Output": "Output",
+  "Gamma": "Gamma",
+  "Inherit": "Inherit",
+  "Reset output defaults": "Reset output defaults",
+  "Preview shows effect colors before LED correction.": "Preview shows effect colors before LED correction."
 }

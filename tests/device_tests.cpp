@@ -511,8 +511,13 @@ export function Validate(e) {
         });
         QString error;
         QVERIFY(daemon.start(&error));
+        QLocalSocket socket;
+        socket.connectToServer(dir.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        // The injected source seam is checked independently of LED correction.
+        QVERIFY(!request(socket, "output.set", QJsonObject{{"gamma", 1.0}}).contains("error"));
         QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty());
-        QCOMPARE(enumerator.packets("virtual:0").first().bytes,
+        QTRY_COMPARE(enumerator.packets("virtual:0").last().bytes,
                  QByteArray::fromHex("a5010203010203010203010203"));
     }
 

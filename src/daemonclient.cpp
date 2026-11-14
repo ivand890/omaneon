@@ -81,6 +81,12 @@ void DaemonClient::startMonitoring(int intervalMs)
 
 void DaemonClient::refresh()
 {
+    request("output.get", {}, [this](const QJsonObject &result, const QString &error) {
+        if (error.isEmpty()) {
+            m_output = result.toVariantMap();
+            emit changed();
+        }
+    });
     requestValue("effects.list", {}, [this](const QJsonValue &result, const QString &error) {
         const auto effects = result.toArray().toVariantList();
         if (error.isEmpty() && effects != m_effects) {
@@ -376,4 +382,32 @@ void DaemonClient::startDaemon()
     });
     m_startProcess.start(m_startBinary, m_startArguments);
     emit changed();
+}
+
+void DaemonClient::setOutput(const QString &device, const QString &key, const QVariant &value)
+{
+    const auto json = value.isValid() ? QJsonValue::fromVariant(value) : QJsonValue(QJsonValue::Null);
+    QJsonObject params{{key, json}};
+    if (!device.isEmpty()) {
+        params.insert("device", device);
+    }
+    request("output.set", params, [this](const QJsonObject &result, const QString &error) {
+        m_error = error;
+        if (error.isEmpty()) {
+            m_output = result.toVariantMap();
+        }
+        emit changed();
+    });
+}
+
+void DaemonClient::resetOutput()
+{
+    request("output.set", OutputCorrection::defaults(),
+        [this](const QJsonObject &result, const QString &error) {
+            m_error = error;
+            if (error.isEmpty()) {
+                m_output = result.toVariantMap();
+            }
+            emit changed();
+        });
 }
