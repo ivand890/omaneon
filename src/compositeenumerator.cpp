@@ -32,3 +32,10 @@ std::unique_ptr<Transport> CompositeEnumerator::open(const DeviceEndpoint &endpo
     *error = tr("Device went away.");
     return {};
 }
+
+void CompositeEnumerator::rescan()
+{
+    for (auto *child : m_children) {
+        child->rescan();
+    }
+}

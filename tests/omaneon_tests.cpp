@@ -288,6 +288,8 @@ int runEffectTests(int argc, char **argv);
 
 int runProductTests(int argc, char **argv);
 
+int runInstallationTests(int argc, char **argv);
+
 int main(int argc, char **argv)
 {
     qputenv("OMANEON_SMBUS", "0");
@@ -307,6 +309,7 @@ int main(int argc, char **argv)
     result |= runMsiTests(argc, argv);
     result |= runAsusTests(argc, argv);
     result |= runEffectTests(argc, argv);
+    result |= runInstallationTests(argc, argv);
     return result | runProductTests(argc, argv);
 }
 #include "omaneon_tests.moc"

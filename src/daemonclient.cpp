@@ -344,3 +344,36 @@ void DaemonClient::resetPlacement(const QString &id)
             emit changed();
         });
 }
+
+void DaemonClient::setStartCommand(const QString &binary, const QStringList &arguments)
+{
+    m_startBinary = binary;
+    m_startArguments = arguments;
+}
+
+void DaemonClient::startDaemon()
+{
+    if (m_startProcess.state() != QProcess::NotRunning) {
+        return;
+    }
+    m_startError.clear();
+    m_startProcess.disconnect(this);
+    connect(&m_startProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        m_startError = tr("Cannot start daemon: %1").arg(m_startProcess.errorString());
+        emit changed();
+    });
+    connect(&m_startProcess, &QProcess::finished, this, [this](int code, QProcess::ExitStatus state) {
+        if (code != 0 || state != QProcess::NormalExit) {
+            m_startError = tr("Cannot start daemon: %1").arg(
+                QString::fromLocal8Bit(m_startProcess.readAllStandardError()).trimmed());
+            if (m_startError.endsWith(": ")) {
+                m_startError += tr("Command failed (exit %1).").arg(code);
+            }
+        } else {
+            connectToDaemon();
+        }
+        emit changed();
+    });
+    m_startProcess.start(m_startBinary, m_startArguments);
+    emit changed();
+}

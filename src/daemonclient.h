@@ -4,6 +4,7 @@
 #include <QLocalSocket>
 #include <QObject>
 #include <QTimer>
+#include <QProcess>
 #include <QVariantMap>
 #include <functional>
 
@@ -21,6 +22,8 @@ class DaemonClient : public QObject
     Q_PROPERTY(bool previewEnabled READ previewEnabled WRITE setPreviewEnabled)
     Q_PROPERTY(QString error READ error NOTIFY changed)
 public:
+    Q_INVOKABLE void startDaemon();
+    void setStartCommand(const QString &binary, const QStringList &arguments);
     using Reply = std::function<void(const QJsonObject &, const QString &)>;
     using ValueReply = std::function<void(const QJsonValue &, const QString &)>;
     explicit DaemonClient(const QString &socketPath, QObject *parent = nullptr);
@@ -29,7 +32,7 @@ public:
     QVariantMap status() const { return m_status.toVariantMap(); }
     QVariantList devices() const { return m_devices; }
     QString fillColor() const { return m_color; }
-    QString error() const { return m_error; }
+    QString error() const { return m_startError.isEmpty() ? m_error : m_startError; }
     QVariantList effects() const { return m_effects; }
     QVariantMap effect() const { return m_effect; }
     QVariantMap layout() const { return m_layout; }
@@ -65,6 +68,10 @@ private:
     void readReplies();
     void applyQueued();
     void sendPlacements();
+    QString m_startError;
+    QProcess m_startProcess;
+    QString m_startBinary = "systemctl";
+    QStringList m_startArguments{"--user", "start", "omaneon"};
     QTimer m_layoutTimer;
     QMap<QString, QJsonObject> m_layoutEdits;
     quint64 m_layoutRevision = 0;

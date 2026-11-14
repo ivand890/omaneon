@@ -1,6 +1,7 @@
 // omaneon — RGB lighting engine for Omarchy: effects, layout, device plugins.
 
 #include "cli.h"
+#include "doctor.h"
 #include "daemon.h"
 #include "daemonclient.h"
 #include "theme.h"
@@ -80,6 +81,12 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
             out << QObject::tr("Daemon is running. Version: %1, PID: %2, uptime: %3 seconds")
                 .arg(status.value("version").toString()).arg(status.value("pid").toInteger())
                 .arg(status.value("uptimeSeconds").toInteger()) << Qt::endl;
+            for (const auto &value : status.value("conflicts").toArray()) {
+                const auto conflict = value.toObject();
+                out << QObject::tr("Warning: %1 (PID %2) may conflict with lighting.")
+                    .arg(conflict.value("name").toString()).arg(conflict.value("pid").toInteger())
+                    << Qt::endl;
+            }
             out << QObject::tr("Render: %1 ms").arg(status.value("renderMs").toDouble(), 0, 'f', 2)
                 << Qt::endl;
             out << QObject::tr("Theme: %1").arg(status.value("theme").toString()) << Qt::endl;
@@ -448,6 +455,8 @@ int main(int argc, char *argv[])
     switch (options.command) {
     case Cli::Command::Daemon:
         return daemonCommand(app);
+    case Cli::Command::Doctor:
+        return Doctor::run(options.json);
     case Cli::Command::Status:
         return statusCommand(app, options);
     case Cli::Command::Theme:
@@ -478,7 +487,7 @@ int main(int argc, char *argv[])
     case Cli::Command::Color:
         return colorCommand(app, options);
     case Cli::Command::Help:
-        QTextStream(stdout) << QObject::tr("Usage: omaneon [daemon | status [--json] | devices [--json] | "
+        QTextStream(stdout) << QObject::tr("Usage: omaneon [doctor [--json] | daemon | status [--json] | devices [--json] | "
                                           "device <device-id> [name=value ...] [--json] | "
                                           "theme [--json] | color [#rrggbb] [--json] | effects [--json] | "
                                           "effect [id] [name=value ...] [--json] | "

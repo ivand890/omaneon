@@ -223,3 +223,9 @@ std::unique_ptr<Transport> HidrawEnumerator::open(const DeviceEndpoint &endpoint
     }
     return {};
 }
+
+QString HidrawEnumerator::nodePath(const DeviceEndpoint &endpoint) const
+{
+    QMutexLocker lock(&m_mutex);
+    return m_nodes.value(endpoint.id());
+}

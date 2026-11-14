@@ -5,6 +5,8 @@
 #include "layout.h"
 #include "settings.h"
 #include "theme.h"
+#include "sleepnotifier.h"
+#include "conflictdetector.h"
 #include <QSet>
 #include <QColor>
 #include <QElapsedTimer>
@@ -31,6 +33,8 @@ public:
     ~Daemon() override;
     bool start(QString *error);
     void setFrameSource(FrameSource source);
+    void setConflictProcRoot(const QString &root) { m_conflicts.setProcRoot(root); }
+    void setSleepNotifier(SleepNotifier *notifier);
 
 private:
     struct Result {
@@ -46,6 +50,10 @@ private:
     void saveState();
     bool selectEffect(const QString &id, const QJsonObject &updates, QString *error);
     void restoreDevices();
+    SleepNotifier *m_sleep = nullptr;
+    QTimer m_sleepDeadline;
+    bool m_sleeping = false;
+    ConflictDetector m_conflicts;
     Theme m_theme{{}, nullptr, {}, false};
     Settings m_settings;
     Settings m_layoutSettings{nullptr, "layout.json"};

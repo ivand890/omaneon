@@ -9,7 +9,7 @@ class DaemonClient;
 
 namespace Cli {
 enum class Command {
-    Window, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Help, Version, Error
+    Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Help, Version, Error
 };
 
 struct Options {

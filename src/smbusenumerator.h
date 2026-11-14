@@ -15,8 +15,9 @@ public:
     explicit SmbusEnumerator(const QString &sysRoot = "/sys", const QString &devRoot = "/dev",
                              BusFactory factory = {}, QObject *parent = nullptr);
     QList<DeviceEndpoint> endpoints() const override;
+    QString nodePath(const DeviceEndpoint &endpoint) const;
     std::unique_ptr<Transport> open(const DeviceEndpoint &endpoint, QString *error) override;
-    void rescan();
+    void rescan() override;
 
 private:
     QString m_sysRoot;

@@ -1,0 +1,30 @@
+#!/bin/bash
+# Stage package() alone to check the recipe without makepkg or installation.
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+STAGE="$(mktemp -d -t omaneon-package.XXXXXX)"
+trap 'rm -rf "$STAGE"' EXIT
+startdir="$ROOT/pkgbuild"
+pkgdir="$STAGE"
+source "$startdir/PKGBUILD"
+[[ "$install" == omaneon.install ]]
+package
+check() {
+  cmp "$ROOT/$1" "$STAGE/$2"
+}
+check build/omaneon usr/bin/omaneon
+check pkgbuild/omaneon.service usr/lib/systemd/user/omaneon.service
+check pkgbuild/60-omaneon.rules usr/lib/udev/rules.d/60-omaneon.rules
+check pkgbuild/omaneon-i2c.conf usr/lib/modules-load.d/omaneon.conf
+check pkgbuild/omaneon.desktop usr/share/applications/omaneon.desktop
+check pkgbuild/omaneon.svg usr/share/icons/hicolor/scalable/apps/omaneon.svg
+check LICENSE usr/share/licenses/omaneon/LICENSE
+check THIRD_PARTY_LICENSES.md usr/share/licenses/omaneon/THIRD_PARTY_LICENSES.md
+for doc in README.md docs/PLUGIN-API.md docs/EFFECT-API.md; do
+  check "$doc" "usr/share/doc/omaneon/${doc##*/}"
+done
+cd "$ROOT"
+while IFS= read -r -d '' file; do
+  check "$file" "usr/share/omaneon/$file"
+done < <(find plugins effects -type f -print0)
+echo 'Packaging consistency: all files match expected destinations'

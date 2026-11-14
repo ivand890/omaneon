@@ -50,3 +50,11 @@ HEADERS += ../src/hostconfig.h
 SOURCES += ../src/hostconfig.cpp
 
 SOURCES += smbus_tests.cpp
+
+HEADERS += ../src/sleepnotifier.h ../src/conflictdetector.h
+SOURCES += ../src/sleepnotifier.cpp ../src/conflictdetector.cpp
+
+HEADERS += ../src/doctor.h
+SOURCES += ../src/doctor.cpp
+
+SOURCES += installation_tests.cpp

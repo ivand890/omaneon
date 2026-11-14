@@ -42,3 +42,9 @@ SOURCES += src/i2cdevbus.cpp src/smbustransport.cpp src/smbusenumerator.cpp
 
 HEADERS += src/hostconfig.h
 SOURCES += src/hostconfig.cpp
+
+HEADERS += src/sleepnotifier.h src/conflictdetector.h
+SOURCES += src/sleepnotifier.cpp src/conflictdetector.cpp
+
+HEADERS += src/doctor.h
+SOURCES += src/doctor.cpp

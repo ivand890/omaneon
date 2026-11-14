@@ -59,11 +59,12 @@ public:
     DeviceWorker(DeviceEnumerator *enumerator, DeviceEndpoint endpoint, QList<DevicePlugin> plugins)
         : m_enumerator(enumerator), m_endpoint(std::move(endpoint)), m_candidates(std::move(plugins)) {}
 
-    void stop()
+    void stop(bool suspending = false)
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stopping = true;
+            m_suspending = m_suspending || suspending;
             m_frame.reset();
         }
         m_ready.notify_one();
@@ -218,7 +219,12 @@ protected:
                 publish();
             }
         }
-        device.shutdown(false);
+        bool suspending;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            suspending = m_suspending;
+        }
+        device.shutdown(suspending);
     }
 
 private:
@@ -241,6 +247,7 @@ private:
     std::optional<QList<QRgb>> m_frame;
     std::deque<Property> m_properties;
     bool m_stopping = false;
+    bool m_suspending = false;
 };
 
 DeviceManager::DeviceManager(DeviceEnumerator *enumerator, const QStringList &pluginPaths, QObject *parent)
@@ -295,7 +302,7 @@ void DeviceManager::start()
 
 void DeviceManager::discover()
 {
-    if (!m_started || m_stopping) {
+    if (!m_started || m_stopping || m_suspended) {
         return;
     }
     const auto endpoints = m_enumerator->endpoints();
@@ -405,6 +412,12 @@ void DeviceManager::discover()
                 }
                 m_workers.remove(worker);
                 delete worker;
+                if (m_suspended && m_workers.isEmpty()) {
+                    emit suspended();
+                    if (m_resumePending) {
+                        resume();
+                    }
+                }
             });
             worker->start();
         }
@@ -498,3 +511,32 @@ void DeviceManager::setProperty(const QString &id, const QString &name, const QV
 }
 
 #include "devicemanager.moc"
+
+void DeviceManager::suspend()
+{
+    m_resumePending = false;
+    m_suspended = true;
+    m_devices.clear();
+    for (auto *worker : m_workers) {
+        worker->stop(true);
+    }
+    emit changed();
+    if (m_workers.isEmpty()) {
+        emit suspended();
+    }
+}
+
+void DeviceManager::resume()
+{
+    // Finish old sessions before reopening an endpoint; never overlap writers.
+    if (!m_workers.isEmpty()) {
+        m_resumePending = true;
+        return;
+    }
+    m_resumePending = false;
+    m_enumerator->rescan();
+    m_suspended = false;
+    m_smbusSeen.clear();
+    m_smbusAdapters.clear();
+    discover();
+}
