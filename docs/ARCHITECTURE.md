@@ -198,8 +198,11 @@ complete, readable PCI display-controller identities (`0x03xxxx`) are exposed.
 Chipset SMBus controllers (`0x0c05xx`, including RAM SPD buses) and adapters with
 missing identity are denied before plugin code. Roots and backend factories are
 injectable; tests use temporary trees and fake backends exclusively. Directory
-changes are debounced 250 ms; unchanged metadata emits no changed signal. Removal or changed PCI identity
-revokes old transports before further operations.
+changes are debounced 250 ms; unchanged metadata and route emit no changed signal.
+Removal, changed PCI identity or a changed device node revokes the old connection
+before further operations. Node changes create a fresh adapter generation and
+emit changed, while PCI/name-based public device IDs stay stable. The retired
+backend remains alive only until its existing users finish; it is never reused.
 Stable identity uses PCI address and an adapter-name hash, never the global
 kernel adapter number. Ambiguous duplicate adapter names are excluded.
 
@@ -208,10 +211,25 @@ accepted adapters can obtain a transport, bound permanently to one of at most
 four validated plugin addresses (`0x08..0x77`). Probe receives only
 readByteData; a host gate prevents all writes until strict true, in that same
 module/session. The host caps reads at 64 and uses the normal 1000 ms watchdog.
+Host wrappers capture their required JavaScript intrinsics before evaluating any
+plugin module. Probe wrapper construction and Probe share one watchdog budget;
+module/metadata loading, adapter argument construction and MatchAdapter are also
+guarded. Device/SMBus wrapper construction, parameter accessor definition,
+invocation/exception normalization and packet-type helpers use the same captured
+intrinsics and execute under a guard.
 Bus errors, exceptions and false results are ordinary absence; no device failure
 or retry loop results. Probes run off the main thread, serialized per adapter,
 at startup and after adapter-set changes. Unrelated HID changes do not repeat
-them. The first positive plugin owns the address. Device creation and probe
+them. Unchanged live sessions survive adapter additions and removals untouched.
+One ownership registry reserves each stable (adapter, address) before a worker
+starts, covering both probing and the entire session. The worker's completion
+handler releases the reservation only after Shutdown, local destruction and a
+successful thread join, including thread-local cleanup. Replacement discovery
+then runs with the current adapter generation. Stop requests never release a
+reservation. After three seconds a retiring worker that has not ended is reported
+and its address is quarantined against replacement until daemon restart; the
+event loop remains responsive and no second owner is admitted.
+The first positive plugin owns the address. Device creation and probe
 outcomes are audited with adapter name, PCI IDs, slave and plugin file name, never
 reply bytes. Initialize failures publish failed snapshots, suppress Render and
 bus access, and still attempt one bounded Shutdown callback.
@@ -244,6 +262,12 @@ work; detached helper state retains the descriptor/buffers until the kernel
 returns, then closes it. The already submitted kernel operation cannot be
 cancelled; no subsequent payload is submitted by that helper. Adapter mutex
 waits are also bounded to 250 ms. EINTR is handled within the deadline.
+
+Suspend stops all sessions and waits asynchronously for their full thread exits.
+If resume arrives early, it remains pending. Once all workers have been joined,
+resume retires every cached SMBus connection, rescans routes, and only then
+allows fresh probes. The next probe opens a new backend lazily, including when
+the node number did not change; no pre-suspend descriptor is reused.
 
 SMBus defaults to enabled. `OMANEON_SMBUS=0` or `{"smbus":false}` in
 `<config dir>/config.json` disables construction of the SMBus enumerator, so no
