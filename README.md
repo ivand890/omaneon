@@ -4,7 +4,7 @@ RGB lighting engine for [Omarchy](https://omarchy.org): one effect painted
 across every device you own, a layout editor to place them, and device
 plugins that make new hardware easy to add.
 
-> Status: daemon skeleton implemented. Nothing drives hardware yet. See
+> Status: daemon, plugin workers and Linux hidraw access implemented. Real device plugins come next. See
 > [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What it will do
@@ -32,13 +32,38 @@ wayland), all part of Omarchy.
 omaneon daemon               # Run in the foreground without a display
 omaneon status               # Human-readable status
 omaneon status --json        # Machine-readable status
-omaneon                      # Open the status window
+omaneon devices              # Device names, states and LED counts
+omaneon devices --json       # Full layouts and parameter values
+omaneon color '#ff0000'      # Set the shared fill color (also accepts --json)
+omaneon color               # Read the fill color
+omaneon                      # Open the device and color window
 systemctl --user enable --now omaneon.service
 ```
 
-The installed user unit follows the graphical session. Status exits 0 when
+For a hardware-free demo from the source tree, start the daemon with
+`OMANEON_VIRTUAL_DEVICES=2 OMANEON_PLUGIN_PATH=$PWD/plugins build/omaneon daemon`.
+The frame loop fills virtual LEDs at 30 fps. It starts with the Omarchy accent
+(or white when unavailable); color changes last until the daemon restarts.
+Plugins are loaded from `OMANEON_PLUGIN_PATH` if set, otherwise the user plugin
+directory followed by `/usr/share/omaneon/plugins`.
+
+The installed user unit follows the graphical session. CLI requests exit 0 when
 running, 3 when absent, and 1 on protocol or timeout errors. Invalid command
 arguments exit 2. The daemon refuses to run as root.
+
+## Device permissions
+
+The package ships per-device udev rules granting hidraw access to the active
+local session. The daemon runs as your user, never as root. From a source build,
+install the rules manually:
+
+```sh
+sudo install -Dm644 pkgbuild/60-omaneon.rules /usr/lib/udev/rules.d/60-omaneon.rules
+```
+
+Reboot, then reconnect the device so the rules take effect. Currently the file
+covers Nollie 8 v2 in preparation for its plugin; no real HID plugin is bundled
+and the daemon opens only endpoints accepted by a matching plugin.
 
 ## Shortcuts
 

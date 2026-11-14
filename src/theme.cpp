@@ -61,7 +61,7 @@ void Theme::refreshRounding() {
     m_roundingTimeout.start();
 }
 
-QString Theme::readAccent(const QString &path) {
+QString Theme::readAccent(const QString &path, const QString &fallback) {
     QFile file(path);
     if (file.open(QIODevice::ReadOnly)) {
         const QRegularExpression expression(R"re(^\s*accent\s*=\s*["'](#[0-9a-fA-F]{6})["'])re",
@@ -70,7 +70,7 @@ QString Theme::readAccent(const QString &path) {
         if (match.hasMatch())
             return match.captured(1);
     }
-    return "#FFD60A";
+    return fallback;
 }
 
 // Black or white, whichever reads on the accent (WCAG relative luminance).

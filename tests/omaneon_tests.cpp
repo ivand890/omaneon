@@ -5,6 +5,7 @@
 
 #include "cli.h"
 #include "daemon.h"
+#include "virtualenumerator.h"
 #include "daemonclient.h"
 #include <QLocalSocket>
 #include <QJsonDocument>
@@ -18,6 +19,7 @@
 
 class OmaneonTests : public QObject {
     Q_OBJECT
+    VirtualEnumerator m_enumerator;
 
 private slots:
     void cliParsing()
@@ -38,7 +40,7 @@ private slots:
     void socketRoundTrips()
     {
         QTemporaryDir dir;
-        Daemon daemon(dir.filePath("daemon.sock")); QString error;
+        Daemon daemon(dir.filePath("daemon.sock"), &m_enumerator, {}); QString error;
         QVERIFY2(daemon.start(&error), qPrintable(error));
         QLocalSocket first, second;
         first.connectToServer(dir.filePath("daemon.sock"));
@@ -59,7 +61,7 @@ private slots:
         QVERIFY(status.value("uptimeSeconds").toInteger() >= 0);
         QTRY_VERIFY(second.canReadLine());
         QVERIFY(QJsonDocument::fromJson(second.readLine()).object().value("id").isNull());
-        Daemon duplicate(dir.filePath("daemon.sock"));
+        Daemon duplicate(dir.filePath("daemon.sock"), &m_enumerator, {});
         QVERIFY(!duplicate.start(&error));
         QVERIFY(QFile::exists(dir.filePath("daemon.sock")));
         first.write("{\"method\":\"ping\"}\n");
@@ -80,7 +82,7 @@ private slots:
     void protocolErrors()
     {
         QFETCH(QByteArray, line); QFETCH(QString, code);
-        QTemporaryDir dir; Daemon daemon(dir.filePath("daemon.sock")); QString error;
+        QTemporaryDir dir; Daemon daemon(dir.filePath("daemon.sock"), &m_enumerator, {}); QString error;
         QVERIFY(daemon.start(&error));
         QLocalSocket socket, healthy;
         socket.connectToServer(dir.filePath("daemon.sock"));
@@ -111,10 +113,10 @@ private slots:
         QCOMPARE(::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
         ::close(fd);
         QString error;
-        { Daemon daemon(path); QVERIFY2(daemon.start(&error), qPrintable(error)); }
+        { Daemon daemon(path, &m_enumerator, {}); QVERIFY2(daemon.start(&error), qPrintable(error)); }
         QVERIFY(!QFile::exists(path));
         QLocalServer listener; QVERIFY(listener.listen(path));
-        Daemon daemon(path); QVERIFY(!daemon.start(&error));
+        Daemon daemon(path, &m_enumerator, {}); QVERIFY(!daemon.start(&error));
         QVERIFY(QFile::exists(path));
         QLocalSocket client; client.connectToServer(path);
         QTRY_COMPARE(client.state(), QLocalSocket::ConnectedState);
@@ -130,7 +132,7 @@ private slots:
         bool failed = false;
         client.request("ping", {}, [&](const QJsonObject &, const QString &error) { failed = !error.isEmpty(); });
         QVERIFY(failed);
-        auto daemon = std::make_unique<Daemon>(path); QString error;
+        auto daemon = std::make_unique<Daemon>(path, &m_enumerator, QStringList{}); QString error;
         QVERIFY(daemon->start(&error));
         QTRY_VERIFY(client.connected());
         QTRY_COMPARE(client.status().value("protocol").toInt(), 1);
@@ -140,14 +142,14 @@ private slots:
         daemon.reset();
         QTRY_VERIFY(!client.connected());
         QVERIFY(client.status().isEmpty());
-        daemon = std::make_unique<Daemon>(path); QVERIFY(daemon->start(&error));
+        daemon = std::make_unique<Daemon>(path, &m_enumerator, QStringList{}); QVERIFY(daemon->start(&error));
         QTRY_VERIFY(client.connected());
     }
 
     void fragmentedAndMaximumLine()
     {
         QTemporaryDir dir; const auto path = dir.filePath("daemon.sock");
-        Daemon daemon(path); QString error; QVERIFY(daemon.start(&error));
+        Daemon daemon(path, &m_enumerator, {}); QString error; QVERIFY(daemon.start(&error));
         QLocalSocket socket; socket.connectToServer(path);
         QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
         const QByteArray prefix = "{\"method\":\"ping\",\"params\":{\"padding\":\"";
@@ -184,6 +186,7 @@ private slots:
         Theme theme(dir.path());
         QCOMPARE(theme.accent(), QString("#FFD60A"));
         QCOMPARE(theme.accentForeground(), QString("black"));
+        QVERIFY(Theme::readAccent(dir.filePath("missing"), {}).isEmpty());
     }
 
     void themeReadsAccent()
@@ -264,5 +267,17 @@ private:
     }
 };
 
-QTEST_MAIN(OmaneonTests)
+int runPluginTests(int argc, char **argv);
+int runDeviceTests(int argc, char **argv);
+int runHidrawTests(int argc, char **argv);
+
+int main(int argc, char **argv)
+{
+    QGuiApplication app(argc, argv);
+    OmaneonTests tests;
+    int result = QTest::qExec(&tests, argc, argv);
+    result |= runPluginTests(argc, argv);
+    result |= runDeviceTests(argc, argv);
+    return result | runHidrawTests(argc, argv);
+}
 #include "omaneon_tests.moc"

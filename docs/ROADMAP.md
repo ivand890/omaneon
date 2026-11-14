@@ -4,8 +4,10 @@
 
 1. **Daemon skeleton (done).** `omaneon daemon`, the local socket, `omaneon status`,
    the systemd user unit.
-2. **Plugin host.** `docs/PLUGIN-API.md`, the JS host, a virtual device plugin
-   used by tests, hidraw/libusb/i2c access with udev rules.
+2. **Plugin host (done).** JS API and host, virtual transport/plugin, discovery,
+   per-device workers, control methods, Linux hidraw with hotplug and udev rules.
+   Libusb and i2c-dev transports are added by the first milestone needing them;
+   i2c-dev arrives with the ASUS Aura GPU plugin. No real HID plugin is bundled yet.
 3. **Nollie 8 v2 plugin.** First real hardware.
 4. **Effect engine.** Offscreen canvas, sampler, three native effects (solid,
    gradient, rainbow wave).

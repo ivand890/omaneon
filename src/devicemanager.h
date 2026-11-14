@@ -1,0 +1,60 @@
+#pragma once
+
+#include "deviceenumerator.h"
+#include "pluginhost.h"
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QMap>
+#include <QSet>
+#include <functional>
+
+struct DevicePlugin
+{
+    QString path;
+    PluginMetadata metadata;
+};
+
+class DeviceWorker;
+
+class DeviceManager final : public QObject
+{
+    Q_OBJECT
+public:
+    using PropertyReply = std::function<void(const QString &code, const QString &message)>;
+    // The enumerator must outlive the manager and all of its workers.
+    explicit DeviceManager(DeviceEnumerator *enumerator, const QStringList &pluginPaths,
+                           QObject *parent = nullptr);
+    ~DeviceManager() override;
+    static QStringList pluginPaths();
+    void start();
+    void shutdown();
+    QJsonArray devices() const;
+    QJsonArray plugins() const;
+    void setFrame(const QString &id, const QList<QRgb> &colors);
+    void setProperty(const QString &id, const QString &name, const QVariant &value, PropertyReply reply);
+
+signals:
+    void changed();
+
+private:
+    struct Device {
+        DeviceWorker *worker = nullptr;
+        QJsonObject snapshot;
+    };
+    void discover();
+    void remove(const QString &id);
+    DeviceEnumerator *m_enumerator;
+    QStringList m_paths;
+    QList<DevicePlugin> m_plugins;
+    QJsonArray m_pluginList;
+    QMap<QString, Device> m_devices;
+    QSet<DeviceWorker *> m_workers;
+    struct PendingProperty {
+        DeviceWorker *worker = nullptr;
+        PropertyReply callback;
+    };
+    QMap<quint64, PendingProperty> m_replies;
+    quint64 m_ticket = 0;
+    bool m_started = false;
+    bool m_stopping = false;
+};

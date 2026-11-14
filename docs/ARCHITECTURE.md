@@ -1,7 +1,8 @@
 # Architecture
 
-The daemon skeleton and control socket are implemented. Rendering and device
-components below remain planned (see [DECISIONS.md](DECISIONS.md)).
+The daemon, control socket, virtual device discovery and per-device JavaScript
+workers and Linux hidraw access are implemented. Effect rendering remains planned
+(see [DECISIONS.md](DECISIONS.md)).
 
 ```text
             omaneon (window, CLI)
@@ -28,7 +29,14 @@ components below remain planned (see [DECISIONS.md](DECISIONS.md)).
 3. The device manager hands each device its colors.
 4. The plugin for that device turns colors into packets and writes them.
 
-Effects use normalized coordinates, so they do not depend on canvas size.
+The current loop uses a static fill at a target 30 fps (`Daemon::FramesPerSecond`).
+Its in-memory color starts from the Omarchy accent, falling back to white when
+no valid accent is available. `Daemon::FrameSource` takes a device snapshot and
+returns a compact `QList<QRgb>` in LED order. The future renderer/sampler replaces
+this function without changing DeviceManager. The frame timer runs on the main
+thread; slow devices drop frames independently.
+
+Effects will use normalized coordinates, so they do not depend on canvas size.
 
 ## Layout
 
@@ -42,7 +50,92 @@ One JavaScript file per device or device family, in `plugins/` (bundled) or
 `~/.config/omaneon/plugins/` (user). A plugin exports metadata functions and
 lifecycle functions (`Initialize`, `Render`, `Shutdown`), and writes to the
 device through a small `device` object the host provides. The full API is
-specified in `docs/PLUGIN-API.md` (to be written in milestone 2).
+specified in [PLUGIN-API.md](PLUGIN-API.md).
+
+`DeviceEnumerator` supplies endpoint candidates (bus, VID/PID, interface, usage,
+usage page, collection, path, serial and name), a hotplug `changed` signal and
+`open(endpoint, error)`. Enumeration and mutations belong on the main thread;
+open runs on a worker and must be thread-safe, bounded and safe during removal.
+It returns an owned transport created on the calling thread. `VirtualEnumerator`
+exposes `OMANEON_VIRTUAL_DEVICES` endpoints (default zero), permits hotplug in tests
+and opens only VirtualTransport, which records packets and scripts replies.
+
+Plugin directories come from `OMANEON_PLUGIN_PATH` (colon-separated) when set,
+otherwise `~/.config/omaneon/plugins` then `/usr/share/omaneon/plugins`. An empty
+override disables discovery. Each directory's `.js` files are sorted by name.
+Every plugin is probed without a transport; invalid plugins are listed with their
+errors and skipped. The first plugin claiming a bus and VID/PID wins; IDs apply
+only to HID. Later conflicts are listed as rejected. Endpoint matching uses bus,
+then HID IDs, then the optional Validate function on the device worker. A false
+Validate removes the candidate without opening it; exceptions fail only that
+candidate. Plugins are discovered at manager startup; hotplug re-enumerates
+endpoints without reloading plugins.
+
+DeviceManager lives on the daemon thread and publishes snapshots. Each matched
+endpoint has one worker QThread. That worker creates, uses and destroys its
+PluginHost, QJSEngine and transport. States are `starting`, `running`, `failed`;
+failed snapshots retain an error until unplug. IDs are `virtual:<index>` or
+`hid:<four-digit-hex-vid>:<four-digit-hex-pid>:<USB-interface-topology>`.
+A device's display name, grid, LEDs and parameter values are published after
+initialization and whenever a lifecycle call or property update changes them.
+
+Each worker has a mutex-protected mailbox containing at most one pending compact
+frame. Submission replaces that frame without waiting for JavaScript. The worker
+releases the mutex before calling JavaScript or a transport. A frame overtaken
+by an LED-count change is discarded. Parameter requests are validated by the host
+on the worker and acknowledged asynchronously; at most 256 may wait per device.
+Removal hides the device immediately and requests stop without joining on the
+main thread. Worker completion resolves unapplied parameter requests with an
+error. Replug starts a separate worker; late snapshots cannot modify it.
+
+On shutdown all workers are stopped together, discard pending frames and call
+Shutdown on their own threads if initialized and healthy. Workers are joined
+before the enumerator or manager is destroyed. Each host has a persistent native
+watchdog independent of its event loop; each JS call has a 1000 ms budget. Stops
+are checked between startup stages, so shutdown waits at most an active JS call
+plus Shutdown, normally within two seconds. A three-second join bound detects a
+violation of the native transport contract as a fatal internal error. The watchdog
+cannot preempt blocked C++; future transports must bound every native operation.
+
+## Device access
+
+The daemon combines VirtualEnumerator with HidrawEnumerator. The latter reads
+USB endpoints from sysfs without opening device nodes. It finds the USB interface
+number in an ancestor's `bInterfaceNumber` and the first top-level collection's
+usage page and usage in the HID report descriptor. Non-USB buses are ignored.
+Serial numbers are discarded, never published or used for identity. Endpoint IDs
+use USB topology and interface, for example `hid:16d2:1f01:1-13.2:1.0`, so hidraw
+node renumbering preserves identity. Moving to another USB port changes identity.
+If the USB interface path is unavailable, HID_PHYS supplies a controller/topology
+fallback with the interface number appended.
+
+QFileSystemWatcher watches the dev root and sysfs hidraw class (and existing
+parents), debouncing directory events for 250 ms. A rescan emits changed only
+when endpoint metadata changes; node renumbering updates the internal open map.
+Both roots are injectable for tests. The endpoint list and node map are protected
+by a mutex because open runs on a device worker.
+
+Only a plugin matching bus and VID/PID, and accepting Validate, can cause an open.
+No real HID plugin is bundled yet, so default discovery opens no real device.
+HidrawTransport owns a nonblocking, close-on-exec descriptor. Reads use poll with
+up to a 1000 ms timeout; writes use a 250 ms deadline and reject short reports.
+Output writes and feature ioctls share one persistent helper per transport,
+started lazily and fed through a single-operation mailbox with a 250 ms deadline:
+Linux drivers can ignore O_NONBLOCK for these requests. The helper owns a private
+descriptor and buffers. After a timeout the transport permanently refuses further
+requests and detaches the helper; shared state survives until the kernel returns
+and the helper closes its descriptor. Healthy helpers stop and join at destruction.
+Socket descriptors are identified once at construction and use send with
+MSG_NOSIGNAL; hidraw descriptors use write directly.
+Unplug and permission errors fail the device. Failed snapshots remain until
+removal and are never automatically reopened while still present; replug starts
+a fresh worker.
+
+The package ships `60-omaneon.rules` with per-device hidraw `uaccess` grants for
+the active local session. Source users install that file manually (see README).
+Access errors explain the rules requirement; the daemon never needs root.
+Libusb and i2c-dev will be introduced by the first milestones needing them,
+including i2c-dev for the ASUS Aura GPU plugin.
 
 ## Theme
 
@@ -60,14 +153,36 @@ socket is removed. The daemon removes its socket on graceful shutdown.
 Messages are newline-delimited UTF-8 JSON objects, with at most 1 MiB before
 the newline. Connections support multiple requests and concurrent clients.
 Requests have `{"id": <any JSON value>, "method": "<name>", "params": {}}`;
-`params` is optional and currently unused. Responses echo `id` with either
-`"result": { ... }` or `"error": {"code": "<snake_case>", "message": "<English>"}`.
+`params` is optional (defaults to `{}`) and must be an object. Extra parameter
+keys are ignored for forward compatibility. Responses echo `id` with either
+`"result": <object or array>` or `"error": {"code": "<snake_case>", "message": "<English>"}`.
 Missing IDs and unparseable requests use a null response ID.
 
 | Method | Result |
 |---|---|
 | `ping` | `{}` |
-| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0}` |
+| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30}` |
+| `devices.list` | Array of device snapshots (below) |
+| `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
+| `plugins.list` | Array of `{"name":"…","path":"…","state":"loaded" or "rejected","error":"…"}` |
+| `color.get` | `{"color":"#rrggbb"}` |
+| `color.set` | Params: `{"color":"#rrggbb"}` (exactly six hex digits, case insensitive); returns the normalized lowercase color |
+
+A device snapshot is `{"id":"virtual:0","name":"Omaneon Virtual Strip",
+"plugin":"virtual.js","type":"virtual","state":"running","error":"",
+"size":[4,1],"leds":[{"name":"LED 1","x":0,"y":0},…],
+"parameters":[{"property":"ledCount","label":"LED count","type":"number",
+"default":4,"min":1,"max":16,"step":1,"value":4},…]}`. Parameter entries contain
+the plugin's validated spec plus the current `value`. Error text is empty for
+healthy devices. Status counts all visible devices, including failed/starting
+ones; `fps` is the configured frame-loop target, not measured throughput.
+
+`devices.setProperty` requires nonempty string `id` and `property` and a `value`
+whose type and bounds follow the plugin spec. Invalid updates never fail a
+healthy device. A successful reply confirms the parameter value; plugin-driven
+layout changes become visible after the next render. Replies can arrive out of
+request order; clients correlate them by ID. Color is in-memory state and is
+reset on restart; it is shared by all devices using the default frame source.
 
 Uptime is monotonic whole seconds since listening started.
 
@@ -78,8 +193,11 @@ Uptime is monotonic whole seconds since listening started.
 | `missing_method` | Absent, empty or non-string method |
 | `unknown_method` | Unrecognized method name |
 | `line_too_long` | Line exceeds 1 MiB; that client is closed after the error |
+| `invalid_params` | Params is not an object, required fields are missing/wrongly typed, or a parameter value is invalid |
+| `device_not_found` | No device with the supplied ID |
+| `device_unavailable` | Device is starting, failed, stopping, or its parameter queue is full |
 
 Other request errors keep the connection open. The shared async client has
-per-request timeouts; the window retries connections and refreshes status
-once per second. CLI status emits a single object containing `running: true`
+per-request timeouts and supports array results; the window retries connections
+and refreshes status, devices and color about once per second. CLI status emits a single object containing `running: true`
 and the status fields, or `{"running":false}` when no daemon is listening.

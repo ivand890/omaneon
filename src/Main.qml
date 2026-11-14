@@ -8,7 +8,7 @@ ApplicationWindow {
     width: 960
     height: 680
     minimumWidth: 640
-    minimumHeight: 460
+    minimumHeight: 560
     visible: true
     title: qsTr("Omaneon")
     color: "#0e0e10"
@@ -30,7 +30,8 @@ ApplicationWindow {
         LayoutMirroring.childrenInherit: true
 
         ColumnLayout {
-            anchors.centerIn: parent
+            anchors.fill: parent
+            anchors.margins: 32
             spacing: 16
             Label { text: qsTr("Omaneon"); font.pixelSize: 32; Layout.alignment: Qt.AlignHCenter }
             Label {
@@ -51,6 +52,92 @@ ApplicationWindow {
                 text: qsTr("Start the daemon with:\nsystemctl --user start omaneon")
                 horizontalAlignment: Text.AlignHCenter
                 Layout.alignment: Qt.AlignHCenter
+            }
+            Label {
+                text: qsTr("Devices")
+                font.pixelSize: 22
+            }
+            Label {
+                visible: daemonClient.connected && daemonClient.devices.length === 0
+                text: qsTr("No devices found")
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                ColumnLayout {
+                    width: parent.width
+                    Repeater {
+                        model: daemonClient.devices
+                        delegate: ColumnLayout {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Label {
+                                text: qsTr("%1 · %2 · %3 LEDs").arg(modelData.name)
+                                    .arg(modelData.state === "running" ? qsTr("Running")
+                                         : modelData.state === "starting" ? qsTr("Starting") : qsTr("Failed"))
+                                    .arg(modelData.leds.length)
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                            }
+                            Label {
+                                visible: modelData.state === "failed"
+                                text: modelData.error
+                                color: "#ff9999"
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                            }
+                        }
+                    }
+                }
+            }
+            Label {
+                text: qsTr("Fill color")
+                font.pixelSize: 22
+            }
+            RowLayout {
+                enabled: daemonClient.connected
+                Repeater {
+                    model: ["#ff0000", "#00ff00", "#0088ff", "#ffffff"]
+                    delegate: Button {
+                        required property string modelData
+                        Layout.preferredWidth: 40
+                        Layout.preferredHeight: 40
+                        Accessible.name: qsTr("Set color %1").arg(modelData)
+                        background: Rectangle {
+                            color: modelData
+                            radius: 6
+                            border.width: daemonClient.fillColor === modelData ? 3 : 0
+                            border.color: Material.accent
+                        }
+                        onClicked: daemonClient.setFillColor(modelData)
+                    }
+                }
+                TextField {
+                    id: colorField
+                    Layout.preferredWidth: 140
+                    placeholderText: qsTr("#rrggbb")
+                    Accessible.name: qsTr("Hex color")
+                    Binding {
+                        target: colorField
+                        property: "text"
+                        value: daemonClient.fillColor
+                        when: !colorField.activeFocus
+                        restoreMode: Binding.RestoreNone
+                    }
+                    onAccepted: daemonClient.setFillColor(text)
+                }
+                Button {
+                    text: qsTr("Apply")
+                    onClicked: daemonClient.setFillColor(colorField.text)
+                }
+            }
+            Label {
+                visible: daemonClient.error.length > 0
+                text: daemonClient.error
+                color: "#ff9999"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
             }
             Label {
                 visible: win.helpVisible

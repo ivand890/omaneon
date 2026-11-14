@@ -4,5 +4,16 @@
   "Daemon is not running": "Daemon is not running",
   "Version: %1\nPID: %2\nUptime: %3 seconds": "Version: %1\nPID: %2\nUptime: %3 seconds",
   "Start the daemon with:\nsystemctl --user start omaneon": "Start the daemon with:\nsystemctl --user start omaneon",
-  "? — Show shortcuts\nQ — Quit": "? — Show shortcuts\nQ — Quit"
+  "? — Show shortcuts\nQ — Quit": "? — Show shortcuts\nQ — Quit",
+  "Devices": "Devices",
+  "No devices found": "No devices found",
+  "%1 · %2 · %3 LEDs": "%1 · %2 · %3 LEDs",
+  "Running": "Running",
+  "Starting": "Starting",
+  "Failed": "Failed",
+  "Fill color": "Fill color",
+  "Set color %1": "Set color %1",
+  "#rrggbb": "#rrggbb",
+  "Hex color": "Hex color",
+  "Apply": "Apply"
 }

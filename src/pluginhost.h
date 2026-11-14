@@ -1,0 +1,98 @@
+#pragma once
+
+#include "transport.h"
+#include <QJSValue>
+#include <QObject>
+#include <QPoint>
+#include <QSize>
+#include <QVariant>
+#include <functional>
+#include <memory>
+#include <QRgb>
+
+class QJSEngine;
+
+struct PluginMetadata
+{
+    QString name;
+    QString publisher;
+    QString type;
+    int vendorId = 0;
+    int productId = 0;
+    QSize size;
+    QStringList ledNames;
+    QList<QPoint> ledPositions;
+    QList<QVariantMap> parameters;
+};
+
+class PluginHost final : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString name READ name WRITE setName)
+
+public:
+    explicit PluginHost(Transport *transport = nullptr, int budgetMs = 1000,
+                        QObject *parent = nullptr);
+    ~PluginHost() override;
+    bool load(const QString &path);
+    // Probe engines have no transport and cannot perform device I/O.
+    static bool probe(const QString &path, PluginMetadata *metadata, QString *error,
+                      const QVariantMap &endpoint = {}, bool *accepted = nullptr, int budgetMs = 1000);
+    bool validateEndpoint(const QVariantMap &endpoint, bool *accepted);
+    void attachTransport(Transport *transport);
+    bool initialize();
+    bool render(const QList<QList<int>> &colors);
+    bool renderFrame(const QList<QRgb> &colors);
+    QVariantMap values() const { return m_values; }
+    bool shutdown(bool suspending);
+    bool setProperty(const QString &property, const QVariant &value);
+    const PluginMetadata &metadata() const;
+    QString error() const;
+    bool failed() const;
+    QString name() const;
+    void setName(const QString &name);
+
+    Q_INVOKABLE QJSValue write(QJSValue bytes, QJSValue length);
+    Q_INVOKABLE QJSValue read(QJSValue length, QJSValue timeoutMs);
+    Q_INVOKABLE QJSValue sendFeatureReport(QJSValue bytes, QJSValue length);
+    Q_INVOKABLE QJSValue getFeatureReport(QJSValue reportId, QJSValue length);
+    Q_INVOKABLE QJSValue color(QJSValue x, QJSValue y);
+    Q_INVOKABLE QJSValue colors();
+    Q_INVOKABLE void setLeds(QJSValue names, QJSValue positions);
+    Q_INVOKABLE void setSize(QJSValue size);
+    Q_INVOKABLE void pause(QJSValue ms);
+    Q_INVOKABLE void log(const QString &message);
+    Q_INVOKABLE QJSValue property(const QString &name);
+
+signals:
+    void messageLogged(const QString &message);
+
+private:
+    struct Watchdog;
+    QJSEngine *m_engine;
+    std::unique_ptr<Watchdog> m_watchdog;
+    Transport *m_transport;
+    QJSValue m_module;
+    PluginMetadata m_metadata;
+    QVariantMap m_values;
+    QList<QRgb> m_colors;
+    QString m_error;
+    QString m_name;
+    QString m_path;
+    int m_budgetMs;
+    bool m_guardActive = false;
+    bool m_loaded = false;
+    bool m_initialized = false;
+    bool m_stopped = false;
+    bool m_failed = false;
+
+    bool loadMetadata(const QString &path);
+    bool fail(const QString &message);
+    bool guarded(const std::function<QJSValue()> &operation, QJSValue *result);
+    bool call(const QString &exportName, QJSValue *result, const QJSValueList &args = {});
+    bool layout(QJSValue size, QJSValue names, QJSValue positions, PluginMetadata *out);
+    bool parameterValue(const QVariantMap &spec, const QVariant &value) const;
+    QJSValue jsError(const QString &message);
+    QJSValue transfer(QJSValue bytes, QJSValue length, bool feature);
+    QJSValue byteArray(const QByteArray &bytes);
+};
