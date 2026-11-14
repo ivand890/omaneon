@@ -16,7 +16,7 @@
 5. **Layout editor (done).** Place, move, rotate and resize devices in the window.
 6. **Omarchy theme sync (done).** Live palette inputs, linked color defaults, Theme breathe and Aurora.
 7. **MSI Mystic Light plugin (done).**
-8. **ASUS Aura GPU plugin (SMBus).**
+8. **ASUS Aura GPU plugin (SMBus; implemented; hardware check pending).**
 9. **Package.** PKGBUILD with the service and udev rules, README screenshot.
 
 ## After the MVP

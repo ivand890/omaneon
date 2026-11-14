@@ -2,6 +2,6 @@
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="16d2", ATTRS{idProduct}=="1f01", TAG+="uaccess"
 # MSI MPG Z690 CARBON WIFI (first collection usage 0001:0000 selected by the plugin)
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="7d30", TAG+="uaccess"
-# NVIDIA GPU display adapters only; pending plugin: ASUS Aura GPU.
+# ASUS Aura GPU plugin: NVIDIA GPU display adapters only.
 # PCI display ancestry is also required, matching the host's immutable deny policy.
 SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter*", ATTRS{class}=="0x03????", TAG+="uaccess"

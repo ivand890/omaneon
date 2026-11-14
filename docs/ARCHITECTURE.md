@@ -151,8 +151,8 @@ a fresh worker.
 The package ships `60-omaneon.rules` with per-device hidraw `uaccess` grants for
 the active local session. Source users install that file manually (see README).
 Access errors explain the rules requirement; the daemon never needs root.
-Libusb remains reserved for a future device. SMBus host support is implemented;
-no SMBus hardware plugin is bundled yet.
+Libusb remains reserved for a future device. SMBus host support and the ASUS Aura GPU
+plugin are implemented; GPU hardware validation is pending.
 
 ### SMBus access
 
@@ -180,6 +180,14 @@ them. The first positive plugin owns the address. Device creation and probe
 outcomes are audited with adapter name, PCI IDs, slave and plugin path, never
 reply bytes. Initialize failures publish failed snapshots, suppress Render and
 bus access, and still attempt one bounded Shutdown callback.
+
+For the ASUS NVIDIA ENE plugin at 0x67, all sixteen read-only signature bytes
+(commands 0xA0..0xAF returning 0x00..0x0F) constitute positive ENE identification
+under decision 16. This authorizes only pointer writes for firmware reads at
+0x1000..0x100F. Exact supported GPU firmware with NUL/space padding then authorizes
+configuration reads; a validated count of 1..10 and original direct flag of 0/1
+are required before takeover. One plugin gate enforces stage-specific operations,
+register ranges and values, including cleanup; a bus error ends write authority.
 
 SmbusTransport exposes four bound operations through device.smbus. Every device
 on an adapter shares one backend and mutex, covering slave selection and one

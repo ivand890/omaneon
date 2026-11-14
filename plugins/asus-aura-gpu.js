@@ -1,0 +1,272 @@
+// Source: docs/protocols/asus-aura-gpu-ene.md, describing the Apache-2.0 Hypercolor
+// project's documentation and driver behavior. Original implementation from notes; no code ported.
+export function Name() {
+    return "ASUS Aura GPU (NVIDIA, ENE)";
+}
+
+export function Publisher() {
+    return "Omaneon";
+}
+
+export function Type() {
+    return "smbus";
+}
+
+export function Addresses() {
+    return [0x67];
+}
+
+let adapterName = "";
+let stage = "probe";
+let failed = false;
+let takenOver = false;
+let pointer = null;
+let count = 1;
+let countValidated = false;
+let originalDirect = null;
+let lastFrame = null;
+let callsSinceFull = 0;
+
+export function MatchAdapter(adapter) {
+    const accepted = adapter.pciVendor === 0x10de && adapter.pciSubsystemVendor === 0x1043
+        && Number.isInteger(adapter.pciClass) && adapter.pciClass >= 0x030000
+        && adapter.pciClass <= 0x03ffff && typeof adapter.name === "string"
+        && adapter.name.startsWith("NVIDIA i2c adapter");
+    // Retain only diagnostic metadata; matching neither touches the bus nor grants write authority.
+    if (accepted) {
+        adapterName = adapter.name;
+    }
+    return accepted;
+}
+
+export function Size() {
+    return [count, 1];
+}
+
+export function LedNames() {
+    const names = [];
+    for (let led = 0; led < count; ++led) {
+        names.push("GPU LED " + (led + 1));
+    }
+    return names;
+}
+
+export function LedPositions() {
+    const positions = [];
+    for (let led = 0; led < count; ++led) {
+        positions.push([led, 0]);
+    }
+    return positions;
+}
+
+export function ControllableParameters() {
+    return [];
+}
+
+function inRange(value, low, high) {
+    return Number.isInteger(value) && value >= low && value <= high;
+}
+
+function identityAddress(address) {
+    return inRange(address, 0x1000, 0x100f);
+}
+
+function configAddress(address) {
+    return inRange(address, 0x1c00, 0x1c3f)
+        || (countValidated && address === 0x8020);
+}
+
+function colorAddress(address) {
+    return countValidated && inRange(count, 1, 10)
+        && inRange(address, 0x8100, 0x8100 + 3 * count - 3) && (address - 0x8100) % 3 === 0;
+}
+
+function busOperation(operation, value, probeBus) {
+    // Every bus access passes this stage/range gate, including pointer selection and cleanup.
+    let allowed = false;
+    if (!failed && stage !== "released") {
+        if (operation === "signature") {
+            allowed = stage === "probe" && inRange(value, 0xa0, 0xaf);
+        } else if (operation === "pointer") {
+            allowed = (stage === "identity" && identityAddress(value))
+                || (stage === "config" && configAddress(value))
+                || (stage === "owned" && (value === 0x8020 || colorAddress(value)));
+        } else if (operation === "read") {
+            allowed = (stage === "identity" && identityAddress(pointer))
+                || (stage === "config" && configAddress(pointer));
+        } else if (operation === "byte") {
+            allowed = pointer === 0x8020 && (originalDirect === 0 || originalDirect === 1)
+                && ((stage === "config" && countValidated && value === 1)
+                    || (stage === "owned" && value === originalDirect));
+        } else if (operation === "block") {
+            allowed = stage === "owned" && colorAddress(pointer) && Array.isArray(value)
+                && value.length === 3 && value.every(byte => inRange(byte, 0, 255));
+        }
+    }
+    if (!allowed) {
+        throw new Error("Aura GPU operation outside the session allow-list");
+    }
+    try {
+        if (operation === "signature") {
+            return probeBus.readByteData(value);
+        }
+        if (operation === "pointer") {
+            // SMBus sends the low word byte first; ENE expects the high address byte first.
+            device.smbus.writeWordData(0x00, ((value & 255) << 8) | (value >> 8));
+            pointer = value;
+            device.pause(1);
+            return;
+        }
+        // Consume each pointer once: a failed transfer must never leave a reusable data target.
+        pointer = null;
+        if (operation === "read") {
+            return device.smbus.readByteData(0x81);
+        }
+        if (operation === "byte") {
+            return device.smbus.writeByteData(0x01, value);
+        }
+        return device.smbus.writeBlockData(0x03, value);
+    } catch (error) {
+        failed = true;
+        pointer = null;
+        lastFrame = null;
+        throw error;
+    }
+}
+
+export function Probe(bus) {
+    if (stage !== "probe" || failed) {
+        return false;
+    }
+    for (let byte = 0; byte < 16; ++byte) {
+        if (busOperation("signature", 0xa0 + byte, bus) !== byte) {
+            stage = "released";
+            return false;
+        }
+    }
+    // The complete read-only signature identifies ENE, authorizing only firmware pointer reads.
+    stage = "identity";
+    return true;
+}
+
+function readRegister(address) {
+    busOperation("pointer", address);
+    return busOperation("read");
+}
+
+function readRegisters(start, length) {
+    const bytes = [];
+    for (let offset = 0; offset < length; ++offset) {
+        bytes.push(readRegister(start + offset));
+    }
+    return bytes;
+}
+
+// All GPU variants use count offset 3 and direct base 0x8100. The 0008 channel offset differs,
+// but channel IDs have no established spatial interpretation and are deliberately not decoded.
+const variants = [
+    {name: "AUMA0-E6K5-0107", countOffset: 3},
+    {name: "AUMA0-E6K5-0008", countOffset: 3},
+    {name: "AUMA0-E6K5-1107", countOffset: 3},
+    {name: "AUMA0-E6K5-1110", countOffset: 3},
+    {name: "AUMA0-E6K5-1111", countOffset: 3},
+    {name: "AUMA0-E6K5-1113", countOffset: 3}
+];
+
+export function Initialize() {
+    if (stage !== "identity" || failed) {
+        throw new Error("Aura GPU initialization requires the complete ENE signature");
+    }
+    try {
+        const firmware = readRegisters(0x1000, 16);
+        const variant = variants.find(candidate => firmware.every((byte, index) =>
+            index < candidate.name.length ? byte === candidate.name.charCodeAt(index)
+                                          : byte === 0 || byte === 0x20));
+        if (!variant) {
+            throw new Error("Aura GPU unsupported firmware or invalid identity padding");
+        }
+        device.log("Aura GPU adapter: " + adapterName);
+        device.log("Aura GPU firmware: " + variant.name);
+        stage = "config";
+        const configuration = readRegisters(0x1c00, 64);
+        const nextCount = configuration[variant.countOffset];
+        if (!inRange(nextCount, 1, 10)) {
+            throw new Error("Aura GPU LED count must be 1..10");
+        }
+        count = nextCount;
+        countValidated = true;
+        device.log("Aura GPU LED count: " + count);
+        originalDirect = readRegister(0x8020);
+        device.log("Aura GPU original 0x8020: 0x" + originalDirect.toString(16).padStart(2, "0"));
+        if (originalDirect !== 0 && originalDirect !== 1) {
+            throw new Error("Aura GPU unsupported original direct-enable value");
+        }
+        // One Lighting row; the host API has LED names/positions but no segment-label field.
+        device.setLeds([], []);
+        device.setSize(Size());
+        device.setLeds(LedNames(), LedPositions());
+        busOperation("pointer", 0x8020);
+        busOperation("byte", 1);
+        takenOver = true;
+        stage = "owned";
+    } catch (error) {
+        failed = true;
+        lastFrame = null;
+        throw error;
+    }
+}
+
+export function Render() {
+    if (failed || stage !== "owned") {
+        return;
+    }
+    try {
+        const colors = device.colors();
+        if (colors.length !== count * 3 || !colors.every(byte => inRange(byte, 0, 255))) {
+            throw new Error("Aura GPU frame does not match the validated layout");
+        }
+        // No clock is exposed by the API. Sixty Render intervals at the daemon's 30 fps are 2 s.
+        ++callsSinceFull;
+        const full = lastFrame === null || callsSinceFull >= 60;
+        for (let led = 0; led < count; ++led) {
+            const base = 3 * led;
+            if (full || colors.slice(base, base + 3).some((byte, channel) =>
+                byte !== lastFrame[base + channel])) {
+                busOperation("pointer", 0x8100 + base);
+                busOperation("block", [colors[base], colors[base + 2], colors[base + 1]]);
+            }
+        }
+        lastFrame = colors.slice();
+        if (full) {
+            callsSinceFull = 0;
+        }
+    } catch (error) {
+        lastFrame = null;
+        failed = true;
+        throw error;
+    }
+}
+
+export function Shutdown(systemSuspending) {
+    if (stage === "released") {
+        return;
+    }
+    try {
+        if (takenOver && !failed && stage === "owned") {
+            // Whether restoring this flag alone resumes the card's own effect is unverified on hardware.
+            busOperation("pointer", 0x8020);
+            busOperation("byte", originalDirect);
+            device.log("Aura GPU shutdown: original 0x8020 restoration written");
+        } else {
+            device.log("Aura GPU shutdown: restoration not written (failed or no takeover)");
+        }
+    } catch (error) {
+        failed = true;
+        device.log("Aura GPU shutdown: restoration not written (bus error)");
+        throw error;
+    } finally {
+        stage = "released";
+        pointer = null;
+        lastFrame = null;
+    }
+}

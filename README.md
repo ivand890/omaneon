@@ -19,6 +19,9 @@ plugins that make new hardware easy to add.
 
 - Nollie 8 v2: solid colors verified on hardware (2026-11-14).
 - MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`): solid colors verified on hardware (2026-11-14), onboard LEDs and JRAINBOW headers.
+- ASUS Aura GPU (NVIDIA, ENE at 0x67): not yet verified on hardware. Normal shutdown
+  writes the original direct-enable flag (0x8020) back; whether this alone resumes
+  the card's own effect is unverified. Failed sessions issue no restoration writes.
 - Omaneon Virtual Strip: hardware-free testing.
 
 ## Build
@@ -75,7 +78,8 @@ accepted by a matching plugin.
 SMBus host support permits only GPU display-controller adapters with readable
 PCI identity; motherboard SMBus/RAM SPD buses are excluded. Plugins must pass a
 bounded read-only identity probe before the host permits any writes, and each
-slave address is fixed for its session. No SMBus device plugin is bundled yet.
+slave address is fixed for its session. The ASUS Aura GPU plugin supports only
+ASUS NVIDIA display adapters and six exact GPU firmware identities at 0x67.
 The package supplies an NVIDIA GPU adapter uaccess rule and an i2c-dev module-load
 snippet; the daemon always runs unprivileged. To disable SMBus entirely, set
 `OMANEON_SMBUS=0` for the daemon or put `{"smbus": false}` in

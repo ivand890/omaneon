@@ -24,6 +24,7 @@ SOURCES += hidraw_tests.cpp
 
 SOURCES += nollie_tests.cpp
 SOURCES += msi_tests.cpp
+SOURCES += asus_tests.cpp
 
 QT += opengl
 HEADERS += ../src/parameters.h ../src/effectrenderer.h ../src/layout.h ../src/sampler.h

@@ -282,6 +282,7 @@ int runHidrawTests(int argc, char **argv);
 
 int runNollieTests(int argc, char **argv);
 int runMsiTests(int argc, char **argv);
+int runAsusTests(int argc, char **argv);
 
 int runEffectTests(int argc, char **argv);
 
@@ -304,6 +305,7 @@ int main(int argc, char **argv)
     result |= runSmbusTests(argc, argv);
     result |= runNollieTests(argc, argv);
     result |= runMsiTests(argc, argv);
+    result |= runAsusTests(argc, argv);
     result |= runEffectTests(argc, argv);
     return result | runProductTests(argc, argv);
 }

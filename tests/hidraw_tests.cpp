@@ -519,7 +519,7 @@ private slots:
             QString error;
             QVERIFY2(PluginHost::probe(dir.filePath(name), &metadata, &error), qPrintable(error));
             if (metadata.type == "smbus") {
-                // A future bundled SMBus plugin must declare a packaged adapter rule.
+                // Every bundled SMBus plugin must match a packaged adapter rule.
                 QVERIFY(smbusRule);
                 PluginHost host;
                 QVERIFY(host.load(dir.filePath(name)));
