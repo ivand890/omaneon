@@ -151,6 +151,14 @@ Read [PLUGIN-API.md](docs/PLUGIN-API.md), [EFFECT-API.md](docs/EFFECT-API.md) an
 [architecture](docs/ARCHITECTURE.md), [decisions](docs/DECISIONS.md) and
 [roadmap](docs/ROADMAP.md) describe the implementation and remaining work.
 
+Plugin and effect authors must add every visible English name, description,
+parameter label, combo-box label and fixed thrown error to `src/i18n/en.json`.
+The window translates these exact source strings when displayed, following the
+current language even while the daemon keeps running. Keep fixed errors separate
+from dynamic file/line context; computed messages fall back to their source text.
+The catalog completeness test prints the exact missing keys for a mechanical refresh.
+
+
 ## License
 
 [MIT](LICENSE). Third-party attribution is in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

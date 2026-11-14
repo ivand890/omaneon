@@ -99,7 +99,7 @@ void SmbusEnumerator::rescan()
     endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(), [&](const DeviceEndpoint &ep) {
         return nodes.value(ep.path).isEmpty();
     }), endpoints.end());
-    bool different;
+    bool different = false;
     {
         QMutexLocker lock(&m_mutex);
         QMap<QString, QVariantMap> before;
@@ -111,13 +111,16 @@ void SmbusEnumerator::rescan()
         for (const auto &ep : endpoints) {
             after.insert(ep.path, ep.properties());
             auto adapter = m_adapters.value(ep.path);
-            if (adapter && before.value(ep.path) != ep.properties()) {
+            if (adapter && (before.value(ep.path) != ep.properties()
+                || adapter->node != nodes.value(ep.path))) {
                 adapter->present = false;
                 adapter.reset();
+                different = true;
             }
             if (!adapter) {
                 adapter = std::make_shared<SmbusAdapter>();
                 adapter->factory = m_factory;
+                adapter->generation = ++m_generation;
             }
             {
                 std::lock_guard<std::mutex> route(adapter->routeMutex);
@@ -130,7 +133,7 @@ void SmbusEnumerator::rescan()
                 it.value()->present = false;
             }
         }
-        different = before != after;
+        different = different || before != after;
         m_endpoints = endpoints;
         m_adapters = adapters;
     }
@@ -162,4 +165,25 @@ QString SmbusEnumerator::nodePath(const DeviceEndpoint &endpoint) const
     QMutexLocker lock(&m_mutex);
     const auto adapter = m_adapters.value(endpoint.path);
     return adapter ? adapter->node : QString();
+}
+
+quint64 SmbusEnumerator::connectionGeneration(const QString &path) const
+{
+    QMutexLocker lock(&m_mutex);
+    const auto adapter = m_adapters.value(path);
+    return adapter ? adapter->generation : 0;
+}
+
+void SmbusEnumerator::invalidateBackends()
+{
+    QMutexLocker lock(&m_mutex);
+    for (auto &adapter : m_adapters) {
+        // Retire the entire connection so no retained transport can use an old descriptor.
+        adapter->present = false;
+        auto fresh = std::make_shared<SmbusAdapter>();
+        fresh->node = adapter->node;
+        fresh->factory = m_factory;
+        fresh->generation = ++m_generation;
+        adapter = std::move(fresh);
+    }
 }

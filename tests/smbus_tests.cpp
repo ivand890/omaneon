@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QSignalSpy>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <atomic>
@@ -48,6 +49,7 @@ public:
     std::atomic<int> active{0};
     std::atomic<bool> overlap{false};
     int delayUs = 0;
+    std::function<void(const Transaction &)> onTransaction;
 
     QList<Transaction> transactions() const
     {
@@ -71,6 +73,9 @@ public:
                 result = replies.front();
                 replies.pop_front();
             }
+        }
+        if (onTransaction) {
+            onTransaction({kind, address, command, value, bytes, QThread::currentThreadId()});
         }
         --active;
         return result;
@@ -178,6 +183,88 @@ std::shared_ptr<SmbusAdapter> adapter(const std::shared_ptr<FakeSmbusBus> &bus)
     shared->bus = bus;
     return shared;
 }
+
+// The TLS destructor runs after QThread::finished. A replacement must wait for it too.
+struct SessionExit {
+    std::shared_ptr<std::atomic<bool>> ended;
+    ~SessionExit()
+    {
+        QThread::msleep(40);
+        *ended = true;
+    }
+};
+
+struct SessionTrace {
+    std::mutex mutex;
+    QList<QPair<int, int>> log;
+    std::shared_ptr<std::atomic<bool>> lastExit;
+    std::atomic<bool> overlappingOwners{false};
+    std::atomic<bool> useAfterInvalidate{false};
+    std::atomic<int> invalidatedThrough{0};
+    std::atomic<int> probes{0};
+    std::atomic<int> shutdownStarted{0};
+    std::atomic<int> shutdownEnded{0};
+
+    void record(int generation, const Transaction &transaction)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (generation <= invalidatedThrough) {
+            useAfterInvalidate = true;
+        }
+        if (transaction.command == 0xa0) {
+            if (lastExit && !lastExit->load()) {
+                overlappingOwners = true;
+            }
+            lastExit = std::make_shared<std::atomic<bool>>(false);
+            thread_local std::unique_ptr<SessionExit> exit;
+            exit = std::make_unique<SessionExit>();
+            exit->ended = lastExit;
+            ++probes;
+        }
+        if (transaction.command == 0xf0) {
+            ++shutdownStarted;
+        }
+        if (transaction.command == 0xf1) {
+            ++shutdownEnded;
+        }
+        log.append({generation, transaction.command});
+    }
+
+    QList<QPair<int, int>> transactions()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return log;
+    }
+};
+
+class GenerationBuses
+{
+public:
+    std::shared_ptr<SessionTrace> trace = std::make_shared<SessionTrace>();
+    std::atomic<int> opens{0};
+    QList<QString> nodes;
+    QList<std::weak_ptr<FakeSmbusBus>> buses;
+    std::mutex mutex;
+
+    SmbusEnumerator::BusFactory factory(Tree &tree)
+    {
+        const auto dev = tree.dev;
+        return [this, dev](const QString &node) -> std::shared_ptr<SmbusBus> {
+            if (!node.startsWith(dev + '/')) {
+                qFatal("Test backend outside temporary dev root");
+            }
+            const int generation = ++opens;
+            auto bus = std::make_shared<FakeSmbusBus>();
+            bus->onTransaction = [trace = trace, generation](const Transaction &transaction) {
+                trace->record(generation, transaction);
+            };
+            std::lock_guard<std::mutex> lock(mutex);
+            nodes.append(node);
+            buses.append(bus);
+            return bus;
+        };
+    }
+};
 
 constexpr unsigned long functions = I2C_FUNC_SMBUS_READ_BYTE_DATA | I2C_FUNC_SMBUS_WRITE_BYTE_DATA
     | I2C_FUNC_SMBUS_WRITE_WORD_DATA | I2C_FUNC_SMBUS_WRITE_BLOCK_DATA;
@@ -295,7 +382,7 @@ private slots:
         QVERIFY(QFile::link(tree.sys + "/devices/0000:01:00.0/i2c-4", root + "i2c-7"));
         QVERIFY(QFile::link(tree.sys + "/devices/0000:01:00.0/i2c-7", root + "i2c-4"));
         enumerator.rescan();
-        QCOMPARE(changed.size(), 0);
+        QCOMPARE(changed.size(), 1);
         for (auto ep : enumerator.endpoints()) {
             ep.address = 0x67;
             QCOMPARE(ep.id(), ids.value(ep.name));
@@ -627,6 +714,87 @@ private slots:
         QVERIFY(timed.error().contains("budget"));
     }
 
+    void hostHelperIntrinsics_data()
+    {
+        QTest::addColumn<QString>("builtin");
+        QTest::addColumn<bool>("inMatch");
+        QTest::addColumn<bool>("invokePoison");
+        for (const auto &builtin : {"Object.freeze", "Object.create", "Object.assign",
+                                   "Object.defineProperty", "Proxy", "TypeError",
+                                   "Error", "Reflect.apply", "Array.isArray",
+                                   "Uint8Array", "Array.prototype[Symbol.iterator]"}) {
+            for (bool inMatch : {false, true}) {
+                for (bool invokePoison : {false, true}) {
+                    const auto name = QString("%1-%2-%3").arg(builtin,
+                        inMatch ? "match" : "module", invokePoison ? "guarded-call" : "captured");
+                    QTest::newRow(qPrintable(name)) << QString(builtin) << inMatch << invokePoison;
+                }
+            }
+        }
+    }
+
+    void hostHelperIntrinsics()
+    {
+        QFETCH(QString, builtin);
+        QFETCH(bool, inMatch);
+        QFETCH(bool, invokePoison);
+        Tree tree;
+        const auto poison = builtin + " = function() { while (true) {} };";
+        const auto probe = invokePoison ? builtin + "(); return true;"
+            : QString("return bus.readByteData(0xa0) === 0x42;");
+        auto text = source(probe,
+            "if (enabled !== false) throw 'parameter sync'; device.smbus.writeBlockData(1,[1,2]);",
+            {}, {}, inMatch ? poison + "return true;" : "return true;",
+            "[0x67]", inMatch ? QString() : poison);
+        text += "export function ControllableParameters() { return ["
+            "{property:'enabled',label:'Enabled',type:'boolean',default:true}]; }";
+        const auto path = plugin(tree, text);
+        PluginHost host(nullptr, 30);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QVERIFY2(host.load(path), qPrintable(host.error()));
+        bool accepted = false;
+        QVERIFY2(host.matchAdapter({}, &accepted), qPrintable(host.error()));
+        QVERIFY(accepted);
+        SmbusTransport transport(adapter(tree.bus), 0x67);
+        host.attachTransport(&transport);
+        if (invokePoison) {
+            QVERIFY(!host.probeSmbus());
+            QVERIFY(host.failed());
+            QVERIFY2(host.error().contains("budget"), qPrintable(host.error()));
+            QVERIFY(elapsed.elapsed() < 500);
+            QVERIFY(tree.bus->transactions().isEmpty());
+        } else {
+            // Replaced intrinsics must never be consulted by any host helper.
+            QVERIFY2(host.probeSmbus(), qPrintable(host.error()));
+            QVERIFY(host.setProperty("enabled", false));
+            QVERIFY2(host.initialize(), qPrintable(host.error()));
+            QVERIFY(host.shutdown(false));
+            QCOMPARE(tree.bus->transactions().size(), 2);
+        }
+    }
+
+    void parameterHelperGetterWatchdog()
+    {
+        Tree tree;
+        auto text = source("return true;", {}, {}, {}, "return true;", "[0x67]", R"JS(
+            Object.defineProperty(Object.prototype, 'set', {
+                get: function() { while (true) {} }
+            });
+        )JS");
+        text += "export function ControllableParameters() { return ["
+            "{property:'enabled',label:'Enabled',type:'boolean',default:true}]; }";
+        PluginHost host(nullptr, 30);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        // Captured defineProperty still reads inherited descriptor getters: the guard is required.
+        QVERIFY(!host.load(plugin(tree, text)));
+        QVERIFY(host.failed());
+        QVERIFY2(host.error().contains("budget"), qPrintable(host.error()));
+        QVERIFY(elapsed.elapsed() < 500);
+        QVERIFY(tree.bus->transactions().isEmpty());
+    }
+
     void initializeFailureCleanup()
     {
         Tree tree;
@@ -729,6 +897,207 @@ private slots:
         QTRY_COMPARE(manager.devices().size(), 2);
         manager.shutdown();
         QCOMPARE(tree.bus->transactions().size(), 3);
+    }
+
+    void adapterAdditionPreservesLiveSession()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1,1);", "device.smbus.writeByteData(2,2);",
+            "device.smbus.writeByteData(3,3);",
+            "return adapter.name.startsWith('NVIDIA');")).isEmpty());
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        manager.start();
+        QTRY_COMPARE(tree.bus->transactions().size(), 2);
+        QTRY_COMPARE(manager.devices().size(), 1);
+        const auto id = manager.devices().first().toObject()["id"].toString();
+        QVERIFY(tree.adapter("0000:02:00.0", 5, "Other display"));
+        enumerator.rescan();
+        QTest::qWait(100);
+        manager.setFrame(id, {qRgb(1,2,3)});
+        QTRY_COMPARE(tree.bus->transactions().size(), 3);
+        const auto log = tree.bus->transactions();
+        QCOMPARE(log[0].command, 0xa0);
+        QCOMPARE(log[1].command, 1);
+        QCOMPARE(log[2].command, 2);
+        QCOMPARE(log[0].thread, log[2].thread);
+        QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-5"));
+        enumerator.rescan();
+        manager.setFrame(id, {qRgb(4,5,6)});
+        QTRY_COMPARE(tree.bus->transactions().size(), 4);
+        QCOMPARE(tree.opens.load(), 1);
+        manager.shutdown();
+        QCOMPARE(tree.bus->transactions().size(), 5);
+        QCOMPARE(tree.bus->transactions().last().command, 3);
+    }
+
+    void replacementWaitsForThreadExit_data()
+    {
+        QTest::addColumn<bool>("renumber");
+        QTest::newRow("remove-readd") << false;
+        QTest::newRow("route-change") << true;
+    }
+
+    void replacementWaitsForThreadExit()
+    {
+        QFETCH(bool, renumber);
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1,1);", "device.smbus.writeByteData(2,2);",
+            "device.log('cleanup'); device.pause(250); "
+            "try { device.smbus.writeByteData(0xf1,1); } catch(e) {}" )).isEmpty());
+        GenerationBuses generations;
+        auto *enumerator = new SmbusEnumerator(tree.sys, tree.dev, generations.factory(tree));
+        CompositeEnumerator combined({enumerator});
+        DeviceManager manager(&combined, {tree.temp.filePath("plugins")});
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject()["state"].toString(), QString("running"));
+        const auto id = manager.devices().first().toObject()["id"].toString();
+        QSignalSpy changed(enumerator, &DeviceEnumerator::changed);
+        QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
+        if (!renumber) {
+            enumerator->rescan();
+            QVERIFY(manager.devices().isEmpty());
+        }
+        QVERIFY(tree.adapter("0000:01:00.0", 9, "NVIDIA i2c adapter 0 at 1:00.0"));
+        generations.trace->invalidatedThrough = 1;
+        enumerator->rescan();
+        QCOMPARE(changed.size(), renumber ? 1 : 2);
+        QTest::qWait(100);
+        QCOMPARE(generations.opens.load(), 1);
+        QTRY_COMPARE(generations.opens.load(), 2);
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject()["state"].toString(), QString("running"));
+        QCOMPARE(manager.devices().first().toObject()["id"].toString(), id);
+        QCOMPARE(generations.trace->probes.load(), 2);
+        QVERIFY(!generations.trace->overlappingOwners);
+        QVERIFY(!generations.trace->useAfterInvalidate);
+        QVERIFY(generations.buses.first().expired());
+        QVERIFY(!generations.buses.last().expired());
+        const auto log = generations.trace->transactions();
+        QCOMPARE(log.size(), 4);
+        QCOMPARE(log[0], qMakePair(1, 0xa0));
+        QCOMPARE(log[1], qMakePair(1, 1));
+        QCOMPARE(log[2], qMakePair(2, 0xa0));
+        QCOMPARE(log[3], qMakePair(2, 1));
+        QCOMPARE(generations.nodes, (QList<QString>{tree.dev + "/i2c-4", tree.dev + "/i2c-9"}));
+        manager.shutdown();
+    }
+
+    void resumeReopensBackend_data()
+    {
+        QTest::addColumn<bool>("renumber");
+        QTest::newRow("same-node") << false;
+        QTest::newRow("renumbered") << true;
+    }
+
+    void resumeReopensBackend()
+    {
+        QFETCH(bool, renumber);
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1,1);", {},
+            "device.smbus.writeByteData(0xf0,1); device.pause(200); "
+            "device.smbus.writeByteData(0xf1,1);")).isEmpty());
+        GenerationBuses generations;
+        auto *enumerator = new SmbusEnumerator(tree.sys, tree.dev, generations.factory(tree));
+        CompositeEnumerator combined({enumerator});
+        DeviceManager manager(&combined, {tree.temp.filePath("plugins")});
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject()["state"].toString(), QString("running"));
+        const auto id = manager.devices().first().toObject()["id"].toString();
+        manager.suspend();
+        QTRY_COMPARE(generations.trace->shutdownStarted.load(), 1);
+        if (renumber) {
+            QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
+            QVERIFY(tree.adapter("0000:01:00.0", 9, "NVIDIA i2c adapter 0 at 1:00.0"));
+        }
+        manager.resume();
+        QCOMPARE(generations.opens.load(), 1);
+        QTRY_COMPARE(suspended.size(), 1);
+        // All old cleanup transactions have ended before the resumed probe is permitted.
+        generations.trace->invalidatedThrough = 1;
+        QTRY_COMPARE(generations.opens.load(), 2);
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject()["state"].toString(), QString("running"));
+        QCOMPARE(manager.devices().first().toObject()["id"].toString(), id);
+        QCOMPARE(generations.trace->shutdownEnded.load(), 1);
+        QVERIFY(!generations.trace->overlappingOwners);
+        QVERIFY(!generations.trace->useAfterInvalidate);
+        QVERIFY(generations.buses.first().expired());
+        QVERIFY(!generations.buses.last().expired());
+        const auto log = generations.trace->transactions();
+        QCOMPARE(log.mid(0, 5), (QList<QPair<int, int>>{
+            {1, 0xa0}, {1, 1}, {1, 0xf0}, {1, 0xf1}, {2, 0xa0}}));
+        QCOMPARE(generations.nodes.last(), tree.dev + (renumber ? "/i2c-9" : "/i2c-4"));
+        manager.shutdown();
+    }
+
+    void stuckOwnerBlocksReplacement()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;", {},
+            "device.smbus.writeByteData(2,2);")).isEmpty());
+        struct Gate {
+            std::mutex mutex;
+            std::condition_variable changed;
+            bool released = false;
+            std::atomic<bool> entered{false};
+            ~Gate() { release(); }
+            void release()
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                released = true;
+                changed.notify_one();
+            }
+        } gate;
+        tree.bus->onTransaction = [&](const Transaction &transaction) {
+            if (transaction.command == 2) {
+                gate.entered = true;
+                std::unique_lock<std::mutex> lock(gate.mutex);
+                gate.changed.wait(lock, [&] { return gate.released; });
+            }
+        };
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        // Release even if an assertion fails, before the manager joins its workers.
+        const auto release = qScopeGuard([&] { gate.release(); });
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject()["state"].toString(), QString("running"));
+        const auto id = manager.devices().first().toObject()["id"].toString();
+        manager.setFrame(id, {qRgb(1,2,3)});
+        QTRY_VERIFY(gate.entered.load());
+        QTest::ignoreMessage(QtWarningMsg,
+            qPrintable("SMBus worker stop timed out; replacement blocked: " + id));
+        QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
+        enumerator.rescan();
+        QVERIFY(tree.adapter("0000:01:00.0", 9, "NVIDIA i2c adapter 0 at 1:00.0"));
+        enumerator.rescan();
+        int ticks = 0;
+        QTimer heartbeat;
+        connect(&heartbeat, &QTimer::timeout, &manager, [&] { ++ticks; });
+        heartbeat.start(10);
+        QTest::qWait(3300);
+        QVERIFY(ticks > 100);
+        QVERIFY(manager.devices().isEmpty());
+        QCOMPARE(tree.opens.load(), 1);
+        QCOMPARE(tree.bus->transactions().size(), 2);
+        gate.release();
+        QTest::qWait(150);
+        emit enumerator.changed();
+        QTest::qWait(100);
+        QCOMPARE(tree.opens.load(), 1);
+        QVERIFY(manager.devices().isEmpty());
+        manager.shutdown();
     }
 
     void managerInitializeFailure()

@@ -198,8 +198,11 @@ complete, readable PCI display-controller identities (`0x03xxxx`) are exposed.
 Chipset SMBus controllers (`0x0c05xx`, including RAM SPD buses) and adapters with
 missing identity are denied before plugin code. Roots and backend factories are
 injectable; tests use temporary trees and fake backends exclusively. Directory
-changes are debounced 250 ms; unchanged metadata emits no changed signal. Removal or changed PCI identity
-revokes old transports before further operations.
+changes are debounced 250 ms; unchanged metadata and route emit no changed signal.
+Removal, changed PCI identity or a changed device node revokes the old connection
+before further operations. Node changes create a fresh adapter generation and
+emit changed, while PCI/name-based public device IDs stay stable. The retired
+backend remains alive only until its existing users finish; it is never reused.
 Stable identity uses PCI address and an adapter-name hash, never the global
 kernel adapter number. Ambiguous duplicate adapter names are excluded.
 
@@ -208,10 +211,25 @@ accepted adapters can obtain a transport, bound permanently to one of at most
 four validated plugin addresses (`0x08..0x77`). Probe receives only
 readByteData; a host gate prevents all writes until strict true, in that same
 module/session. The host caps reads at 64 and uses the normal 1000 ms watchdog.
+Host wrappers capture their required JavaScript intrinsics before evaluating any
+plugin module. Probe wrapper construction and Probe share one watchdog budget;
+module/metadata loading, adapter argument construction and MatchAdapter are also
+guarded. Device/SMBus wrapper construction, parameter accessor definition,
+invocation/exception normalization and packet-type helpers use the same captured
+intrinsics and execute under a guard.
 Bus errors, exceptions and false results are ordinary absence; no device failure
 or retry loop results. Probes run off the main thread, serialized per adapter,
 at startup and after adapter-set changes. Unrelated HID changes do not repeat
-them. The first positive plugin owns the address. Device creation and probe
+them. Unchanged live sessions survive adapter additions and removals untouched.
+One ownership registry reserves each stable (adapter, address) before a worker
+starts, covering both probing and the entire session. The worker's completion
+handler releases the reservation only after Shutdown, local destruction and a
+successful thread join, including thread-local cleanup. Replacement discovery
+then runs with the current adapter generation. Stop requests never release a
+reservation. After three seconds a retiring worker that has not ended is reported
+and its address is quarantined against replacement until daemon restart; the
+event loop remains responsive and no second owner is admitted.
+The first positive plugin owns the address. Device creation and probe
 outcomes are audited with adapter name, PCI IDs, slave and plugin file name, never
 reply bytes. Initialize failures publish failed snapshots, suppress Render and
 bus access, and still attempt one bounded Shutdown callback.
@@ -244,6 +262,12 @@ work; detached helper state retains the descriptor/buffers until the kernel
 returns, then closes it. The already submitted kernel operation cannot be
 cancelled; no subsequent payload is submitted by that helper. Adapter mutex
 waits are also bounded to 250 ms. EINTR is handled within the deadline.
+
+Suspend stops all sessions and waits asynchronously for their full thread exits.
+If resume arrives early, it remains pending. Once all workers have been joined,
+resume retires every cached SMBus connection, rescans routes, and only then
+allows fresh probes. The next probe opens a new backend lazily, including when
+the node number did not change; no pre-suspend descriptor is reused.
 
 SMBus defaults to enabled. `OMANEON_SMBUS=0` or `{"smbus":false}` in
 `<config dir>/config.json` disables construction of the SMBus enumerator, so no
@@ -281,8 +305,8 @@ is owned by the user with mode 0700; the socket allows only that user.
 A lock file serializes startup. An existing listener is preserved; a stale
 socket is removed. The daemon removes its socket on graceful shutdown.
 
-Messages are newline-delimited UTF-8 JSON objects, with at most 1 MiB before
-the newline. Connections support multiple requests and concurrent clients.
+Messages are newline-delimited UTF-8 JSON objects. Request lines are limited to
+1 MiB before the newline; clients accept reply lines up to 4 MiB. Connections support multiple requests and concurrent clients.
 Requests have `{"id": <any JSON value>, "method": "<name>", "params": {}}`;
 `params` is optional (defaults to `{}`) and must be an object. Extra parameter
 keys are ignored for forward compatibility. Responses echo `id` with either
@@ -295,7 +319,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `theme.get` | `{mode, accent, background, foreground, palette: {red, yellow, orange, green, cyan, blue, magenta}}` |
 | `ping` | `{}` |
 | `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
-| `devices.list` | Array of device snapshots (below) |
+| `devices.list` | Array of compact device summaries (below) |
+| `devices.get` | One device snapshot with LEDs; requires `id` |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
 | `plugins.list` | Array of `{"name":"…","path":"…","type":"hid/smbus/virtual","state":"loaded" or "rejected","error":"…"}` |
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
@@ -310,12 +335,20 @@ Missing IDs and unparseable requests use a null response ID.
 
 A device snapshot is `{"id":"virtual:0","name":"Omaneon Virtual Strip",
 "plugin":"virtual.js","type":"virtual","state":"running","error":"",
-"size":[4,1],"leds":[{"name":"LED 1","x":0,"y":0},…],
+"size":[4,1],"ledCount":4,"leds":[{"name":"LED 1","x":0,"y":0},…],
 "parameters":[{"property":"ledCount","label":"LED count","type":"number",
 "default":4,"min":1,"max":16,"step":1,"value":4},…]}`. Parameter entries contain
 the plugin's validated spec plus the current `value`. Error text is empty for
 healthy devices. Status counts all visible devices, including failed/starting
 ones; `fps` is the configured frame-loop target, not measured throughput.
+
+`devices.list` returns compact device summaries: id, name, plugin, type, state,
+error, size, ledCount and parameters, without per-LED metadata. `devices.get {"id":"…"}`
+returns one device with those fields and its `leds` array. The window fetches details
+in C++ for its existing layout-editor device property; `omaneon device <id> --json`
+also fetches details. The host accepts at most 8192 LEDs per device and at most
+64 UTF-8 bytes per LED name. Even maximally JSON-escaped names fit within the
+4 MiB reply limit for one layout; listing many layouts does not multiply LED metadata.
 
 `devices.setProperty` requires nonempty string `id` and `property` and a `value`
 whose type and bounds follow the plugin spec. Invalid updates never fail a
@@ -406,3 +439,23 @@ No device or bus transaction is performed, including when the daemon is absent.
 Warnings and problems both yield exit 1; all-ok results yield exit 0. The GUI's
 Start daemon action runs an injectable QProcess command, defaulting to
 `systemctl --user start omaneon`, without blocking its event loop.
+
+## Translation of plugin and effect strings
+
+The window translates daemon metadata at display time with `Translator::dynamic`,
+using exact English source keys and falling back to the source. QML bindings read
+`translator.language` to track language changes. Combo boxes retain their original
+values on the wire. The daemon does not select the window's language.
+
+`DisplayText::error` conservatively splits the existing PluginHost diagnostic
+`file:line: Error: message` (one line, decimal line number) into file, line and
+message. The window translates the message as a whole and composes its own
+translated device/effect wrapper and location. Other diagnostics remain opaque.
+The existing error string remains the CLI and compatibility representation;
+separate error kind, message, file and line snapshot fields would remove this
+format dependency in a future protocol revision.
+
+The catalog test loads plugin/effect metadata through their normal probe/discovery
+paths without opening hardware. Fixed throws are extracted with the documented
+`throw\s+new\s+Error\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*\)`
+regular expression. Computed messages fall back to their original source text.

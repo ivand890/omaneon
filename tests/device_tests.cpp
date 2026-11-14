@@ -334,10 +334,10 @@ export function Validate(e) {
                     && enumerator.packets("virtual:0").last().bytes == red);
         QVERIFY(request(socket, "devices.setProperty", QJsonObject{{"id", "virtual:0"},
                         {"property", "ledCount"}, {"value", 2}}).contains("result"));
-        QTRY_COMPARE(request(socket, "devices.list").value("result").toArray().first().toObject()
+        QTRY_COMPARE(request(socket, "devices.get", QJsonObject{{"id", "virtual:0"}}).value("result").toObject()
                      .value("leds").toArray().size(), 2);
-        devices = request(socket, "devices.list").value("result").toArray();
-        const auto strip = devices.first().toObject();
+        const auto strip = request(socket, "devices.get", QJsonObject{{"id", "virtual:0"}})
+                               .value("result").toObject();
         QCOMPARE(strip.value("size").toArray(), QJsonArray({2, 1}));
         QCOMPARE(strip.value("parameters").toArray().first().toObject().value("value").toInt(), 2);
         QCOMPARE(strip.value("leds").toArray()[1].toObject().value("x").toInt(), 1);

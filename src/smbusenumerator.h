@@ -18,8 +18,12 @@ public:
     QString nodePath(const DeviceEndpoint &endpoint) const;
     std::unique_ptr<Transport> open(const DeviceEndpoint &endpoint, QString *error) override;
     void rescan() override;
+    quint64 connectionGeneration(const QString &path) const;
+    // Call only after all pre-suspend workers have ended.
+    void invalidateBackends();
 
 private:
+    quint64 m_generation = 0;
     QString m_sysRoot;
     QString m_devRoot;
     BusFactory m_factory;

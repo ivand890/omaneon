@@ -51,3 +51,6 @@ SOURCES += src/doctor.cpp
 
 HEADERS += src/outputcorrection.h
 SOURCES += src/outputcorrection.cpp
+
+HEADERS += src/displaytext.h
+SOURCES += src/displaytext.cpp

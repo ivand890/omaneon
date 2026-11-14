@@ -78,13 +78,15 @@ QJsonObject Theme::readPalette(const QString &path)
         return result;
     }
     const QRegularExpression line(
-        R"re(^\s*([a-z]+)\s*=\s*(["'])(.*?)\2\s*(?:#.*)?$)re");
+        R"re(^\s*([a-z][a-z0-9_]*)\s*=\s*(["'])(.*?)\2\s*(?:#.*)?$)re");
     const QRegularExpression hex("^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$");
+    const QRegularExpression numbered("^color(?:[0-9]|1[0-5])$");
+    QJsonObject supplied;
     for (const auto &text : QString::fromUtf8(file.readAll()).split('\n')) {
         const auto match = line.match(text);
         const auto key = match.captured(1);
         const auto value = match.captured(3);
-        if (!match.hasMatch() || !result.contains(key)) {
+        if (!match.hasMatch() || (!result.contains(key) && !numbered.match(key).hasMatch())) {
             continue;
         }
         if (key == "mode") {
@@ -92,8 +94,28 @@ QJsonObject Theme::readPalette(const QString &path)
                 result.insert(key, value);
             }
         } else if (hex.match(value).hasMatch()) {
-            result.insert(key, QColor(value).name());
+            supplied.insert(key, QColor(value).name());
         }
+    }
+    const QMap<QString, QString> ansiColors{{"red", "color1"}, {"green", "color2"},
+        {"yellow", "color3"}, {"blue", "color4"}, {"magenta", "color5"},
+        {"cyan", "color6"}, {"accent", "color4"}, {"background", "color0"},
+        {"foreground", "color7"}};
+    for (auto it = ansiColors.begin(); it != ansiColors.end(); ++it) {
+        if (!supplied.contains(it.key()) && supplied.contains(it.value())) {
+            result.insert(it.key(), supplied.value(it.value()));
+        }
+    }
+    for (auto it = supplied.begin(); it != supplied.end(); ++it) {
+        if (result.contains(it.key())) {
+            result.insert(it.key(), it.value());
+        }
+    }
+    if (!supplied.contains("orange") && !supplied.isEmpty()) {
+        const QColor red(result.value("red").toString());
+        const QColor yellow(result.value("yellow").toString());
+        result.insert("orange", QColor((red.red() + yellow.red()) / 2,
+            (red.green() + yellow.green()) / 2, (red.blue() + yellow.blue()) / 2).name());
     }
     return result;
 }

@@ -1,4 +1,5 @@
 #include "translator.h"
+#include "displaytext.h"
 
 #include <QDir>
 #include <QFile>
@@ -134,4 +135,15 @@ void Translator::reload() {
     QLocale::setDefault(locale);
     QGuiApplication::setLayoutDirection(locale.textDirection());
     emit changed();
+}
+
+QString Translator::dynamic(const QString &source) const
+{
+    const auto translated = translate("Dynamic", source.toUtf8().constData());
+    return translated.isNull() ? source : translated;
+}
+
+QVariantMap Translator::displayError(const QString &source) const
+{
+    return DisplayText::error(source);
 }

@@ -10,6 +10,7 @@
 struct SmbusAdapter
 {
     std::atomic<bool> present{true};
+    quint64 generation = 0;
     std::timed_mutex mutex;
     std::timed_mutex probes;
     std::shared_ptr<SmbusBus> bus;

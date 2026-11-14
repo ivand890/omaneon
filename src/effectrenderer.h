@@ -19,6 +19,7 @@ public:
     static QStringList effectPaths();
     QJsonArray discover(const QStringList &paths);
     bool load(const QString &id, const QJsonObject &parameters, QString *error);
+    bool loadFallback(QString *error, const QString &bundledPath = ":/effects/solid.qml");
     void setTheme(const QJsonObject &palette);
     QJsonArray catalog(const QJsonObject &remembered = {}) const;
     QImage render(double timeSeconds);

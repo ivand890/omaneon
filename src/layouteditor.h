@@ -1,18 +1,23 @@
 #pragma once
 #include "daemonclient.h"
 #include "layout.h"
+#include "translator.h"
+#include <QPointer>
 #include <QQuickPaintedItem>
 #include <QImage>
 
 class LayoutEditor : public QQuickPaintedItem
 {
     Q_OBJECT
+    Q_PROPERTY(Translator *textTranslator READ textTranslator WRITE setTextTranslator NOTIFY changed)
     Q_PROPERTY(DaemonClient *client READ client WRITE setClient NOTIFY changed)
     Q_PROPERTY(QString selected READ selected WRITE setSelected NOTIFY changed)
     Q_PROPERTY(QVariantMap placement READ placement NOTIFY changed)
     Q_PROPERTY(QColor accent MEMBER m_accent NOTIFY changed)
 public:
     explicit LayoutEditor(QQuickItem *parent = nullptr);
+    Translator *textTranslator() const { return m_translator; }
+    void setTextTranslator(Translator *translator);
     DaemonClient *client() const { return m_client; }
     void setClient(DaemonClient *client);
     QString selected() const { return m_selected; }
@@ -25,6 +30,7 @@ public:
 signals:
     void changed();
 protected:
+    void mouseUngrabEvent() override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -36,6 +42,7 @@ private:
     QPointF normalized(QPointF point) const;
     QPointF pixel(QPointF point) const;
     void apply(const Placement &p, bool commit);
+    QPointer<Translator> m_translator;
     DaemonClient *m_client = nullptr;
     QString m_selected;
     QColor m_accent = Qt::cyan;

@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "pluginhost.h"
 #include "daemon.h"
 #include "daemonclient.h"
 #include "settings.h"
@@ -67,6 +68,253 @@ private slots:
     void cleanup()
     {
         qputenv("OMANEON_CONFIG_DIR", m_previousConfig);
+    }
+
+    void paletteFormats()
+    {
+        QTemporaryDir directory;
+        const auto path = directory.filePath("colors.toml");
+        write(path, "");
+        const auto defaults = Theme::readPalette(path);
+        QCOMPARE(defaults.value("orange").toString(), QString("#ffaa55"));
+        QByteArray numbered;
+        for (int i = 0; i < 16; ++i) {
+            numbered += "color" + QByteArray::number(i) + " = \"#"
+                + QByteArray::number(i * 0x101010, 16).rightJustified(6, '0') + "\"\n";
+        }
+        write(path, numbered);
+        const auto ansi = Theme::readPalette(path);
+        QCOMPARE(ansi.value("red").toString(), QString("#101010"));
+        QCOMPARE(ansi.value("green").toString(), QString("#202020"));
+        QCOMPARE(ansi.value("yellow").toString(), QString("#303030"));
+        QCOMPARE(ansi.value("blue").toString(), QString("#404040"));
+        QCOMPARE(ansi.value("magenta").toString(), QString("#505050"));
+        QCOMPARE(ansi.value("cyan").toString(), QString("#606060"));
+        QCOMPARE(ansi.value("orange").toString(), QString("#202020"));
+        QCOMPARE(ansi.value("accent"), ansi.value("blue"));
+        QCOMPARE(ansi.value("background").toString(), QString("#000000"));
+        QCOMPARE(ansi.value("foreground").toString(), QString("#707070"));
+        const QByteArray named = "accent = '#abcdef'\nbackground = '#123456'\n"
+            "foreground = '#fedcba'\nred = '#100000'\nyellow = '#300000'\n"
+            "orange = '#aa5500'\ngreen = '#003300'\ncyan = '#003333'\n"
+            "blue = '#000033'\nmagenta = '#330033'\nbright_red = '#ff0000'\n";
+        write(path, named);
+        const auto native = Theme::readPalette(path);
+        QCOMPARE(native.value("orange").toString(), QString("#aa5500"));
+        QCOMPARE(native.value("red").toString(), QString("#100000"));
+        write(path, numbered + named);
+        QCOMPARE(Theme::readPalette(path), native);
+        write(path, numbered + "background = '#112233'\nforeground = '#ddeeff'\naccent = '#abcdef'\n");
+        const auto explicitAnsi = Theme::readPalette(path);
+        QCOMPARE(explicitAnsi.value("accent").toString(), QString("#abcdef"));
+        QCOMPARE(explicitAnsi.value("background").toString(), QString("#112233"));
+        QCOMPARE(explicitAnsi.value("foreground").toString(), QString("#ddeeff"));
+    }
+
+    void layoutLimits_data()
+    {
+        QTest::addColumn<int>("count");
+        QTest::addColumn<int>("nameBytes");
+        QTest::addColumn<bool>("accepted");
+        QTest::newRow("maximum") << 8192 << 64 << true;
+        QTest::newRow("too many LEDs") << 8193 << 64 << false;
+        QTest::newRow("name too long") << 1 << 65 << false;
+        QTest::newRow("multibyte name too long") << 1 << 66 << false;
+    }
+
+    void layoutLimits()
+    {
+        QFETCH(int, count);
+        QFETCH(int, nameBytes);
+        QFETCH(bool, accepted);
+        QTemporaryDir directory;
+        const auto name = nameBytes == 66 ? QString(33, QChar(0x00e9)) : QString(nameBytes, 'x');
+        write(directory.filePath("layout.js"), QString(
+            "export function Name() { return 'Layout'; }\n"
+            "export function Type() { return 'virtual'; }\n"
+            "export function Size() { return [%1,1]; }\n"
+            "export function LedNames() { return Array(%1).fill('%2'); }\n"
+            "export function LedPositions() { return Array.from({length:%1}, (_,i) => [i,0]); }\n"
+            "export function Initialize() {}\nexport function Render() {}\n"
+            "export function Shutdown() {}\n")
+            .arg(count).arg(name).toUtf8());
+        PluginHost host;
+        const bool loaded = host.load(directory.filePath("layout.js"));
+        QVERIFY2(loaded == accepted, qPrintable(host.error()));
+        if (!accepted) {
+            QVERIFY(host.error().contains(count > 8192 ? "8192" : "64 UTF-8 bytes"));
+        }
+    }
+
+    void maximumDeviceReplies()
+    {
+        QTemporaryDir runtime("/tmp/oml.XXXXXX");
+        QTemporaryDir plugins;
+        write(plugins.filePath("large.js"),
+            "export function Name() { return 'Large'; }\n"
+            "export function Type() { return 'virtual'; }\n"
+            "export function Size() { return [8192, 1]; }\n"
+            "export function LedNames() { return Array(8192).fill('\\u0001'.repeat(64)); }\n"
+            "export function LedPositions() { return Array.from({length:8192}, (_,i) => [i,0]); }\n"
+            "export function Initialize() {}\nexport function Render() {}\n"
+            "export function Shutdown() {}\n");
+        VirtualEnumerator enumerator(64);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        daemon.setFrameSource([](const QJsonObject &) { return QList<QRgb>(); });
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.connectToDaemon();
+        QTRY_VERIFY(client.connected());
+        auto list = [&] {
+            QJsonArray result;
+            bool done = false;
+            client.requestValue("devices.list", {}, [&](const QJsonValue &value, const QString &failure) {
+                error = failure;
+                result = value.toArray();
+                done = true;
+            });
+            QElapsedTimer timer;
+            timer.start();
+            while (!done && timer.elapsed() < 10000) {
+                QTest::qWait(1);
+            }
+            return result;
+        };
+        QJsonArray summaries;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            summaries = list();
+            return summaries.size() == 64 && std::all_of(summaries.begin(), summaries.end(),
+                [](const QJsonValue &v) { return v.toObject().value("ledCount").toInt() == 8192; });
+        })(), 30000);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        for (const auto &summary : summaries) {
+            QVERIFY(!summary.toObject().contains("leds"));
+        }
+        bool done = false;
+        QJsonObject device;
+        client.request("devices.get", {{"id", "virtual:0"}},
+            [&](const QJsonObject &value, const QString &failure) {
+                device = value;
+                error = failure;
+                done = true;
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(device.value("leds").toArray().size(), 8192);
+        QCOMPARE(device.value("ledCount").toInt(), 8192);
+        QVERIFY(QJsonDocument(device).toJson(QJsonDocument::Compact).size() > 1024 * 1024);
+    }
+
+    void interruptedRestore_data()
+    {
+        QTest::addColumn<QString>("outcome");
+        QTest::newRow("unplug") << QString("unplug");
+        QTest::newRow("shutdown") << QString("shutdown");
+        QTest::newRow("invalid") << QString("invalid");
+    }
+
+    void interruptedRestore()
+    {
+        QFETCH(QString, outcome);
+        QTemporaryDir runtime("/tmp/omr.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        const QJsonObject saved{{"ledCount", outcome == "invalid" ? 100 : 7}, {"enabled", false}};
+        {
+            Settings settings;
+            settings.setState({{"version", 1}, {"activeEffect", "solid"},
+                {"effects", QJsonObject{}}, {"devices", QJsonObject{{"virtual:0", saved}}}});
+        }
+        VirtualEnumerator enumerator(1);
+        auto daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                                QStringList{plugins.path()});
+        QString error;
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+        auto *manager = daemon->m_devices.get();
+        // The restore slot was connected first: interrupt synchronously after it queues values,
+        // before queued worker acknowledgments can be delivered to the manager.
+        bool interrupted = false;
+        connect(manager, &DeviceManager::changed, this, [&] {
+            if (interrupted || manager->devices().isEmpty()
+                || manager->devices().first().toObject().value("state") != "running") {
+                return;
+            }
+            interrupted = true;
+            if (outcome == "unplug") {
+                enumerator.removeEndpoint("virtual:0");
+            } else if (outcome == "shutdown") {
+                manager->shutdown();
+            }
+        });
+        QTRY_VERIFY(interrupted);
+        QTest::qWait(100);
+        daemon.reset();
+        Settings restored;
+        const auto values = restored.state().value("devices").toObject().value("virtual:0").toObject();
+        if (outcome == "invalid") {
+            QVERIFY(!values.contains("ledCount"));
+            QCOMPARE(values.value("enabled"), QJsonValue(false));
+        } else {
+            QCOMPARE(values, saved);
+        }
+    }
+
+    void rejectedSolidStartup_data()
+    {
+        QTest::addColumn<QString>("saved");
+        QTest::addColumn<bool>("syntaxError");
+        QTest::newRow("healthy saved gradient") << QString("gradient") << true;
+        QTest::newRow("rejected override") << QString("solid") << true;
+        QTest::newRow("missing saved effect") << QString("missing") << true;
+        QTest::newRow("validation rejection") << QString("solid") << false;
+    }
+
+    void rejectedSolidStartup()
+    {
+        QFETCH(QString, saved);
+        QFETCH(bool, syntaxError);
+        QTemporaryDir runtime("/tmp/ome.XXXXXX");
+        QTemporaryDir effects;
+        const auto previous = qgetenv("OMANEON_EFFECT_PATH");
+        struct RestorePath {
+            QByteArray value;
+            ~RestorePath() { qputenv("OMANEON_EFFECT_PATH", value); }
+        } restore{previous};
+        write(effects.filePath("solid.qml"), syntaxError
+            ? "import QtQuick\nItem { broken syntax }"
+            : "import QtQuick\nItem { readonly property string name: 'Bad'; "
+              "readonly property var parameters: [{property:'missing',type:'number',default:1}] }");
+        qputenv("OMANEON_EFFECT_PATH", effects.path().toUtf8());
+        {
+            Settings settings;
+            settings.setState({{"version", 1}, {"activeEffect", saved},
+                {"effects", QJsonObject{}}, {"devices", QJsonObject{}}});
+        }
+        VirtualEnumerator enumerator;
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QCOMPARE(call(socket, "effect.get").value("result").toObject().value("id").toString(),
+                 saved == "gradient" ? saved : QString("solid"));
+        int healthy = 0;
+        int rejected = 0;
+        for (const auto &entry : call(socket, "effects.list").value("result").toArray()) {
+            const auto effect = entry.toObject();
+            if (effect.value("id") == "solid") {
+                if (effect.value("error").toString().isEmpty()) {
+                    ++healthy;
+                } else {
+                    ++rejected;
+                }
+            }
+        }
+        QCOMPARE(healthy, 1);
+        QCOMPARE(rejected, 1);
+        QVERIFY(call(socket, "ping").contains("result"));
     }
 
     void outputMath()
@@ -810,16 +1058,26 @@ private slots:
         QTemporaryDir runtime("/tmp/omp.XXXXXX");
         QTemporaryDir plugins;
         QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        QFile plugin(plugins.filePath("virtual.js"));
+        QVERIFY(plugin.open(QIODevice::ReadOnly));
+        auto source = plugin.readAll();
+        plugin.close();
+        source.replace("export function Render() {", "export function Render() {\n"
+            "if (!enabled) throw new Error(\"Mystic Light short feature write\");");
+        write(plugins.filePath("virtual.js"), source);
         VirtualEnumerator enumerator(2);
         auto daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
                                                QStringList{plugins.path()});
         QString error;
         QVERIFY2(daemon->start(&error), qPrintable(error));
         Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
         Translator translator(runtime.filePath("language"), runtime.path());
+        qApp->installTranslator(&translator);
         DaemonClient client(runtime.filePath("daemon.sock"));
         client.startMonitoring(100);
         QQmlApplicationEngine engine;
+        connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("daemonClient", &client);
@@ -917,6 +1175,45 @@ private slots:
         QVERIFY(editor);
         editor->setSelected("virtual:0");
         QTest::qWait(150);
+        auto *xField = findItem(window->contentItem(), "placement-x");
+        QVERIFY(xField);
+        xField->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto key : QByteArray("0.1234")) {
+            QTest::keyClick(window, key);
+        }
+        QTest::qWait(350);
+        QCOMPARE(xField->property("text").toString(), QString("0.1234"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(editor->placement()["x"].toDouble(), .1234);
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto key : QByteArray("0.9")) {
+            QTest::keyClick(window, key);
+        }
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(xField->property("text").toString(), QString("0.1234"));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Backspace);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(xField->property("text").toString(), QString("0.1234"));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto key : QByteArray("0.2")) {
+            QTest::keyClick(window, key);
+        }
+        editor->forceActiveFocus();
+        QTRY_COMPARE(editor->placement()["x"].toDouble(), .2);
+        auto *widthField = findItem(window->contentItem(), "placement-width");
+        QVERIFY(widthField);
+        const auto width = editor->placement()["width"];
+        widthField->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Minus);
+        QTest::keyClick(window, Qt::Key_1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(editor->placement()["width"], width);
+        QCOMPARE(widthField->property("text").toString(), QString::number(width.toDouble(), 'f', 4));
+        client.resetPlacement("virtual:0");
+        QTRY_VERIFY(editor->placement()["automatic"].toBool());
         const auto image = window->grabWindow();
         QVERIFY(!image.isNull());
         QVERIFY(image.save(QFINDTESTDATA("../build/tests") + "/window.png"));
@@ -966,10 +1263,84 @@ private slots:
         QCOMPARE(window->size(), QSize(640, 460));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-small.png"));
         window->resize(1160, 800);
+        // A temporary catalog is deliberately never shipped with the application.
+        write(runtime.filePath("fr.json"), R"({"LED count":"Nombre de LED",
+            "Mystic Light short feature write":"Ecriture incomplete",
+            "Device error: %1":"Erreur appareil : %1",
+            "Omaneon Virtual Strip":"Bande virtuelle",
+            "Rainbow wave":"Vague arc-en-ciel"})");
+        write(runtime.filePath("language"), "fr\n");
+        QTRY_COMPARE(translator.language(), QString("fr"));
+        auto *parameterLabel = findItem(window->contentItem(), "parameterLabel-virtual:0-ledCount");
+        QVERIFY(parameterLabel);
+        QTRY_COMPARE(parameterLabel->property("text").toString(), QString("Nombre de LED"));
+        auto *effectName = findItem(window->contentItem(), "effectName-rainbow");
+        QVERIFY(effectName);
+        QTRY_COMPARE(effectName->property("text").toString(), QString("Vague arc-en-ciel"));
+        auto *deviceName = findItem(window->contentItem(), "deviceName-virtual:0");
+        QVERIFY(deviceName);
+        QTRY_VERIFY(deviceName->property("text").toString().startsWith("Bande virtuelle"));
+        client.setParameter("virtual:0", "enabled", false);
+        auto *deviceError = findItem(window->contentItem(), "deviceError-virtual:0");
+        QVERIFY(deviceError);
+        QTRY_VERIFY2(deviceError->property("text").toString()
+                         .startsWith("Erreur appareil : Ecriture incomplete"),
+                     qPrintable(deviceError->property("text").toString()));
+        window->setHeight(2000);
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-i18n.png"));
+        write(runtime.filePath("language"), "en\n");
+        QTRY_COMPARE(parameterLabel->property("text").toString(), QString("LED count"));
+        QTRY_COMPARE(effectName->property("text").toString(), QString("Rainbow wave"));
+        QTRY_VERIFY(deviceError->property("text").toString().contains("Mystic Light short feature write"));
+
+        const auto original = editor->placement();
+        for (int cancellation = 0; cancellation < 3; ++cancellation) {
+            const auto center = editor->mapToScene(QPointF(editor->width() / 2, editor->height() / 2));
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+            editor->setSelected("virtual:0");
+            client.beginLayoutDrag();
+            auto preview = original;
+            preview["rotation"] = 75;
+            client.setPlacement("virtual:0", preview, false);
+            QTest::qWait(100);
+            QCOMPARE(call(socket, "layout.get").value("result").toObject()["virtual:0"]
+                         .toObject()["rotation"].toDouble(), original["rotation"].toDouble());
+            if (cancellation == 0) {
+                editor->ungrabMouse();
+            } else if (cancellation == 1) {
+                editor->setVisible(false);
+            } else {
+                editor->setEnabled(false);
+            }
+            QTRY_COMPARE(editor->placement()["rotation"], original["rotation"]);
+            editor->setVisible(true);
+            editor->setEnabled(true);
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+        }
+        client.beginLayoutDrag();
+        auto preview = original;
+        preview["rotation"] = 90;
+        client.setPlacement("virtual:0", preview, false);
         daemon.reset();
         QTRY_VERIFY(!client.connected());
         QTest::qWait(150);
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-offline.png"));
+        daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                          QStringList{plugins.path()});
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+        QTRY_VERIFY(client.connected());
+        QTRY_VERIFY(!client.layout().isEmpty());
+        QTRY_COMPARE(editor->placement()["rotation"], original["rotation"]);
+        QLocalSocket reconnected;
+        reconnected.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(reconnected.waitForConnected());
+        auto external = QJsonObject::fromVariantMap(original);
+        external.remove("automatic");
+        external["rotation"] = 105;
+        QVERIFY(!call(reconnected, "layout.set", {{"id", "virtual:0"}, {"placement", external}})
+                     .contains("error"));
+        QTRY_COMPARE(editor->placement()["rotation"].toDouble(), 105.0);
         for (const auto &warning : warnings) {
             qDebug().noquote() << warning.toString();
         }
@@ -977,9 +1348,12 @@ private slots:
     }
 };
 
+int runI18nTests(int argc, char **argv);
+
 int runProductTests(int argc, char **argv)
 {
     ProductTests tests;
-    return QTest::qExec(&tests, argc, argv);
+    const int result = QTest::qExec(&tests, argc, argv);
+    return result | runI18nTests(argc, argv);
 }
 #include "product_tests.moc"

@@ -189,14 +189,10 @@ bool Daemon::start(QString *error)
     auto paths = EffectRenderer::effectPaths();
     paths.append(":/effects");
     m_renderer.discover(paths);
-    if (!m_renderer.load("solid", {}, error)) {
-        m_server.close();
-        return false;
-    }
     const auto savedId = m_settings.state().value("activeEffect").toString("solid");
     if (!selectEffect(savedId, {}, error)) {
         qWarning().noquote() << tr("Cannot restore effect: %1").arg(*error);
-        selectEffect("solid", {}, error);
+        m_renderer.loadFallback(error);
     }
     m_canvas = m_renderer.render(0);
     m_uptime.start();
@@ -393,7 +389,29 @@ void Daemon::registerMethods()
                            {"renderBackend", m_renderer.backend()}, {"renderMs", m_renderMs}}, {}, {}});
     });
     m_methods.insert("devices.list", [this](const QJsonObject &, Reply reply) {
-        reply({m_devices->devices(), {}, {}});
+        QJsonArray summaries;
+        for (const auto &value : m_devices->devices()) {
+            auto device = value.toObject();
+            device.insert("ledCount", device.value("leds").toArray().size());
+            device.remove("leds");
+            summaries.append(device);
+        }
+        reply({summaries, {}, {}});
+    });
+    m_methods.insert("devices.get", [this](const QJsonObject &params, Reply reply) {
+        if (!params.value("id").isString()) {
+            reply({{}, "invalid_params", tr("Device ID must be a string.")});
+            return;
+        }
+        for (const auto &value : m_devices->devices()) {
+            auto device = value.toObject();
+            if (device.value("id") == params.value("id")) {
+                device.insert("ledCount", device.value("leds").toArray().size());
+                reply({device, {}, {}});
+                return;
+            }
+        }
+        reply({{}, "device_not_found", tr("Device is unavailable.")});
     });
     m_methods.insert("plugins.list", [this](const QJsonObject &, Reply reply) {
         reply({m_devices->plugins(), {}, {}});
@@ -547,7 +565,7 @@ void Daemon::restoreDevices()
             const auto property = it.key();
             m_devices->setProperty(id, property, it.value().toVariant(),
                 [this, id, property](const QString &code, const QString &message) {
-                    if (!code.isEmpty()) {
+                    if (code == "invalid_params") {
                         qWarning().noquote() << tr("Discarding saved device parameter: %1").arg(message);
                         auto values = m_deviceValues.value(id).toObject();
                         values.remove(property);
