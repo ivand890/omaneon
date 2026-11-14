@@ -4,7 +4,7 @@ RGB lighting engine for [Omarchy](https://omarchy.org): one effect painted
 across every device you own, a layout editor to place them, and device
 plugins that make new hardware easy to add.
 
-> Status: daemon, virtual devices and plugin workers implemented. No hardware access yet. See
+> Status: daemon, plugin workers and Linux hidraw access implemented. Real device plugins come next. See
 > [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What it will do
@@ -50,6 +50,20 @@ directory followed by `/usr/share/omaneon/plugins`.
 The installed user unit follows the graphical session. CLI requests exit 0 when
 running, 3 when absent, and 1 on protocol or timeout errors. Invalid command
 arguments exit 2. The daemon refuses to run as root.
+
+## Device permissions
+
+The package ships per-device udev rules granting hidraw access to the active
+local session. The daemon runs as your user, never as root. From a source build,
+install the rules manually:
+
+```sh
+sudo install -Dm644 pkgbuild/60-omaneon.rules /usr/lib/udev/rules.d/60-omaneon.rules
+```
+
+Reboot, then reconnect the device so the rules take effect. Currently the file
+covers Nollie 8 v2 in preparation for its plugin; no real HID plugin is bundled
+and the daemon opens only endpoints accepted by a matching plugin.
 
 ## Shortcuts
 

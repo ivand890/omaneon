@@ -29,8 +29,12 @@ parameter globals before initialization.
 
 Repeated LED positions and names are allowed. `device.color` returns the first
 LED at a repeated position. Coordinates are device cells, not normalized canvas
-coordinates. Discovery supplies `Validate` with an object containing `interface`,
-`usage`, `usagePage`, and `collection`. Without Validate, endpoints are accepted.
+coordinates. Discovery supplies `Validate` with an object containing `bus`, `vendorId`,
+`productId`, `interface`, `usage`, `usagePage`, `collection`, `path`, `serial`,
+and `name`. For real USB HID endpoints, interface is the USB interface number;
+usage and usagePage describe the first top-level HID collection, and collection
+is zero. Path identifies the USB topology and interface, name comes from
+HID_NAME, and serial is always empty (HID_UNIQ is discarded). Without Validate, endpoints are accepted.
 A rejection is not a plugin failure. An exception or nonboolean return is.
 
 A parameter spec has required `property`, `label`, `type`, and `default` fields:
@@ -78,8 +82,15 @@ closure; only the following members are exposed.
 Packet input is a number array or Uint8Array. Transmitted entries must be integer
 bytes (0–255). Short input is zero padded, long input is truncated. Lengths must
 be integers, 0–1048576. Read timeout must be an integer, 0–1000 ms. Report ID must
-be an integer byte. Feature report bytes, including any report ID byte required by
-a future transport, are supplied by the plugin without automatic prefixing.
+be an integer byte. For hidraw, write and sendFeatureReport include a report-ID byte at index zero
+(use zero for unnumbered output/feature reports). Bytes are sent exactly as
+supplied, without automatic prefixing. Reads return the raw input report bytes;
+numbered input reports include their report ID, while unnumbered input reports
+do not gain a zero prefix. sendFeatureReport maps to HIDIOCSFEATURE, and
+getFeatureReport to HIDIOCGFEATURE: the host seeds byte zero with reportId, and
+the returned array includes that byte. Feature lengths include the report-ID
+byte, must be nonzero, and must fit Linux ioctl encoding (less than 16384 bytes).
+Writes and feature operations time out after 250 ms; read uses timeoutMs.
 All transport failures and invalid device arguments throw JavaScript Errors.
 
 Layout updates are atomic per operation. Invalid updates fail the host even if
@@ -126,7 +137,10 @@ Every lifecycle call has a wall-clock budget of 1000 ms by default (constructor
 configurable, clamped to 1–60000 ms). Module evaluation plus metadata loading,
 and each Validate call, are also guarded. A persistent native watchdog thread per host calls
 QJSEngine::setInterrupted directly, independently of the engine event loop.
-It sleeps between calls; frames do not create native threads.
+The watchdog sleeps between calls; hidraw output and feature operations use
+one lazily started persistent helper per transport to bound synchronous kernel
+requests. A timed-out transport permanently fails and safely abandons its helper;
+healthy helpers are stopped and joined when the transport is destroyed.
 Budget expiration permanently fails the instance with a clear diagnostic.
 Pause counts in full and checks interruption at most every 5 ms. Scheduling and
 engine unwinding add small overhead, so the budget is not a real-time deadline.

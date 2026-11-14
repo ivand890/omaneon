@@ -2,6 +2,8 @@
 #include "cli.h"
 #include "theme.h"
 #include "virtualenumerator.h"
+#include "hidrawenumerator.h"
+#include "compositeenumerator.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -37,7 +39,8 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     if (!enumerator) {
         bool valid = false;
         const int count = qEnvironmentVariableIntValue("OMANEON_VIRTUAL_DEVICES", &valid);
-        m_ownedEnumerator = std::make_unique<VirtualEnumerator>(valid ? qMax(0, count) : 0);
+        m_ownedEnumerator = std::make_unique<CompositeEnumerator>(QList<DeviceEnumerator *>{
+            new VirtualEnumerator(valid ? qMax(0, count) : 0), new HidrawEnumerator});
         enumerator = m_ownedEnumerator.get();
     }
     m_devices = std::make_unique<DeviceManager>(enumerator, pluginPaths);

@@ -1,0 +1,2 @@
+# Nollie 8 v2 (plugin pending milestone 3)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="16d2", ATTRS{idProduct}=="1f01", TAG+="uaccess"

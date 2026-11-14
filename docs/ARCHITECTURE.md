@@ -1,7 +1,7 @@
 # Architecture
 
 The daemon, control socket, virtual device discovery and per-device JavaScript
-workers are implemented. Hardware transports and effect rendering remain planned
+workers and Linux hidraw access are implemented. Effect rendering remains planned
 (see [DECISIONS.md](DECISIONS.md)).
 
 ```text
@@ -56,8 +56,7 @@ specified in [PLUGIN-API.md](PLUGIN-API.md).
 usage page, collection, path, serial and name), a hotplug `changed` signal and
 `open(endpoint, error)`. Enumeration and mutations belong on the main thread;
 open runs on a worker and must be thread-safe, bounded and safe during removal.
-It returns an owned transport created on the calling thread. Real hardware
-implementations will fit this interface; none are present yet. `VirtualEnumerator`
+It returns an owned transport created on the calling thread. `VirtualEnumerator`
 exposes `OMANEON_VIRTUAL_DEVICES` endpoints (default zero), permits hotplug in tests
 and opens only VirtualTransport, which records packets and scripts replies.
 
@@ -76,7 +75,7 @@ DeviceManager lives on the daemon thread and publishes snapshots. Each matched
 endpoint has one worker QThread. That worker creates, uses and destroys its
 PluginHost, QJSEngine and transport. States are `starting`, `running`, `failed`;
 failed snapshots retain an error until unplug. IDs are `virtual:<index>` or
-`<bus>:<four-digit-hex-vid>:<four-digit-hex-pid>:<serial-or-stable-path>`.
+`hid:<four-digit-hex-vid>:<four-digit-hex-pid>:<USB-interface-topology>`.
 A device's display name, grid, LEDs and parameter values are published after
 initialization and whenever a lifecycle call or property update changes them.
 
@@ -97,6 +96,46 @@ are checked between startup stages, so shutdown waits at most an active JS call
 plus Shutdown, normally within two seconds. A three-second join bound detects a
 violation of the native transport contract as a fatal internal error. The watchdog
 cannot preempt blocked C++; future transports must bound every native operation.
+
+## Device access
+
+The daemon combines VirtualEnumerator with HidrawEnumerator. The latter reads
+USB endpoints from sysfs without opening device nodes. It finds the USB interface
+number in an ancestor's `bInterfaceNumber` and the first top-level collection's
+usage page and usage in the HID report descriptor. Non-USB buses are ignored.
+Serial numbers are discarded, never published or used for identity. Endpoint IDs
+use USB topology and interface, for example `hid:16d2:1f01:1-13.2:1.0`, so hidraw
+node renumbering preserves identity. Moving to another USB port changes identity.
+If the USB interface path is unavailable, HID_PHYS supplies a controller/topology
+fallback with the interface number appended.
+
+QFileSystemWatcher watches the dev root and sysfs hidraw class (and existing
+parents), debouncing directory events for 250 ms. A rescan emits changed only
+when endpoint metadata changes; node renumbering updates the internal open map.
+Both roots are injectable for tests. The endpoint list and node map are protected
+by a mutex because open runs on a device worker.
+
+Only a plugin matching bus and VID/PID, and accepting Validate, can cause an open.
+No real HID plugin is bundled yet, so default discovery opens no real device.
+HidrawTransport owns a nonblocking, close-on-exec descriptor. Reads use poll with
+up to a 1000 ms timeout; writes use a 250 ms deadline and reject short reports.
+Output writes and feature ioctls share one persistent helper per transport,
+started lazily and fed through a single-operation mailbox with a 250 ms deadline:
+Linux drivers can ignore O_NONBLOCK for these requests. The helper owns a private
+descriptor and buffers. After a timeout the transport permanently refuses further
+requests and detaches the helper; shared state survives until the kernel returns
+and the helper closes its descriptor. Healthy helpers stop and join at destruction.
+Socket descriptors are identified once at construction and use send with
+MSG_NOSIGNAL; hidraw descriptors use write directly.
+Unplug and permission errors fail the device. Failed snapshots remain until
+removal and are never automatically reopened while still present; replug starts
+a fresh worker.
+
+The package ships `60-omaneon.rules` with per-device hidraw `uaccess` grants for
+the active local session. Source users install that file manually (see README).
+Access errors explain the rules requirement; the daemon never needs root.
+Libusb and i2c-dev will be introduced by the first milestones needing them,
+including i2c-dev for the ASUS Aura GPU plugin.
 
 ## Theme
 
