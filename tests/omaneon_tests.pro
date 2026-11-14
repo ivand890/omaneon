@@ -21,3 +21,5 @@ SOURCES += device_tests.cpp
 HEADERS += ../src/hidrawenumerator.h ../src/hidrawtransport.h ../src/compositeenumerator.h
 SOURCES += ../src/hidrawenumerator.cpp ../src/hidrawtransport.cpp ../src/compositeenumerator.cpp
 SOURCES += hidraw_tests.cpp
+
+SOURCES += nollie_tests.cpp

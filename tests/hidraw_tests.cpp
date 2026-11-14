@@ -513,13 +513,11 @@ private slots:
                                .arg(metadata.productId, 4, 16, QChar('0')));
             }
         }
-        // Pending plugin: Nollie 8 v2 arrives in milestone 3.
-        const QSet<QString> pending{"16d2:1f01"};
         for (const auto &id : plugins) {
             QVERIFY2(rules.contains(id), qPrintable(id));
         }
         for (const auto &id : rules) {
-            QVERIFY2(plugins.contains(id) || pending.contains(id), qPrintable(id));
+            QVERIFY2(plugins.contains(id), qPrintable(id));
         }
     }
 };
