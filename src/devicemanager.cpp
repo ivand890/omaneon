@@ -1,11 +1,14 @@
 #include "devicemanager.h"
 #include "smbustransport.h"
+#include "smbusenumerator.h"
 #include <QDebug>
 
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QThread>
+#include <QPointer>
+#include <QTimer>
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
@@ -13,6 +16,15 @@
 #include <optional>
 
 namespace {
+QList<SmbusEnumerator *> smbusEnumerators(DeviceEnumerator *root)
+{
+    auto result = root->findChildren<SmbusEnumerator *>();
+    if (auto *bus = qobject_cast<SmbusEnumerator *>(root)) {
+        result.prepend(bus);
+    }
+    return result;
+}
+
 QString smbusAudit(const DeviceEndpoint &endpoint, const QString &path)
 {
     const auto &pci = endpoint.adapter;
@@ -309,16 +321,28 @@ void DeviceManager::discover()
     QMap<QString, QVariantMap> adapters;
     for (const auto &endpoint : endpoints) {
         if (endpoint.bus == "smbus") {
-            adapters.insert(endpoint.path, endpoint.properties());
+            auto properties = endpoint.properties();
+            for (auto *bus : smbusEnumerators(m_enumerator)) {
+                const auto generation = bus->connectionGeneration(endpoint.path);
+                if (generation) {
+                    properties.insert("connectionGeneration", QVariant::fromValue(generation));
+                }
+            }
+            adapters.insert(endpoint.path, properties);
         }
     }
     if (adapters != m_smbusAdapters) {
+        const auto previous = m_smbusAdapters;
         m_smbusAdapters = adapters;
         m_smbusSeen.clear();
         const auto ids = m_devices.keys();
         for (const auto &id : ids) {
-            if (id.startsWith("smbus:")) {
-                remove(id);
+            for (auto it = previous.cbegin(); it != previous.cend(); ++it) {
+                if (id.startsWith("smbus:" + it.key() + ":0x")
+                    && adapters.value(it.key()) != it.value()) {
+                    remove(id);
+                    break;
+                }
             }
         }
     }
@@ -348,7 +372,8 @@ void DeviceManager::discover()
     for (const auto &endpoint : candidates) {
         const QString id = endpoint.id();
         present.insert(id);
-        if (m_devices.contains(id) || (endpoint.bus == "smbus" && m_smbusSeen.contains(id))) {
+        if (m_devices.contains(id) || (endpoint.bus == "smbus"
+            && (m_smbusSeen.contains(id) || m_smbusOwners.contains(id) || m_smbusBlocked.contains(id)))) {
             continue;
         }
         QList<DevicePlugin> matching;
@@ -371,6 +396,10 @@ void DeviceManager::discover()
             }
             auto *worker = new DeviceWorker(m_enumerator, endpoint, matching);
             m_workers.insert(worker);
+            if (endpoint.bus == "smbus") {
+                Q_ASSERT(!m_smbusOwners.contains(id));
+                m_smbusOwners.insert(id, worker);
+            }
             m_devices.insert(id, {worker, snapshot(id, plugin, nullptr, "starting")});
             connect(worker, &DeviceWorker::updated, this, [this, id, worker](const QJsonObject &value) {
                 if (!m_devices.contains(id) || m_devices[id].worker != worker) {
@@ -390,34 +419,8 @@ void DeviceManager::discover()
                     reply(code, message);
                 }
             });
-            connect(worker, &QThread::finished, this, [this, worker] {
-                if (!m_workers.contains(worker)) {
-                    return;
-                }
-                const auto tickets = m_replies.keys();
-                for (auto ticket : tickets) {
-                    if (m_replies[ticket].worker == worker) {
-                        auto reply = m_replies.take(ticket).callback;
-                        reply("device_unavailable", tr("Device stopped before applying the parameter."));
-                    }
-                }
-                // The finished signal precedes final thread-local cleanup; join before deleting.
-                if (!worker->wait(3000)) {
-                    qFatal("Device worker did not finish thread-local cleanup");
-                }
-                for (auto &device : m_devices) {
-                    if (device.worker == worker) {
-                        device.worker = nullptr;
-                    }
-                }
-                m_workers.remove(worker);
-                delete worker;
-                if (m_suspended && m_workers.isEmpty()) {
-                    emit suspended();
-                    if (m_resumePending) {
-                        resume();
-                    }
-                }
+            connect(worker, &QThread::finished, this, [this, id, worker] {
+                finishWorker(id, worker);
             });
             worker->start();
         }
@@ -431,11 +434,74 @@ void DeviceManager::discover()
     emit changed();
 }
 
+void DeviceManager::finishWorker(const QString &id, DeviceWorker *worker)
+{
+    if (!m_workers.contains(worker)) {
+        return;
+    }
+    // finished precedes TLS destruction. Keep the reservation until a successful join,
+    // without making a stuck native cleanup block the daemon's event loop.
+    if (m_smbusOwners.value(id) == worker && !worker->wait(0)) {
+        const QPointer<DeviceWorker> retiring(worker);
+        QTimer::singleShot(m_smbusBlocked.contains(id) ? 100 : 10, this, [this, id, retiring] {
+            if (retiring) {
+                finishWorker(id, retiring);
+            }
+        });
+        return;
+    }
+    if (!worker->wait(3000)) {
+        qFatal("Device worker did not finish thread-local cleanup");
+    }
+    const auto tickets = m_replies.keys();
+    for (auto ticket : tickets) {
+        if (m_replies[ticket].worker == worker) {
+            auto reply = m_replies.take(ticket).callback;
+            reply("device_unavailable", tr("Device stopped before applying the parameter."));
+        }
+    }
+    for (auto &device : m_devices) {
+        if (device.worker == worker) {
+            device.worker = nullptr;
+        }
+    }
+    if (m_smbusOwners.value(id) == worker) {
+        m_smbusOwners.remove(id);
+    }
+    m_workers.remove(worker);
+    delete worker;
+    if (m_suspended && m_workers.isEmpty()) {
+        emit suspended();
+        if (m_resumePending) {
+            resume();
+        }
+    } else if (!m_suspended && id.startsWith("smbus:")) {
+        discover();
+    }
+}
+
+void DeviceManager::stopWorker(DeviceWorker *worker, bool suspending)
+{
+    worker->stop(suspending);
+    const auto owner = std::find(m_smbusOwners.cbegin(), m_smbusOwners.cend(), worker);
+    if (owner == m_smbusOwners.cend()) {
+        return;
+    }
+    const auto id = owner.key();
+    const QPointer<DeviceWorker> retiring(worker);
+    QTimer::singleShot(3000, Qt::PreciseTimer, this, [this, id, retiring] {
+        if (retiring && m_smbusOwners.value(id) == retiring && !retiring->wait(0)) {
+            m_smbusBlocked.insert(id);
+            qWarning().noquote() << tr("SMBus worker stop timed out; replacement blocked: %1").arg(id);
+        }
+    });
+}
+
 void DeviceManager::remove(const QString &id)
 {
     const auto device = m_devices.take(id);
     if (m_workers.contains(device.worker)) {
-        device.worker->stop();
+        stopWorker(device.worker);
     }
 }
 
@@ -457,6 +523,7 @@ void DeviceManager::shutdown()
         delete worker;
     }
     m_workers.clear();
+    m_smbusOwners.clear();
     m_devices.clear();
     const auto replies = std::move(m_replies);
     for (const auto &reply : replies) {
@@ -518,7 +585,7 @@ void DeviceManager::suspend()
     m_suspended = true;
     m_devices.clear();
     for (auto *worker : m_workers) {
-        worker->stop(true);
+        stopWorker(worker, true);
     }
     emit changed();
     if (m_workers.isEmpty()) {
@@ -534,6 +601,9 @@ void DeviceManager::resume()
         return;
     }
     m_resumePending = false;
+    for (auto *bus : smbusEnumerators(m_enumerator)) {
+        bus->invalidateBackends();
+    }
     m_enumerator->rescan();
     m_suspended = false;
     m_smbusSeen.clear();

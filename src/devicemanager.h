@@ -46,12 +46,18 @@ private:
     };
     void discover();
     void remove(const QString &id);
+    void finishWorker(const QString &id, DeviceWorker *worker);
+    void stopWorker(DeviceWorker *worker, bool suspending = false);
     DeviceEnumerator *m_enumerator;
     QStringList m_paths;
     QList<DevicePlugin> m_plugins;
     QJsonArray m_pluginList;
     QMap<QString, Device> m_devices;
     QSet<DeviceWorker *> m_workers;
+    // A worker's finished handler releases ownership only after joining its thread.
+    // Includes retiring workers: probes and sessions share this one exclusive registry.
+    QMap<QString, DeviceWorker *> m_smbusOwners;
+    QSet<QString> m_smbusBlocked;
     QSet<QString> m_smbusSeen;
     QMap<QString, QVariantMap> m_smbusAdapters;
     struct PendingProperty {

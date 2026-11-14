@@ -78,6 +78,7 @@ private:
     std::unique_ptr<Watchdog> m_watchdog;
     Transport *m_transport;
     QJSValue m_module;
+    QJSValue m_helpers;
     PluginMetadata m_metadata;
     QVariantMap m_values;
     QList<QRgb> m_colors;

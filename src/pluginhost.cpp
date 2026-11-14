@@ -70,32 +70,77 @@ PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
       m_budgetMs(qBound(1, budgetMs, 60000))
 {
     m_watchdog = std::make_unique<Watchdog>(m_engine);
-    // A closure prevents plugins from reaching QObject's inherited invokables.
-    QJSValue factory = m_engine->evaluate(QStringLiteral(R"JS(
-        (function(bridge) {
-            const device = {};
-            for (const key of ['write', 'read', 'sendFeatureReport', 'getFeatureReport',
-                               'color', 'colors', 'setLeds', 'setSize', 'pause', 'log', 'property']) {
-                device[key] = function(...args) { return bridge[key](...args); };
-            }
-            const smbus = Object.freeze({
-                readByteData: command => bridge.smbusOperation(0, command, undefined),
-                writeByteData: (command, value) => bridge.smbusOperation(1, command, value),
-                writeWordData: (command, word) => bridge.smbusOperation(2, command, word),
-                writeBlockData: (command, bytes) => bridge.smbusOperation(3, command, bytes)
-            });
-            Object.defineProperty(device, 'smbus', {
-                get: function() { return bridge.smbusAvailable() ? smbus : undefined; }
-            });
-            Object.defineProperty(device, 'name', {
-                get: function() { return bridge.name; },
-                set: function(value) { bridge.name = value; }
-            });
-            return Object.freeze(device);
-        })
-    )JS"));
-    m_engine->globalObject().setProperty(QStringLiteral("device"),
-                                         factory.call({m_engine->newQObject(this)}));
+    QJSValue result;
+    guarded([&] {
+        // Capture intrinsics before module evaluation; plugin globals never construct host wrappers.
+        m_helpers = m_engine->evaluate(QStringLiteral(R"JS(
+        (function() {
+            const freeze = Object.freeze;
+            const defineProperty = Object.defineProperty;
+            const create = Object.create;
+            const assign = Object.assign;
+            const ProxyType = Proxy;
+            const TypeErrorType = TypeError;
+            const ErrorType = Error;
+            const apply = Reflect.apply;
+            const isArray = Array.isArray;
+            const Bytes = Uint8Array;
+            return {
+                device(bridge) {
+                    const device = {};
+                    for (const key of ['write', 'read', 'sendFeatureReport', 'getFeatureReport',
+                                       'color', 'colors', 'setLeds', 'setSize', 'pause', 'log', 'property']) {
+                        device[key] = function(...args) { return bridge[key](...args); };
+                    }
+                    const smbus = freeze({
+                        readByteData: command => bridge.smbusOperation(0, command, undefined),
+                        writeByteData: (command, value) => bridge.smbusOperation(1, command, value),
+                        writeWordData: (command, word) => bridge.smbusOperation(2, command, word),
+                        writeBlockData: (command, bytes) => bridge.smbusOperation(3, command, bytes)
+                    });
+                    defineProperty(device, 'smbus', {
+                        get: function() { return bridge.smbusAvailable() ? smbus : undefined; }
+                    });
+                    defineProperty(device, 'name', {
+                        get: function() { return bridge.name; },
+                        set: function(value) { bridge.name = value; }
+                    });
+                    return freeze(device);
+                },
+                probe(bridge) {
+                    return new ProxyType(freeze(assign(create(null), {
+                        readByteData: command => bridge.smbusOperation(0, command, undefined)
+                    })), {
+                        get(target, key) {
+                            if (key !== 'readByteData') {
+                                throw new TypeErrorType('Probe permits only readByteData');
+                            }
+                            return target[key];
+                        }
+                    });
+                },
+                define(global, bridge, key) {
+                    defineProperty(global, key, {
+                        get: function() { return bridge.property(key); }, configurable: false
+                    });
+                },
+                invoke(fn, args) {
+                    try {
+                        return apply(fn, undefined, args);
+                    } catch (error) {
+                        return error instanceof ErrorType ? error
+                            : new ErrorType('Uncaught exception: ' + error);
+                    }
+                },
+                isBytes(value) { return isArray(value) || value instanceof Bytes; }
+            };
+        })()
+        )JS"));
+        auto factory = m_helpers.property("device");
+        m_engine->globalObject().setProperty(QStringLiteral("device"),
+                                             factory.call({m_engine->newQObject(this)}));
+        return QJSValue();
+    }, &result);
 }
 
 PluginHost::~PluginHost() = default;
@@ -165,15 +210,7 @@ bool PluginHost::call(const QString &exportName, QJSValue *result, const QJSValu
     return guarded([&] {
         // QJSValue::call returns a primitive thrown value as an ordinary value.
         // Normalize non-Error throws inside JavaScript so they cannot look like success.
-        QJSValue invoke = m_engine->evaluate(QStringLiteral(R"JS(
-            (function(fn, args) {
-                try {
-                    return fn(...args);
-                } catch (error) {
-                    return error instanceof Error ? error : new Error('Uncaught exception: ' + error);
-                }
-            })
-        )JS"), m_path + QStringLiteral(" (host invocation)"));
+        QJSValue invoke = m_helpers.property("invoke");
         QJSValue arguments = m_engine->newArray(args.size());
         for (qsizetype i = 0; i < args.size(); ++i) {
             arguments.setProperty(uint(i), args[i]);
@@ -331,14 +368,13 @@ bool PluginHost::loadMetadata(const QString &path)
     for (const auto &spec : m_metadata.parameters) {
         QString key = spec.value("property").toString();
         m_values.insert(key, spec.value("default"));
-        QJSValue define = m_engine->evaluate(QStringLiteral(R"JS(
-            (function(global, bridge, key) {
-                Object.defineProperty(global, key, {
-                    get: function() { return bridge.property(key); }, configurable: false
-                });
-            })
-        )JS"));
-        define.call({m_engine->globalObject(), m_engine->newQObject(this), QJSValue(key)});
+        QJSValue define = m_helpers.property("define");
+        QJSValue result;
+        if (!guarded([&] {
+            return define.call({m_engine->globalObject(), m_engine->newQObject(this), QJSValue(key)});
+        }, &result)) {
+            return false;
+        }
     }
     m_name = m_metadata.name;
     m_loaded = true;
@@ -369,7 +405,11 @@ bool PluginHost::matchAdapter(const QVariantMap &adapter, bool *accepted)
         return false;
     }
     QJSValue value;
-    if (!call("MatchAdapter", &value, {m_engine->toScriptValue(adapter)})) {
+    if (!guarded([&] {
+        QJSValue result;
+        return call("MatchAdapter", &result, {m_engine->toScriptValue(adapter)})
+            ? result : QJSValue();
+    }, &value) || m_failed) {
         return false;
     }
     if (!value.isBool()) {
@@ -390,21 +430,18 @@ bool PluginHost::probeSmbus()
     m_probeReads = 0;
     m_probeError = false;
     m_probeActive = true;
-    auto factory = m_engine->evaluate(QStringLiteral(R"JS(
-        (bridge => new Proxy(Object.freeze(Object.assign(Object.create(null), {
-            readByteData: command => bridge.smbusOperation(0, command, undefined)
-        })), {
-            get(target, key) {
-                if (key !== 'readByteData') throw new TypeError('Probe permits only readByteData');
-                return target[key];
-            }
-        }))
-    )JS"));
-    auto bus = factory.call({m_engine->newQObject(this)});
     QJSValue value;
-    const bool ok = call("Probe", &value, {bus});
+    const bool ok = guarded([&] {
+        auto factory = m_helpers.property("probe");
+        const auto bus = factory.call({m_engine->newQObject(this)});
+        if (bus.isError() || m_engine->isInterrupted()) {
+            return bus;
+        }
+        QJSValue result;
+        return call("Probe", &result, {bus}) ? result : QJSValue(false);
+    }, &value);
     m_probeActive = false;
-    if (ok && !m_probeError && value.isBool() && value.toBool()) {
+    if (ok && !m_failed && !m_probeError && value.isBool() && value.toBool()) {
         transport->m_authorized = true;
         return true;
     }
@@ -433,8 +470,7 @@ QJSValue PluginHost::smbusOperation(int kind, QJSValue command, QJSValue value)
             return jsError(tr("SMBus value is out of range"));
         }
     } else if (kind == 3) {
-        auto isBytes = m_engine->evaluate(
-            QStringLiteral("(v => Array.isArray(v) || v instanceof Uint8Array)"));
+        auto isBytes = m_helpers.property("isBytes");
         if (!isBytes.call({value}).toBool() || !integer(value.property("length"), 1, 32)) {
             return jsError(tr("SMBus block must contain 1..32 bytes"));
         }
@@ -469,7 +505,10 @@ bool PluginHost::validateEndpoint(const QVariantMap &endpoint, bool *accepted)
         return true;
     }
     QJSValue value;
-    if (!call("Validate", &value, {m_engine->toScriptValue(endpoint)})) {
+    if (!guarded([&] {
+        QJSValue result;
+        return call("Validate", &result, {m_engine->toScriptValue(endpoint)}) ? result : QJSValue();
+    }, &value) || m_failed) {
         return false;
     }
     if (!value.isBool()) {
@@ -621,8 +660,7 @@ QJSValue PluginHost::transfer(QJSValue bytes, QJSValue length, bool feature)
     if (!integer(length, 0, 1048576)) {
         return jsError(tr("Packet length must be an integer (0..1048576)"));
     }
-    QJSValue isBytes = m_engine->evaluate(
-        QStringLiteral("(v => Array.isArray(v) || v instanceof Uint8Array)"));
+    QJSValue isBytes = m_helpers.property("isBytes");
     if (!isBytes.call({bytes}).toBool()) {
         return jsError(tr("Packet must be a number[] or Uint8Array"));
     }
