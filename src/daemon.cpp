@@ -328,7 +328,7 @@ void Daemon::registerMethods()
                            {"format", "png"}, {"data", QString::fromLatin1(bytes.toBase64())}}, {}, {}});
     });
     m_methods.insert("layout.get", [this](const QJsonObject &, Reply reply) {
-        Layout effective;
+        Layout effective = m_layout;
         const auto devices = m_devices->devices();
         for (const auto &value : devices) {
             const auto id = value.toObject().value("id").toString();
@@ -338,6 +338,17 @@ void Daemon::registerMethods()
         for (auto it = result.begin(); it != result.end(); ++it) {
             auto entry = it.value().toObject();
             entry.insert("automatic", !m_layout.placements.contains(it.key()));
+            bool connected = false;
+            QString name = m_layoutSettings.state().value("names").toObject().value(it.key()).toString(it.key());
+            for (const auto &value : devices) {
+                const auto device = value.toObject();
+                if (device.value("id") == it.key()) {
+                    connected = true;
+                    name = device.value("name").toString();
+                }
+            }
+            entry.insert("name", name);
+            entry.insert("connected", connected);
             it.value() = entry;
         }
         reply({result, {}, {}});
@@ -348,9 +359,13 @@ void Daemon::registerMethods()
             reply({{}, "invalid_params", tr("Expected device id and placement.")});
             return;
         }
-        bool found = false;
+        bool found = m_layout.placements.contains(id);
+        auto names = m_layoutSettings.state().value("names").toObject();
         for (const auto &device : m_devices->devices()) {
-            found |= device.toObject().value("id") == id;
+            if (device.toObject().value("id") == id) {
+                found = true;
+                names.insert(id, device.toObject().value("name"));
+            }
         }
         if (!found) {
             reply({{}, "device_not_found", tr("Unknown device.")});
@@ -363,7 +378,8 @@ void Daemon::registerMethods()
             return;
         }
         m_layout.placements.insert(id, candidate.placements.value(id));
-        m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()}});
+        m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()},
+                                   {"names", names}});
         reply({Layout::json(m_layout.placements.value(id)), {}, {}});
     });
     m_methods.insert("layout.reset", [this](const QJsonObject &params, Reply reply) {
@@ -372,11 +388,32 @@ void Daemon::registerMethods()
                 reply({{}, "invalid_params", tr("Expected device id.")});
                 return;
             }
-            m_layout.placements.remove(params.value("id").toString());
+            const auto id = params.value("id").toString();
+            bool connected = false;
+            for (const auto &device : m_devices->devices()) {
+                connected |= device.toObject().value("id") == id;
+            }
+            // Reset geometry without making an unplugged device impossible to arrange.
+            if (!connected && m_layout.placements.contains(id)) {
+                m_layout.placements[id] = Placement{};
+            } else {
+                m_layout.placements.remove(id);
+            }
         } else {
+            const auto remembered = m_layout.placements.keys();
             m_layout.placements.clear();
+            for (const auto &id : remembered) {
+                bool connected = false;
+                for (const auto &device : m_devices->devices()) {
+                    connected |= device.toObject().value("id") == id;
+                }
+                if (!connected) {
+                    m_layout.placements[id] = Placement{};
+                }
+            }
         }
-        m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()}});
+        const auto names = m_layoutSettings.state().value("names").toObject();
+        m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()}, {"names", names}});
         reply({});
     });
     m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });

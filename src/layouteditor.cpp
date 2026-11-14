@@ -66,6 +66,8 @@ QMap<QString, Placement> LayoutEditor::placements() const
     for (auto it = all.begin(); it != all.end(); ++it) {
         auto object = QJsonObject::fromVariantMap(it.value().toMap());
         object.remove("automatic");
+        object.remove("name");
+        object.remove("connected");
         Layout layout;
         QString error;
         if (Layout::fromJson({{it.key(), object}}, &layout, &error)) {
@@ -152,15 +154,20 @@ void LayoutEditor::paint(QPainter *painter)
     const auto all = placements();
     for (auto it = all.begin(); it != all.end(); ++it) {
         const bool selected = it.key() == m_selected;
+        const auto entry = m_client->layout().value(it.key()).toMap();
+        const bool absent = !entry.value("connected", true).toBool();
         QPolygonF polygon;
         for (const auto &point : Layout::polygon(it.value())) {
             polygon.append(pixel(point));
         }
-        painter->setPen(QPen(selected ? m_accent : QColor(Qt::white), selected ? 3 : 1));
+        painter->setOpacity(absent ? 0.55 : 1.0);
+        painter->setPen(QPen(selected ? m_accent : QColor(Qt::white), selected ? 3 : 1,
+                             absent ? Qt::DashLine : Qt::SolidLine));
         painter->setBrush(Qt::NoBrush);
         painter->drawPolygon(polygon);
-        QString name = it.key();
-        for (const auto &value : m_client->devices()) {
+        const auto sourceName = entry.value("name", it.key()).toString();
+        QString name = m_translator ? m_translator->dynamic(sourceName) : sourceName;
+        for (const auto &value : absent ? QVariantList{} : m_client->devices()) {
             const auto device = QJsonObject::fromVariantMap(value.toMap());
             if (device.value("id") != it.key()) {
                 continue;
@@ -180,6 +187,10 @@ void LayoutEditor::paint(QPainter *painter)
         painter->setPen(Qt::white);
         const auto center = pixel(Layout::map(it.value(), {0.5, 0.5}));
         painter->drawText(QRectF(center.x() - 110, center.y() - 22, 220, 20), Qt::AlignCenter, name);
+        if (absent) {
+            painter->drawText(QRectF(center.x() - 110, center.y(), 220, 20),
+                              Qt::AlignCenter, tr("not connected"));
+        }
         if (selected) {
             painter->setPen(QPen(m_accent, 2));
             painter->setBrush(m_accent);
@@ -190,6 +201,7 @@ void LayoutEditor::paint(QPainter *painter)
             }
         }
     }
+    painter->setOpacity(1.0);
 }
 
 void LayoutEditor::mousePressEvent(QMouseEvent *event)

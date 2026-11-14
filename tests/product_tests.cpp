@@ -18,6 +18,8 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QPainter>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -923,6 +925,102 @@ private slots:
         }
     }
 
+    void layoutHistory()
+    {
+        QTemporaryDir runtime("/tmp/omh.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(20);
+        QTRY_VERIFY(client.layout().contains("virtual:0"));
+        // Client history needs no window: numeric edits, reset and drag share this path.
+        for (const auto &field : {QString("x"), QString("rotation"), QString("width")}) {
+            const auto before = client.layout().value("virtual:0").toMap();
+            auto after = before;
+            after[field] = before[field].toDouble() + (field == "rotation" ? 15 : 0.025);
+            client.setPlacement("virtual:0", after);
+            const auto edited = client.layout().value("virtual:0");
+            client.undoLayout();
+            QCOMPARE(client.layout().value("virtual:0"), QVariant(before));
+            client.redoLayout();
+            QCOMPARE(client.layout().value("virtual:0"), edited);
+        }
+        const auto beforeReset = client.layout().value("virtual:0");
+        client.resetPlacement("virtual:0");
+        const auto reset = client.layout().value("virtual:0");
+        client.undoLayout();
+        QCOMPARE(client.layout().value("virtual:0"), beforeReset);
+        client.redoLayout();
+        QCOMPARE(client.layout().value("virtual:0"), reset);
+        const auto beforeDrag = client.layout().value("virtual:0");
+        client.beginLayoutDrag();
+        for (int angle : {15, 30, 45}) {
+            auto placement = client.layout().value("virtual:0").toMap();
+            placement["rotation"] = angle;
+            client.setPlacement("virtual:0", placement, false);
+        }
+        client.endLayoutDrag();
+        client.undoLayout();
+        QCOMPARE(client.layout().value("virtual:0"), beforeDrag);
+        QVERIFY(client.canRedoLayout());
+        auto fresh = client.layout().value("virtual:0").toMap();
+        fresh["rotation"] = 60;
+        client.setPlacement("virtual:0", fresh);
+        QVERIFY(!client.canRedoLayout());
+
+        const auto beforeResetAll = client.layout();
+        client.resetPlacement();
+        const auto resetAll = client.layout();
+        client.undoLayout();
+        QCOMPARE(client.layout(), beforeResetAll);
+        client.redoLayout();
+        QCOMPARE(client.layout(), resetAll);
+        // The bound retains the most recent hundred edits.
+        for (int angle = 0; angle < 105; ++angle) {
+            fresh["rotation"] = angle;
+            client.setPlacement("virtual:0", fresh);
+        }
+        int undone = 0;
+        while (client.canUndoLayout()) {
+            client.undoLayout();
+            ++undone;
+        }
+        QCOMPARE(undone, 100);
+    }
+
+    void layoutShortcutDocumentation()
+    {
+        QFile readme(QFINDTESTDATA("../README.md"));
+        QVERIFY(readme.open(QIODevice::ReadOnly));
+        const auto text = readme.readAll();
+        QFile qml(QFINDTESTDATA("../src/Main.qml"));
+        QVERIFY(qml.open(QIODevice::ReadOnly));
+        const auto source = qml.readAll();
+        const auto first = source.indexOf("\"Canvas: Tab");
+        QVERIFY(first >= 0);
+        const auto last = source.indexOf("lineHeight:", first);
+        QVERIFY(last > first);
+        const auto overlay = QString::fromUtf8(source.mid(first, last - first));
+        const QRegularExpression strings(QStringLiteral("\"([^\"]*)\""));
+        auto matches = strings.globalMatch(overlay);
+        QString help;
+        while (matches.hasNext()) {
+            help += matches.next().captured(1);
+        }
+        help.replace(QStringLiteral("\\n"), QStringLiteral("\n"));
+        help.remove(QStringLiteral("Canvas: "));
+        const auto actions = help.split(QRegularExpression(QStringLiteral("[;\n]")), Qt::SkipEmptyParts);
+        QVERIFY(!actions.isEmpty());
+        for (const auto &action : actions) {
+            const auto key = action.section(QStringLiteral(" — "), 0, 0).trimmed().toUtf8();
+            QVERIFY2(text.contains(QByteArray("| ") + key + " |"), key.constData());
+        }
+    }
+
     void layoutProtocol()
     {
         QTemporaryDir runtime("/tmp/oml.XXXXXX");
@@ -991,23 +1089,58 @@ private slots:
             QVERIFY(call(socket, "layout.reset", {{"id", 2}}).contains("error"));
         }
         enumerator.removeEndpoint("virtual:1");
+        const auto absentPackets = enumerator.packets("virtual:1").size();
         {
             Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
             QVERIFY2(daemon.start(&error), qPrintable(error));
             QLocalSocket socket;
             socket.connectToServer(runtime.filePath("daemon.sock"));
             QVERIFY(socket.waitForConnected());
-            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject().size(), 1);
+            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject().size(), 2);
+            const auto absent = call(socket, "layout.get").value("result").toObject()["virtual:1"].toObject();
+            QCOMPARE(absent["connected"], QJsonValue(false));
+            QCOMPARE(absent["rotation"], QJsonValue(45));
+            QVERIFY(!absent["name"].toString().isEmpty());
+            DaemonClient client(runtime.filePath("daemon.sock"));
+            client.startMonitoring(20);
+            QTRY_VERIFY(client.layout().contains("virtual:1"));
+            LayoutEditor editor;
+            editor.setWidth(320);
+            editor.setHeight(200);
+            editor.setClient(&client);
+            editor.setSelected("virtual:1");
+            QVERIFY(editor.absent());
+            QImage image(320, 200, QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            const auto blank = image.copy();
+            QPainter painter(&image);
+            editor.paint(&painter);
+            painter.end();
+            QVERIFY(image != blank);
+            editor.manipulate("move", 0.025, 0, false);
+            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject()["virtual:1"]
+                             .toObject()["x"].toDouble(), 0.125);
+            client.undoLayout();
+            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject()["virtual:1"]
+                             .toObject()["x"].toDouble(), 0.1);
             QFile file(qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json");
             QVERIFY(file.open(QIODevice::ReadOnly));
             const auto saved = QJsonDocument::fromJson(file.readAll()).object()["placements"].toObject();
             QVERIFY(saved.contains("virtual:1"));
             QCOMPARE(saved["virtual:1"].toObject()["rotation"], QJsonValue(45));
+            client.resetPlacement("virtual:1");
+            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject()["virtual:1"]
+                             .toObject()["rotation"].toDouble(), 0.0);
+            QVERIFY(editor.absent());
+            QCOMPARE(enumerator.packets("virtual:1").size(), absentPackets);
+            client.undoLayout();
+            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject()["virtual:1"]
+                             .toObject()["rotation"].toDouble(), 45.0);
             DeviceEndpoint endpoint;
             endpoint.bus = "virtual";
             endpoint.path = "1";
             enumerator.addEndpoint(endpoint);
-            QTRY_VERIFY(call(socket, "layout.get").value("result").toObject().contains("virtual:1"));
+            QTRY_VERIFY(call(socket, "layout.get").value("result").toObject()["virtual:1"].toObject()["connected"].toBool());
             const auto restored = call(socket, "layout.get").value("result").toObject();
             QCOMPARE(restored["virtual:1"].toObject()["rotation"], QJsonValue(45));
             QVERIFY(!restored["virtual:1"].toObject()["automatic"].toBool());
@@ -1222,6 +1355,14 @@ private slots:
         QTRY_COMPARE(editor->placement().value("x").toDouble(), 0.025);
         QTest::keyClick(window, Qt::Key_BracketRight);
         QTRY_COMPARE(editor->placement().value("rotation").toDouble(), 15.0);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(editor->placement().value("rotation").toDouble(), 0.0);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(editor->placement().value("x").toDouble(), 0.0);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(editor->placement().value("x").toDouble(), 0.025);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(editor->placement().value("rotation").toDouble(), 15.0);
         QTest::keyClick(window, Qt::Key_0);
         QTRY_VERIFY(editor->placement().value("automatic").toBool());
         QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier);
@@ -1244,6 +1385,8 @@ private slots:
         Layout decoded;
         auto placed = QJsonObject::fromVariantMap(editor->placement());
         placed.remove("automatic");
+        placed.remove("name");
+        placed.remove("connected");
         QVERIFY(Layout::fromJson({{"virtual:0", placed}}, &decoded, &error));
         const auto device = QJsonObject::fromVariantMap(client.devices()[0].toMap());
         const auto colors = Sampler::sample(gradient, device, decoded.placements["virtual:0"]);
@@ -1337,6 +1480,8 @@ private slots:
         QVERIFY(reconnected.waitForConnected());
         auto external = QJsonObject::fromVariantMap(original);
         external.remove("automatic");
+        external.remove("name");
+        external.remove("connected");
         external["rotation"] = 105;
         QVERIFY(!call(reconnected, "layout.set", {{"id", "virtual:0"}, {"placement", external}})
                      .contains("error"));

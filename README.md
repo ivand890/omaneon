@@ -82,7 +82,27 @@ Daemon commands normally exit 0 on success, 3 when unavailable, 1 on request
 failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 
 In the window, select a device on the canvas, drag or resize it, or edit its
-placement numerically. Press `?` for keyboard shortcuts. The offline window's
+placement numerically. Press `?` for keyboard shortcuts.
+
+| Shortcut | Action |
+|---|---|
+| Tab / Shift+Tab | Canvas: cycle devices |
+| Ctrl+Tab | Leave canvas for controls |
+| Arrows | Move (Shift: ×5, Alt: fine) |
+| + / - | Scale |
+| [ / ] | Rotate (Alt: 1°) |
+| W / H | Shrink width / height (Shift: grow) |
+| 0 | Reset |
+| Escape | Deselect |
+| Ctrl+Z | Undo |
+| Ctrl+Shift+Z | Redo |
+| Drag handles | Resize / rotate |
+| Alt | Disable snapping |
+| Shift | Lock aspect ratio |
+| ? | Show shortcuts |
+| Q | Quit |
+
+The offline window's
 Start daemon button starts the user service asynchronously and displays failures.
 
 ## Configuration

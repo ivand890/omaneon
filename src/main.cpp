@@ -358,6 +358,8 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
             if (!options.reset && !options.assignments.isEmpty() && error.isEmpty()) {
                 auto placement = layout.value(id).toObject();
                 placement.remove("automatic");
+                placement.remove("name");
+                placement.remove("connected");
                 for (const auto &assignment : options.assignments) {
                     const auto name = assignment.section('=', 0, 0);
                     bool ok = false;

@@ -13,6 +13,7 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(DaemonClient *client READ client WRITE setClient NOTIFY changed)
     Q_PROPERTY(QString selected READ selected WRITE setSelected NOTIFY changed)
     Q_PROPERTY(QVariantMap placement READ placement NOTIFY changed)
+    Q_PROPERTY(bool absent READ absent NOTIFY changed)
     Q_PROPERTY(QColor accent MEMBER m_accent NOTIFY changed)
 public:
     explicit LayoutEditor(QQuickItem *parent = nullptr);
@@ -23,6 +24,7 @@ public:
     QString selected() const { return m_selected; }
     void setSelected(const QString &id);
     QVariantMap placement() const;
+    bool absent() const { return !placement().value("connected", true).toBool(); }
     Q_INVOKABLE void cycle(int direction);
     Q_INVOKABLE void edit(const QString &field, double value);
     Q_INVOKABLE void manipulate(const QString &operation, double x, double y, bool snap = true);
