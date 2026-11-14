@@ -27,4 +27,115 @@ cd "$ROOT"
 while IFS= read -r -d '' file; do
   check "$file" "usr/share/omaneon/$file"
 done < <(find plugins effects -type f -print0)
-echo 'Packaging consistency: all files match expected destinations'
+# On Arch, verify the declared dependencies against actual direct ELF links.
+if command -v pacman >/dev/null && command -v readelf >/dev/null; then
+  ldd "$ROOT/build/omaneon" > "$STAGE/linked-libraries"
+  while IFS= read -r library; do
+    path=$(awk -v library="$library" '$1 == library && $2 == "=>" { print $3 }' "$STAGE/linked-libraries")
+    [[ -n "$path" && -f "$path" ]]
+    owner=$(pacman -Qqo "$path")
+    found=false
+    for dependency in "${depends[@]}"; do
+      if [[ "$dependency" == "$owner" ]]; then found=true; break; fi
+    done
+    if ! "$found"; then
+      echo "Missing dependency: $owner owns $library" >&2
+      exit 1
+    fi
+  done < <(readelf -d "$ROOT/build/omaneon" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
+fi
+echo 'Packaging consistency: expected destinations, permissions, licenses and direct dependencies'
+
+# Never let install hooks reach the host's service manager during tests.
+FAKES="$STAGE/fakes"
+mkdir -p "$FAKES" "$STAGE/home/.config/omaneon" "$STAGE/empty"
+printf 'keep user settings\n' > "$STAGE/home/.config/omaneon/config.json"
+cp -a "$STAGE/home" "$STAGE/home-before"
+export HOME="$STAGE/home" CALLS="$STAGE/calls"
+cat > "$FAKES/loginctl" <<'FAKE'
+#!/bin/sh
+[ "$*" = 'list-users --no-legend --no-pager' ] || exit 2
+printf '1000 alice\n1001 bob\n1002 lingering\n'
+exit "${LOGINCTL_STATUS:-0}"
+FAKE
+cat > "$FAKES/systemctl" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CALLS"
+exit "${SYSTEMCTL_STATUS:-0}"
+FAKE
+chmod 755 "$FAKES/loginctl" "$FAKES/systemctl"
+HOOK="$ROOT/pkgbuild/omaneon.install"
+run_hook() {
+  PATH="$FAKES:$PATH" /bin/sh -eu -c '. "$1"; "$2"' sh "$HOOK" "$1"
+}
+run_hook post_install > "$STAGE/install-note"
+[[ ! -e "$CALLS" ]]
+run_hook post_upgrade > "$STAGE/upgrade-note"
+[[ ! -e "$CALLS" ]]
+grep -q 'Restart after upgrading' "$STAGE/upgrade-note"
+cat > "$STAGE/expected" <<'EXPECTED'
+--user --machine=alice@.host disable --now omaneon.service
+--user --machine=bob@.host disable --now omaneon.service
+--user --machine=lingering@.host disable --now omaneon.service
+EXPECTED
+run_hook pre_remove
+cmp "$CALLS" "$STAGE/expected"
+: > "$CALLS"
+SYSTEMCTL_STATUS=1 run_hook pre_remove
+cmp "$CALLS" "$STAGE/expected"
+LOGINCTL_STATUS=1 run_hook pre_remove
+cat > "$FAKES/loginctl" <<'FAKE'
+#!/bin/sh
+exit 1
+FAKE
+run_hook pre_remove
+printf '#!/bin/sh\nexit 0\n' > "$FAKES/loginctl"
+run_hook pre_remove
+# Exercise each missing tool and both absent with no fallback to host tools.
+PATH="$STAGE/empty" /bin/sh -eu -c '. "$1"; pre_remove' sh "$HOOK"
+rm "$FAKES/systemctl"
+PATH="$FAKES" /bin/sh -eu -c '. "$1"; pre_remove' sh "$HOOK"
+mv "$FAKES/loginctl" "$FAKES/systemctl"
+PATH="$FAKES" /bin/sh -eu -c '. "$1"; pre_remove' sh "$HOOK"
+diff -r "$STAGE/home-before" "$STAGE/home"
+# Package data must be readable by all users, with no writable group/other files.
+[[ $(stat -c %a "$STAGE/usr/bin/omaneon") == 755 ]]
+[[ -z $(find "$STAGE/usr" -type d ! -perm 755 -print) ]]
+[[ -z $(find "$STAGE/usr" -type f ! -path "$STAGE/usr/bin/omaneon" ! -perm 644 -print) ]]
+echo 'Packaging hooks: opt-in install, tolerant multi-user removal, configuration preserved'
+
+# Check lint diagnostics without requiring namcap or rebuilding a package.
+cat > "$FAKES/makepkg" <<'FAKE'
+#!/bin/sh
+if [ "$*" = --packagelist ]; then
+  printf '%s\n' "$FAKE_PACKAGE"
+fi
+FAKE
+cat > "$FAKES/bsdtar" <<'FAKE'
+#!/bin/sh
+exit 0
+FAKE
+cat > "$FAKES/namcap" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$1" >> "$LINT_CALLS"
+case "$1" in
+  *"${LINT_FAIL:-never-match}"*) echo "$1 E: injected lint failure" ;;
+  *) echo "$1 W: injected warning" ;;
+esac
+# Real namcap versions can return success despite E: diagnostics.
+exit 0
+FAKE
+chmod 755 "$FAKES/makepkg" "$FAKES/bsdtar" "$FAKES/namcap"
+export FAKE_PACKAGE="$STAGE/omaneon.pkg.tar.zst" LINT_CALLS="$STAGE/lint-calls"
+PATH="$FAKES:$PATH" "$ROOT/bin/package" > "$STAGE/lint-output"
+printf 'PKGBUILD\n%s\n' "$FAKE_PACKAGE" > "$STAGE/lint-expected"
+cmp "$LINT_CALLS" "$STAGE/lint-expected"
+if LINT_FAIL=PKGBUILD PATH="$FAKES:$PATH" "$ROOT/bin/package" > "$STAGE/lint-output"; then
+  echo 'PKGBUILD namcap errors must fail packaging' >&2
+  exit 1
+fi
+if LINT_FAIL=.pkg.tar.zst PATH="$FAKES:$PATH" "$ROOT/bin/package" > "$STAGE/lint-output"; then
+  echo 'Package namcap errors must fail packaging' >&2
+  exit 1
+fi
+echo 'Packaging lint: checks recipe and package, tolerates warnings, rejects E: diagnostics'

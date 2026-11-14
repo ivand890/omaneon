@@ -42,7 +42,7 @@ omaneon
 
 `bin/install` builds and interactively installs with `makepkg -fsi`.
 For a build without installation, run `bin/package`; packages go in `build/pkg/`
-and the script prints their contents. `bin/build` builds just the binary and
+and the script prints their contents and runs `namcap` when available. `bin/build` builds just the binary and
 `bin/test` runs the offscreen virtual-device suite and packaging consistency check.
 
 The service follows `graphical-session.target`. Hyprland must activate that target
@@ -55,6 +55,10 @@ sudo udevadm control --reload && sudo udevadm trigger
 ```
 
 Alternatively reboot and reconnect devices to apply the new udev rules.
+
+Removing the package stops and disables Omaneon for reachable running user
+managers. It keeps `~/.config/omaneon/`. After upgrading, restart your user
+service with `systemctl --user restart omaneon`.
 
 ## Commands
 
