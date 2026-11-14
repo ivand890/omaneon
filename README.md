@@ -111,3 +111,30 @@ survive restarts. State is atomically stored at `$XDG_CONFIG_HOME/omaneon/state.
 (or `~/.config/omaneon/state.json`); `OMANEON_CONFIG_DIR` overrides that directory.
 The window shows effects, live canvas and device placement outlines, and controls
 for effect and plugin parameters. Press `?` for keyboard shortcuts.
+
+
+### Layout editor
+
+Select a device on the canvas, drag it to move, or use the edge, corner and
+rotation handles. Alt disables snapping; Shift locks the aspect ratio when
+resizing. The side panel edits X, Y, width, height and rotation directly.
+Double-click or Reset restores automatic placement; Reset all also clears
+remembered placements for disconnected devices.
+
+With canvas focus, Tab / Shift+Tab cycles devices, arrows move by 1/40
+(Shift: five steps; Alt: fine), + / - scales, [ / ] rotates by 15°
+(Alt: 1°), W / H shrinks width / height (Shift: grows), 0 resets and Escape
+deselects. Ctrl+Tab leaves the canvas for the other controls. The surrounding interface mirrors for right-to-left languages;
+canvas X always grows rightwards.
+
+```sh
+omaneon layout
+omaneon layout --json
+omaneon layout virtual:0 x=0.1 y=0.1 width=0.3 height=0.2 rotation=45
+omaneon layout reset virtual:0
+omaneon layout reset
+```
+
+Device IDs accept unique prefixes. Assignments merge into the current effective
+placement. Layout persists in layout.json alongside state.json and takes effect
+on the next rendered frame.

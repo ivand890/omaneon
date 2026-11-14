@@ -5,7 +5,7 @@
 class Settings : public QObject
 {
 public:
-    explicit Settings(QObject *parent = nullptr);
+    explicit Settings(QObject *parent = nullptr, const QString &fileName = "state.json");
     ~Settings() override;
     QJsonObject state() const { return m_state; }
     void setState(const QJsonObject &state);

@@ -2,6 +2,10 @@
 #include "daemon.h"
 #include "daemonclient.h"
 #include "settings.h"
+#include "layouteditor.h"
+#include "sampler.h"
+#include <random>
+#include <cmath>
 #include "theme.h"
 #include "translator.h"
 #include "virtualenumerator.h"
@@ -238,12 +242,227 @@ private slots:
         qunsetenv("OMANEON_EFFECT_PATH");
     }
 
+    void layoutGeometry()
+    {
+        const QJsonObject device{{"size", QJsonArray{4, 2}},
+            {"leds", QJsonArray{QJsonObject{{"x", 0}, {"y", 0}},
+                               QJsonObject{{"x", 3}, {"y", 1}}}}};
+        for (const double degrees : {0.0, 90.0, 180.0, 37.0}) {
+            const Placement p{0.3, 0.3, 0.4, 0.2, degrees};
+            const double a = degrees * std::acos(-1) / 180;
+            const auto expected = [&](double x, double y) {
+                return QPointF(0.5 + x * std::cos(a) - y * std::sin(a),
+                               0.4 + x * std::sin(a) + y * std::cos(a));
+            };
+            const auto polygon = Layout::polygon(p);
+            const QList<QPointF> corners{{-0.2, -0.1}, {0.2, -0.1}, {0.2, 0.1}, {-0.2, 0.1}};
+            for (int i = 0; i < 4; ++i) {
+                QVERIFY(QLineF(polygon[i], expected(corners[i].x(), corners[i].y())).length() < 1e-12);
+            }
+            QVERIFY(QLineF(Layout::ledPoint(device, {{"x", 0}, {"y", 0}}, p),
+                           expected(-0.15, -0.05)).length() < 1e-12);
+            QVERIFY(QLineF(Layout::ledPoint(device, {{"x", 3}, {"y", 1}}, p),
+                           expected(0.15, 0.05)).length() < 1e-12);
+            QCOMPARE(Layout::hit({{"a", p}, {"z", p}}, {0.5, 0.4}), QString("z"));
+            QVERIFY(Layout::hit({{"a", p}}, {0, 0}).isEmpty());
+            const auto corner = polygon[0] * 0.99 + QPointF(0.5, 0.4) * 0.01;
+            QCOMPARE(Layout::hit({{"a", p}}, corner), QString("a"));
+            for (const auto &edges : {QPointF(-1, -1), QPointF(0, -1), QPointF(1, -1),
+                                      QPointF(1, 0), QPointF(1, 1), QPointF(0, 1),
+                                      QPointF(-1, 1), QPointF(-1, 0)}) {
+                const auto opposite = QPointF((1 - edges.x()) / 2, (1 - edges.y()) / 2);
+                const auto resized = Layout::resize(p, edges, {0.02, 0.03}, false, false);
+                QVERIFY(QLineF(Layout::map(resized, opposite), Layout::map(p, opposite)).length() < 1e-12);
+                const auto locked = Layout::resize(p, edges, {0.02, 0.03}, true, true);
+                QVERIFY(std::abs(locked.width / locked.height - 2) < 1e-12);
+            }
+        }
+        const Placement p{0.2, 0.2, 0.4, 0.2, 0};
+        QCOMPARE(Layout::move(p, {0.011, 0.013}, true).x, 0.2);
+        QCOMPARE(Layout::move(p, {0.011, 0.013}, false).x, 0.211);
+        QCOMPARE(Layout::rotate(p, 37, true).rotation, 30.0);
+        QCOMPARE(Layout::rotate(p, 37, false).rotation, 37.0);
+        QCOMPARE(Layout::rotate(p, -1, false).rotation, 359.0);
+        QCOMPARE(Layout::rotate(p, 721, false).rotation, 1.0);
+        const auto snapped = Layout::resize(p, {1, 1}, {0.012, 0.012}, false, true);
+        QCOMPARE(snapped.width, 0.4);
+        const auto fine = Layout::resize(p, {1, 1}, {0.012, 0.012}, false, false);
+        QCOMPARE(fine.width, 0.41200000000000003);
+        for (auto delta : {QPointF(-10, 0), QPointF(10, 0), QPointF(0, -10), QPointF(0, 10)}) {
+            for (auto changed : {Layout::move(p, delta, false),
+                                Layout::resize(p, {1, 1}, delta, false, false)}) {
+                const auto center = Layout::map(changed, {0.5, 0.5});
+                QVERIFY(center.x() >= 0 && center.x() <= 1);
+                QVERIFY(center.y() >= 0 && center.y() <= 1);
+                QVERIFY(changed.width >= 0.02 && changed.width <= 4);
+                QVERIFY(changed.height >= 0.02 && changed.height <= 4);
+            }
+        }
+        for (const double factor : {0.001, 0.5, 2.0, 100.0}) {
+            const auto scaled = Layout::scale(p, factor);
+            QVERIFY(QLineF(Layout::map(p, {0.5, 0.5}),
+                           Layout::map(scaled, {0.5, 0.5})).length() < 1e-12);
+            QVERIFY(scaled.width >= 0.02 && scaled.width <= 4);
+            QVERIFY(scaled.height >= 0.02 && scaled.height <= 4);
+        }
+        std::mt19937 rng(739);
+        std::uniform_real_distribution<double> unit(0, 1);
+        QImage image(320, 200, QImage::Format_RGB32);
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                image.setPixel(x, y, qRgb(x % 256, y, (x + y) % 256));
+            }
+        }
+        for (int i = 0; i < 500; ++i) {
+            Placement random{unit(rng), unit(rng), 0.02 + unit(rng) * 3.98,
+                             0.02 + unit(rng) * 3.98, unit(rng) * 360};
+            random = Layout::constrained(random);
+            const auto colors = Sampler::sample(image, device, random);
+            int index = 0;
+            for (const auto &led : device.value("leds").toArray()) {
+                const auto point = Layout::ledPoint(device, led.toObject(), random);
+                QCOMPARE(colors[index++], image.pixel(qMin(319, int(point.x() * 320)),
+                                                      qMin(199, int(point.y() * 200))));
+            }
+        }
+    }
+
+    void layoutProtocol()
+    {
+        QTemporaryDir runtime("/tmp/oml.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(2);
+        QString error;
+        const auto p = Layout::json({0.1, 0.1, 0.3, 0.2, -315});
+        {
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject().size(), 2);
+            const auto set = [&](const QJsonObject &placement) {
+                return call(socket, "layout.set", {{"id", "virtual:0"}, {"placement", placement}});
+            };
+            for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
+                for (const auto &bad : {QJsonValue(), QJsonValue("bad"), QJsonValue(true)}) {
+                    auto invalid = p;
+                    invalid.insert(field, bad);
+                    QCOMPARE(set(invalid).value("error").toObject().value("code"),
+                             QJsonValue("invalid_params"));
+                }
+                auto missing = p;
+                missing.remove(field);
+                QVERIFY(set(missing).contains("error"));
+            }
+            for (const auto &field : {"width", "height"}) {
+                for (const double bad : {-1.0, 0.019, 4.001}) {
+                    auto invalid = p;
+                    invalid.insert(field, bad);
+                    QVERIFY(set(invalid).contains("error"));
+                }
+            }
+            for (const auto &field : {"x", "y"}) {
+                for (const double bad : {-3.0, 1.01}) {
+                    auto invalid = p;
+                    invalid.insert(field, bad);
+                    QVERIFY(set(invalid).contains("error"));
+                }
+            }
+            QVERIFY(call(socket, "layout.set", {{"id", "absent"}, {"placement", p}}).contains("error"));
+            QVERIFY(call(socket, "layout.set", {{"id", 2}, {"placement", p}}).contains("error"));
+            for (const double rotation : {-720.0, -1.0, 360.0, 721.0}) {
+                auto valid = p;
+                valid.insert("rotation", rotation);
+                const double expected = std::fmod(std::fmod(rotation, 360) + 360, 360);
+                QCOMPARE(set(valid).value("result").toObject()["rotation"], QJsonValue(expected));
+            }
+            for (const double dimension : {0.02, 4.0}) {
+                for (const auto &center : {QPointF(0, 0.5), QPointF(1, 0.5),
+                                           QPointF(0.5, 0), QPointF(0.5, 1)}) {
+                    const auto valid = Layout::json({center.x() - dimension / 2,
+                        center.y() - dimension / 2, dimension, dimension, 37});
+                    QVERIFY(!set(valid).contains("error"));
+                }
+            }
+            QCOMPARE(set(p).value("result").toObject().value("rotation"), QJsonValue(45));
+            QVERIFY(!call(socket, "layout.set", {{"id", "virtual:1"}, {"placement", p}}).contains("error"));
+            QVERIFY(!call(socket, "layout.reset", {{"id", "virtual:0"}}).contains("error"));
+            auto all = call(socket, "layout.get").value("result").toObject();
+            QVERIFY(all["virtual:0"].toObject()["automatic"].toBool());
+            QVERIFY(!all["virtual:1"].toObject()["automatic"].toBool());
+            QVERIFY(call(socket, "layout.reset", {{"id", 2}}).contains("error"));
+        }
+        enumerator.removeEndpoint("virtual:1");
+        {
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QTRY_COMPARE(call(socket, "layout.get").value("result").toObject().size(), 1);
+            QFile file(qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json");
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            const auto saved = QJsonDocument::fromJson(file.readAll()).object()["placements"].toObject();
+            QVERIFY(saved.contains("virtual:1"));
+            QCOMPARE(saved["virtual:1"].toObject()["rotation"], QJsonValue(45));
+            DeviceEndpoint endpoint;
+            endpoint.bus = "virtual";
+            endpoint.path = "1";
+            enumerator.addEndpoint(endpoint);
+            QTRY_VERIFY(call(socket, "layout.get").value("result").toObject().contains("virtual:1"));
+            const auto restored = call(socket, "layout.get").value("result").toObject();
+            QCOMPARE(restored["virtual:1"].toObject()["rotation"], QJsonValue(45));
+            QVERIFY(!restored["virtual:1"].toObject()["automatic"].toBool());
+            QVERIFY(!call(socket, "layout.reset").contains("error"));
+        }
+        {
+            Settings saved(nullptr, "layout.json");
+            QVERIFY(saved.state()["placements"].toObject().isEmpty());
+        }
+        const auto path = qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json";
+        for (const auto &bad : {QByteArray("broken"), QByteArray("{\"version\":2}"),
+                 QByteArray("{\"version\":1,\"placements\":{\"a\":{}}}")}) {
+            write(path, bad);
+            QTest::ignoreMessage(QtWarningMsg, "Invalid saved state; using defaults.");
+            Settings saved(nullptr, "layout.json");
+            QVERIFY(saved.state().isEmpty());
+            QVERIFY(QFile::exists(path + ".bad"));
+        }
+    }
+
+    void layoutCli()
+    {
+        QCOMPARE(Cli::parse({"layout", "--json"}).command, Cli::Command::Layout);
+        const auto edit = Cli::parse({"layout", "virtual:0", "x=0.1", "rotation=45"});
+        QCOMPARE(edit.device, QString("virtual:0"));
+        QCOMPARE(edit.assignments, QStringList({"x=0.1", "rotation=45"}));
+        QVERIFY(Cli::parse({"layout", "reset"}).reset);
+        QCOMPARE(Cli::parse({"layout", "reset", "virtual:0"}).device, QString("virtual:0"));
+        for (const auto &args : QList<QStringList>{{"layout", "x=1"}, {"layout", "reset", "x=1"},
+                 {"layout", "a", "b"}, {"layout", "--json", "--json"}}) {
+            QCOMPARE(Cli::parse(args).command, Cli::Command::Error);
+        }
+        QString error;
+        QCOMPARE(Cli::resolveDevice("virtual:0", {"virtual:0", "virtual:01"}, &error), QString("virtual:0"));
+        QCOMPARE(Cli::resolveDevice("virtual:1", {"virtual:0", "virtual:1"}, &error), QString("virtual:1"));
+        QVERIFY(Cli::resolveDevice("virtual", {"virtual:0", "virtual:1"}, &error).isEmpty());
+        QVERIFY(!error.isEmpty());
+        QVERIFY(Cli::resolveDevice("missing", {"virtual:0"}, &error).isEmpty());
+        const QJsonObject state{{"id", "gradient"}, {"parameters", QJsonArray{QJsonObject{
+            {"property", "speed"}, {"value", 2}, {"min", -10}, {"max", 10}}}}};
+        QCOMPARE(Cli::humanEffect(state), QString("gradient\nspeed = 2 [-10, 10]\n"));
+        QVERIFY(Cli::humanEffect(QJsonArray{QJsonObject{{"id", "bad"}, {"name", "Bad"},
+            {"parameters", QJsonArray{}}, {"error", "Rejected"}}}).contains("bad\tBad\t0\tRejected"));
+    }
+
     void window()
     {
         QTemporaryDir runtime("/tmp/omp.XXXXXX");
         QTemporaryDir plugins;
         QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
-        VirtualEnumerator enumerator(1);
+        VirtualEnumerator enumerator(2);
         auto daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
                                                QStringList{plugins.path()});
         QString error;
@@ -265,7 +484,7 @@ private slots:
         QVERIFY(window);
         QTRY_COMPARE(client.effects().size(), 3);
         QTRY_VERIFY(!client.preview().isEmpty());
-        QTRY_COMPARE(client.devices().size(), 1);
+        QTRY_COMPARE(client.devices().size(), 2);
         QTest::qWait(200);
         client.selectEffect("rainbow");
         QTRY_COMPARE(client.effect().value("id").toString(), QString("rainbow"));
@@ -278,6 +497,49 @@ private slots:
         const auto image = window->grabWindow();
         QVERIFY(!image.isNull());
         QVERIFY(image.save(QFINDTESTDATA("../build/tests") + "/window.png"));
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        editor->setSelected("virtual:0");
+        editor->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(editor->placement().value("x").toDouble(), 0.025);
+        QTest::keyClick(window, Qt::Key_BracketRight);
+        QTRY_COMPARE(editor->placement().value("rotation").toDouble(), 15.0);
+        QTest::keyClick(window, Qt::Key_0);
+        QTRY_VERIFY(editor->placement().value("automatic").toBool());
+        QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier);
+        QVERIFY(!editor->hasActiveFocus());
+        editor->manipulate("move", 0.1, 0.1, true);
+        editor->manipulate("rotate", 30, 0, true);
+        editor->manipulate("resize", -0.3, -0.1, false);
+        QTRY_COMPARE(call(socket, "layout.get").value("result").toObject()["virtual:0"]
+                         .toObject()["rotation"], QJsonValue(30));
+        QTRY_VERIFY(QFile::exists(qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json"));
+        QFile layoutFile(qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json");
+        QVERIFY(layoutFile.open(QIODevice::ReadOnly));
+        const auto saved = QJsonDocument::fromJson(layoutFile.readAll()).object()["placements"].toObject();
+        QCOMPARE(saved["virtual:0"].toObject()["rotation"], QJsonValue(30));
+        client.selectEffect("gradient");
+        QTRY_COMPARE(client.effect().value("id").toString(), QString("gradient"));
+        QTest::qWait(150);
+        const auto canvas = call(socket, "canvas.get").value("result").toObject();
+        const auto gradient = QImage::fromData(QByteArray::fromBase64(canvas["data"].toString().toLatin1()));
+        Layout decoded;
+        auto placed = QJsonObject::fromVariantMap(editor->placement());
+        placed.remove("automatic");
+        QVERIFY(Layout::fromJson({{"virtual:0", placed}}, &decoded, &error));
+        const auto device = QJsonObject::fromVariantMap(client.devices()[0].toMap());
+        const auto colors = Sampler::sample(gradient, device, decoded.placements["virtual:0"]);
+        QByteArray packet(1, char(0xa5));
+        for (const auto rgb : colors) {
+            packet.append(char(qRed(rgb)));
+            packet.append(char(qGreen(rgb)));
+            packet.append(char(qBlue(rgb)));
+        }
+        QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty()
+                     && enumerator.packets("virtual:0").last().bytes == packet);
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-layout.png"));
         daemon.reset();
         QTRY_VERIFY(!client.connected());
         QTest::qWait(150);

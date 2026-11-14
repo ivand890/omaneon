@@ -1,4 +1,5 @@
 import QtQuick
+import Omaneon 1.0
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
@@ -52,6 +53,7 @@ ApplicationWindow {
             }
             ColumnLayout {
                 visible: !daemonClient.connected
+                Layout.alignment: Qt.AlignHCenter
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Item { Layout.fillHeight: true }
@@ -82,7 +84,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
-                        spacing: 8
+                        spacing: 2
                         model: daemonClient.effects
                         activeFocusOnTab: true
                         Keys.onPressed: event => {
@@ -101,7 +103,7 @@ ApplicationWindow {
                             required property var modelData
                             required property int index
                             width: ListView.view.width
-                            height: 112
+                            height: modelData.description || modelData.error ? 58 : 38
                             highlighted: daemonClient.effect.id === modelData.id
                             background: Rectangle {
                                 color: parent.highlighted ? "#292930" : "transparent"
@@ -115,7 +117,8 @@ ApplicationWindow {
                                 Label { text: modelData.name; font.bold: true; Layout.fillWidth: true }
                                 Label {
                                     text: modelData.error || modelData.description
-                                    wrapMode: Text.WordWrap
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 1
                                     Layout.fillWidth: true
                                     color: "#aaaaaa"
                                 }
@@ -134,38 +137,52 @@ ApplicationWindow {
                     Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        Image {
-                            id: preview
+                        LayoutEditor {
+                            id: editor
+                            objectName: "layoutEditor"
                             anchors.centerIn: parent
-                            width: parent.width
-                            height: Math.min(parent.height, width * 200 / 320)
-                            source: daemonClient.preview
-                            fillMode: Image.PreserveAspectFit
-                            smooth: true
-                            cache: false
-                            Repeater {
-                                model: daemonClient.devices
-                                Rectangle {
-                                    required property var modelData
-                                    property var placement: daemonClient.layout[modelData.id]
-                                    visible: placement !== undefined
-                                    x: (preview.width - preview.paintedWidth) / 2
-                                       + (placement?.x ?? 0) * preview.paintedWidth
-                                    y: (preview.height - preview.paintedHeight) / 2
-                                       + (placement?.y ?? 0) * preview.paintedHeight
-                                    width: (placement?.width ?? 0) * preview.paintedWidth
-                                    height: (placement?.height ?? 0) * preview.paintedHeight
-                                    rotation: placement?.rotation ?? 0
-                                    color: "transparent"
-                                    border.color: "white"
-                                    border.width: 2
-                                    Label {
-                                        anchors.centerIn: parent
-                                        text: modelData.name
-                                        color: "white"
-                                        style: Text.Outline
-                                        styleColor: "black"
-                                    }
+                            width: Math.min(parent.width, parent.height * 320 / 200)
+                            height: width * 200 / 320
+                            client: daemonClient
+                            accent: theme.accent
+                            activeFocusOnTab: true
+                            LayoutMirroring.enabled: false
+                            LayoutMirroring.childrenInherit: true
+                            Keys.onPressed: event => {
+                                const alt = (event.modifiers & Qt.AltModifier) !== 0
+                                const shift = (event.modifiers & Qt.ShiftModifier) !== 0
+                                const control = (event.modifiers & Qt.ControlModifier) !== 0
+                                if (control && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+                                    editor.nextItemInFocusChain(!shift).forceActiveFocus(Qt.TabFocusReason)
+                                    event.accepted = true
+                                    return
+                                }
+                                const step = alt ? 0.0025 : shift ? 0.125 : 0.025
+                                event.accepted = true
+                                switch (event.key) {
+                                case Qt.Key_Tab: editor.cycle(shift ? -1 : 1); break
+                                case Qt.Key_Backtab: editor.cycle(-1); break
+                                case Qt.Key_Escape: editor.selected = ""; break
+                                case Qt.Key_Left: editor.manipulate("move", -step, 0, !alt); break
+                                case Qt.Key_Right: editor.manipulate("move", step, 0, !alt); break
+                                case Qt.Key_Up: editor.manipulate("move", 0, -step, !alt); break
+                                case Qt.Key_Down: editor.manipulate("move", 0, step, !alt); break
+                                case Qt.Key_Plus: case Qt.Key_Equal:
+                                    editor.manipulate("scale", 1.05, 0, !alt); break
+                                case Qt.Key_Minus: editor.manipulate("scale", 1 / 1.05, 0, !alt); break
+                                case Qt.Key_BracketLeft:
+                                    editor.manipulate("rotate", alt ? -1 : -15, 0, !alt); break
+                                case Qt.Key_BracketRight:
+                                    editor.manipulate("rotate", alt ? 1 : 15, 0, !alt); break
+                                case Qt.Key_W:
+                                    editor.manipulate("resize", shift ? step : -step, 0, !alt); break
+                                case Qt.Key_H:
+                                    editor.manipulate("resize", 0, shift ? step : -step, !alt); break
+                                case Qt.Key_0:
+                                    if (editor.selected.length > 0)
+                                        daemonClient.resetPlacement(editor.selected)
+                                    break
+                                default: event.accepted = false
                                 }
                             }
                         }
@@ -183,6 +200,45 @@ ApplicationWindow {
                     contentWidth: availableWidth
                     ColumnLayout {
                         width: parent.width
+                        Label { text: qsTr("Placement"); font.pixelSize: 20 }
+                        Label {
+                            text: editor.selected || qsTr("Select a device on the canvas")
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                        }
+                        Repeater {
+                            model: [
+                                {field: "x", label: qsTr("X")},
+                                {field: "y", label: qsTr("Y")},
+                                {field: "width", label: qsTr("Width")},
+                                {field: "height", label: qsTr("Height")},
+                                {field: "rotation", label: qsTr("Rotation")}
+                            ]
+                            RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Label { text: modelData.label; Layout.preferredWidth: 85 }
+                                TextField {
+                                    Layout.fillWidth: true
+                                    enabled: editor.selected.length > 0
+                                    text: Number(editor.placement[modelData.field] ?? 0).toFixed(4)
+                                    validator: DoubleValidator { locale: "C" }
+                                    onEditingFinished: editor.edit(modelData.field, Number(text))
+                                    Accessible.name: modelData.label
+                                }
+                            }
+                        }
+                        RowLayout {
+                            Button {
+                                text: qsTr("Reset")
+                                enabled: editor.selected.length > 0
+                                onClicked: daemonClient.resetPlacement(editor.selected)
+                            }
+                            Button {
+                                text: qsTr("Reset all")
+                                onClicked: daemonClient.resetPlacement()
+                            }
+                        }
                         Label { text: qsTr("Effect parameters"); font.pixelSize: 20 }
                         Repeater {
                             model: (daemonClient.effect.parameters ?? []).length
@@ -256,14 +312,22 @@ ApplicationWindow {
         Rectangle {
             anchors.centerIn: parent
             width: 510
-            height: 210
+            height: 370
             radius: theme.radius
             color: "#242428"
             border.color: theme.accent
             visible: win.helpVisible
             Label {
                 anchors.centerIn: parent
-                text: qsTr("Tab — Move between controls\n↑/↓ or j/k — Move in effect list\nEnter — Apply effect\n←/→ — Adjust slider\nSpace — Toggle or open control\n? — Show shortcuts\nQ — Quit")
+                text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices\n"
+                    + "Ctrl+Tab — Leave canvas for controls\n"
+                    + "Arrows — Move (Shift: ×5, Alt: fine)\n"
+                    + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
+                    + "W / H — Shrink width / height (Shift: grow)\n"
+                    + "0 — Reset; Escape — Deselect\n"
+                    + "Drag handles — Resize / rotate\n"
+                    + "Alt — Disable snapping; Shift — Lock aspect ratio\n"
+                    + "? — Show shortcuts; Q — Quit")
                 lineHeight: 1.4
             }
         }

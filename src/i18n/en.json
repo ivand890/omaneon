@@ -34,5 +34,19 @@
   "Wavelength": "Wavelength",
   "Direction": "Direction",
   "Saturation": "Saturation",
-  "Brightness": "Brightness"
+  "Brightness": "Brightness",
+  "Placement": "Placement",
+  "Select a device on the canvas": "Select a device on the canvas",
+  "X": "X",
+  "Y": "Y",
+  "Width": "Width",
+  "Height": "Height",
+  "Rotation": "Rotation",
+  "Reset": "Reset",
+  "Reset all": "Reset all",
+  "Canvas: Tab / Shift+Tab — Cycle devices\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit": "Canvas: Tab / Shift+Tab — Cycle devices\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit",
+  "Fill every LED with one chosen color.": "Fill every LED with one chosen color.",
+  "Blend two colors across a directional gradient.": "Blend two colors across a directional gradient.",
+  "Sweep a moving rainbow wave across the canvas.": "Sweep a moving rainbow wave across the canvas.",
+  "Canvas: Tab / Shift+Tab — Cycle devices\nCtrl+Tab — Leave canvas for controls\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit": "Canvas: Tab / Shift+Tab — Cycle devices\nCtrl+Tab — Leave canvas for controls\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit"
 }

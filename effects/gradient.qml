@@ -4,6 +4,7 @@ import QtQuick
 Item {
     id: root
     readonly property string name: qsTr("Gradient")
+    readonly property string description: qsTr("Blend two colors across a directional gradient.")
     property real time: 0
     property color from: "#ff0000"
     property color to: "#0000ff"

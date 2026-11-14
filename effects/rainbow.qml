@@ -4,6 +4,7 @@ import QtQuick
 Item {
     id: root
     readonly property string name: qsTr("Rainbow wave")
+    readonly property string description: qsTr("Sweep a moving rainbow wave across the canvas.")
     property real time: 0
     property real speed: 0.2
     property real scale: 1
