@@ -1,0 +1,23 @@
+[Unit]
+Description=Omaneon RGB lighting daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/omaneon daemon
+Restart=on-failure
+RestartSec=2
+UMask=0077
+# ProtectSystem=strict makes /run read-only, so systemd must create and
+# own the socket directory under $XDG_RUNTIME_DIR.
+RuntimeDirectory=omaneon
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=graphical-session.target

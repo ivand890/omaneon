@@ -1,7 +1,7 @@
 # Architecture
 
-Draft. The process split is decided (see [DECISIONS.md](DECISIONS.md)); the
-details below are working assumptions until the first milestone lands.
+The daemon skeleton and control socket are implemented. Rendering and device
+components below remain planned (see [DECISIONS.md](DECISIONS.md)).
 
 ```text
             omaneon (window, CLI)
@@ -49,3 +49,37 @@ specified in `docs/PLUGIN-API.md` (to be written in milestone 2).
 Effects receive the Omarchy theme colors as inputs and re-render when the
 theme changes. The window follows the accent and Hyprland's rounding through
 `src/theme.cpp`.
+
+## Control socket
+
+The daemon listens at `$XDG_RUNTIME_DIR/omaneon/daemon.sock`. The directory
+is owned by the user with mode 0700; the socket allows only that user.
+A lock file serializes startup. An existing listener is preserved; a stale
+socket is removed. The daemon removes its socket on graceful shutdown.
+
+Messages are newline-delimited UTF-8 JSON objects, with at most 1 MiB before
+the newline. Connections support multiple requests and concurrent clients.
+Requests have `{"id": <any JSON value>, "method": "<name>", "params": {}}`;
+`params` is optional and currently unused. Responses echo `id` with either
+`"result": { ... }` or `"error": {"code": "<snake_case>", "message": "<English>"}`.
+Missing IDs and unparseable requests use a null response ID.
+
+| Method | Result |
+|---|---|
+| `ping` | `{}` |
+| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0}` |
+
+Uptime is monotonic whole seconds since listening started.
+
+| Error code | Meaning |
+|---|---|
+| `malformed_json` | Invalid JSON or more than one JSON value |
+| `non_object` | Valid JSON that is not an object |
+| `missing_method` | Absent, empty or non-string method |
+| `unknown_method` | Unrecognized method name |
+| `line_too_long` | Line exceeds 1 MiB; that client is closed after the error |
+
+Other request errors keep the connection open. The shared async client has
+per-request timeouts; the window retries connections and refreshes status
+once per second. CLI status emits a single object containing `running: true`
+and the status fields, or `{"running":false}` when no daemon is listening.

@@ -4,7 +4,7 @@ RGB lighting engine for [Omarchy](https://omarchy.org): one effect painted
 across every device you own, a layout editor to place them, and device
 plugins that make new hardware easy to add.
 
-> Status: early scaffold. Nothing drives hardware yet. See
+> Status: daemon skeleton implemented. Nothing drives hardware yet. See
 > [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What it will do
@@ -25,6 +25,20 @@ bin/install   # makepkg -fsi; adds Omaneon to the app launcher
 
 Needs `qmake6`, `make`, a C++17 compiler and Qt 6 (base, declarative,
 wayland), all part of Omarchy.
+
+## Usage
+
+```sh
+omaneon daemon               # Run in the foreground without a display
+omaneon status               # Human-readable status
+omaneon status --json        # Machine-readable status
+omaneon                      # Open the status window
+systemctl --user enable --now omaneon.service
+```
+
+The installed user unit follows the graphical session. Status exits 0 when
+running, 3 when absent, and 1 on protocol or timeout errors. Invalid command
+arguments exit 2. The daemon refuses to run as root.
 
 ## Shortcuts
 

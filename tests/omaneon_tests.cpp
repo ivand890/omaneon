@@ -3,7 +3,16 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
-#include "backend.h"
+#include "cli.h"
+#include "daemon.h"
+#include "daemonclient.h"
+#include <QLocalSocket>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QSignalSpy>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include "theme.h"
 #include "translator.h"
 
@@ -11,11 +20,162 @@ class OmaneonTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void primaryActionCounts()
+    void cliParsing()
     {
-        Backend backend;
-        backend.primaryAction();
-        QCOMPARE(backend.count(), 1);
+        using C = Cli::Command;
+        QCOMPARE(Cli::parse({}).command, C::Window);
+        QCOMPARE(Cli::parse({"daemon"}).command, C::Daemon);
+        QCOMPARE(Cli::parse({"status"}).command, C::Status);
+        QVERIFY(Cli::parse({"status", "--json"}).json);
+        QCOMPARE(Cli::parse({"--help"}).command, C::Help);
+        QCOMPARE(Cli::parse({"--version"}).command, C::Version);
+        for (const auto &args : QList<QStringList>{{"unknown"}, {"--bad"}, {"daemon", "--json"}, {"status", "--bad"}, {"status", "--json", "--json"}, {"--help", "status"}, {"status", "extra"}}) {
+            QCOMPARE(Cli::parse(args).command, C::Error);
+            QVERIFY(!Cli::parse(args).error.isEmpty());
+        }
+    }
+
+    void socketRoundTrips()
+    {
+        QTemporaryDir dir;
+        Daemon daemon(dir.filePath("daemon.sock")); QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket first, second;
+        first.connectToServer(dir.filePath("daemon.sock"));
+        second.connectToServer(dir.filePath("daemon.sock"));
+        QTRY_COMPARE(first.state(), QLocalSocket::ConnectedState);
+        QTRY_COMPARE(second.state(), QLocalSocket::ConnectedState);
+        first.write("{\"id\":[1,true],\"method\":\"ping\"}\n{\"id\":2,\"method\":\"status\"}\n");
+        second.write("{\"id\":null,\"method\":\"ping\"}\n");
+        QTRY_VERIFY(first.canReadLine());
+        auto ping = QJsonDocument::fromJson(first.readLine()).object();
+        QCOMPARE(ping.value("id"), QJsonDocument::fromJson("[1,true]").array());
+        QVERIFY(ping.value("result").toObject().isEmpty());
+        QTRY_VERIFY(first.canReadLine());
+        auto status = QJsonDocument::fromJson(first.readLine()).object().value("result").toObject();
+        QCOMPARE(status.value("version").toString(), QString(Cli::Version));
+        QCOMPARE(status.value("protocol").toInt(), 1);
+        QCOMPARE(status.value("pid").toInteger(), QCoreApplication::applicationPid());
+        QVERIFY(status.value("uptimeSeconds").toInteger() >= 0);
+        QTRY_VERIFY(second.canReadLine());
+        QVERIFY(QJsonDocument::fromJson(second.readLine()).object().value("id").isNull());
+        Daemon duplicate(dir.filePath("daemon.sock"));
+        QVERIFY(!duplicate.start(&error));
+        QVERIFY(QFile::exists(dir.filePath("daemon.sock")));
+        first.write("{\"method\":\"ping\"}\n");
+        QTRY_VERIFY(first.canReadLine());
+    }
+
+    void protocolErrors_data()
+    {
+        QTest::addColumn<QByteArray>("line"); QTest::addColumn<QString>("code");
+        QTest::newRow("malformed") << QByteArray("{bad\n") << QString("malformed_json");
+        QTest::newRow("non-object") << QByteArray("[]\n") << QString("non_object");
+        QTest::newRow("scalar") << QByteArray("42\n") << QString("non_object");
+        QTest::newRow("missing") << QByteArray("{\"id\":false}\n") << QString("missing_method");
+        QTest::newRow("invalid-method") << QByteArray("{\"method\":4}\n") << QString("missing_method");
+        QTest::newRow("unknown") << QByteArray("{\"method\":\"nope\"}\n") << QString("unknown_method");
+        QTest::newRow("oversize") << QByteArray(Daemon::MaxLine + 1, 'x') << QString("line_too_long");
+    }
+    void protocolErrors()
+    {
+        QFETCH(QByteArray, line); QFETCH(QString, code);
+        QTemporaryDir dir; Daemon daemon(dir.filePath("daemon.sock")); QString error;
+        QVERIFY(daemon.start(&error));
+        QLocalSocket socket, healthy;
+        socket.connectToServer(dir.filePath("daemon.sock"));
+        healthy.connectToServer(dir.filePath("daemon.sock"));
+        QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
+        QTRY_COMPARE(healthy.state(), QLocalSocket::ConnectedState);
+        socket.write(line);
+        QTRY_VERIFY(socket.canReadLine());
+        QCOMPARE(QJsonDocument::fromJson(socket.readLine()).object().value("error").toObject().value("code").toString(), code);
+        if (code == "line_too_long") QTRY_COMPARE(socket.state(), QLocalSocket::UnconnectedState);
+        else {
+            socket.write("{\"method\":\"ping\"}\n");
+            QTRY_VERIFY(socket.canReadLine());
+            QVERIFY(QJsonDocument::fromJson(socket.readLine()).object().contains("result"));
+        }
+        healthy.write("{\"method\":\"ping\"}\n");
+        QTRY_VERIFY(healthy.canReadLine());
+        QVERIFY(QJsonDocument::fromJson(healthy.readLine()).object().contains("result"));
+    }
+    void staleSocketAndLiveListener()
+    {
+        QTemporaryDir dir; const auto path = dir.filePath("daemon.sock");
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0); QVERIFY(fd >= 0);
+        sockaddr_un address {}; address.sun_family = AF_UNIX;
+        const auto encoded = QFile::encodeName(path);
+        QVERIFY(encoded.size() < int(sizeof(address.sun_path)));
+        std::copy(encoded.begin(), encoded.end(), address.sun_path);
+        QCOMPARE(::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+        ::close(fd);
+        QString error;
+        { Daemon daemon(path); QVERIFY2(daemon.start(&error), qPrintable(error)); }
+        QVERIFY(!QFile::exists(path));
+        QLocalServer listener; QVERIFY(listener.listen(path));
+        Daemon daemon(path); QVERIFY(!daemon.start(&error));
+        QVERIFY(QFile::exists(path));
+        QLocalSocket client; client.connectToServer(path);
+        QTRY_COMPARE(client.state(), QLocalSocket::ConnectedState);
+    }
+    void clientReconnects()
+    {
+        QTemporaryDir dir; const auto path = dir.filePath("daemon.sock");
+        DaemonClient client(path);
+        QSignalSpy failures(&client, &DaemonClient::connectionFailed);
+        client.startMonitoring(25);
+        QTRY_VERIFY(!failures.isEmpty());
+        QVERIFY(!client.connected());
+        bool failed = false;
+        client.request("ping", {}, [&](const QJsonObject &, const QString &error) { failed = !error.isEmpty(); });
+        QVERIFY(failed);
+        auto daemon = std::make_unique<Daemon>(path); QString error;
+        QVERIFY(daemon->start(&error));
+        QTRY_VERIFY(client.connected());
+        QTRY_COMPARE(client.status().value("protocol").toInt(), 1);
+        bool replied = false;
+        client.request("ping", {}, [&](const QJsonObject &result, const QString &error) { replied = error.isEmpty() && result.isEmpty(); });
+        QTRY_VERIFY(replied);
+        daemon.reset();
+        QTRY_VERIFY(!client.connected());
+        QVERIFY(client.status().isEmpty());
+        daemon = std::make_unique<Daemon>(path); QVERIFY(daemon->start(&error));
+        QTRY_VERIFY(client.connected());
+    }
+
+    void fragmentedAndMaximumLine()
+    {
+        QTemporaryDir dir; const auto path = dir.filePath("daemon.sock");
+        Daemon daemon(path); QString error; QVERIFY(daemon.start(&error));
+        QLocalSocket socket; socket.connectToServer(path);
+        QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
+        const QByteArray prefix = "{\"method\":\"ping\",\"params\":{\"padding\":\"";
+        const QByteArray suffix = "\"}}";
+        const QByteArray line = prefix + QByteArray(Daemon::MaxLine - prefix.size() - suffix.size(), 'x') + suffix;
+        QCOMPARE(line.size(), Daemon::MaxLine);
+        socket.write(line.left(100));
+        QTest::qWait(10);
+        QVERIFY(!socket.canReadLine());
+        socket.write(line.mid(100) + '\n');
+        QTRY_VERIFY(socket.canReadLine());
+        QVERIFY(QJsonDocument::fromJson(socket.readLine()).object().contains("result"));
+    }
+    void clientTimeoutAndProtocolError()
+    {
+        QTemporaryDir dir; const auto path = dir.filePath("daemon.sock");
+        QLocalServer server; QVERIFY(server.listen(path));
+        DaemonClient client(path); client.connectToDaemon();
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *socket = server.nextPendingConnection();
+        QTRY_VERIFY(client.connected());
+        QString timeoutError, protocolError;
+        client.request("ping", {}, [&](const QJsonObject &, const QString &error) { timeoutError = error; }, 25);
+        QTRY_VERIFY(!timeoutError.isEmpty());
+        client.request("status", {}, [&](const QJsonObject &, const QString &error) { protocolError = error; });
+        socket->write("not-json\n");
+        QTRY_VERIFY(!protocolError.isEmpty());
+        QTRY_VERIFY(!client.connected());
     }
 
     void themeFallsBack()
