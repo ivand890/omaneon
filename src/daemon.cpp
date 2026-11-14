@@ -1,6 +1,7 @@
 #include "daemon.h"
 #include "cli.h"
 #include "theme.h"
+#include "sampler.h"
 #include "virtualenumerator.h"
 #include "hidrawenumerator.h"
 #include "compositeenumerator.h"
@@ -49,10 +50,8 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     if (!m_color.isValid()) {
         m_color = Qt::white;
     }
-    setFrameSource([this](const QJsonObject &device) {
-        return QList<QRgb>(device.value("leds").toArray().size(), m_color.rgb());
-    });
     connect(&m_frames, &QTimer::timeout, this, &Daemon::renderFrame);
+    m_frames.setSingleShot(true);
     m_frames.setTimerType(Qt::PreciseTimer);
     registerMethods();
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
@@ -144,6 +143,17 @@ bool Daemon::start(QString *error)
         m_lock.reset();
         return false;
     }
+    if (!m_renderer.initialize(error)) {
+        m_server.close();
+        return false;
+    }
+    auto paths = EffectRenderer::effectPaths();
+    paths.append(":/effects");
+    m_renderer.discover(paths);
+    if (!m_renderer.load("solid", {{"color", m_color.name()}}, error)) {
+        m_server.close();
+        return false;
+    }
     m_uptime.start();
     m_devices->start();
     m_frames.start(1000 / FramesPerSecond);
@@ -157,12 +167,22 @@ void Daemon::setFrameSource(FrameSource source)
 
 void Daemon::renderFrame()
 {
-    for (const auto &value : m_devices->devices()) {
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto devices = m_devices->devices();
+    const auto image = m_frameSource ? QImage() : m_renderer.render(m_uptime.elapsed() / 1000.0);
+    for (const auto &value : devices) {
         const auto device = value.toObject();
-        if (device.value("state") == "running" && m_frameSource) {
-            m_devices->setFrame(device.value("id").toString(), m_frameSource(device));
+        if (device.value("state") == "running") {
+            const auto id = device.value("id").toString();
+            const auto colors = m_frameSource ? m_frameSource(device)
+                : Sampler::sample(image, device, m_layout.placement(id, devices));
+            m_devices->setFrame(id, colors);
         }
     }
+    // Schedule the next future deadline; missed frames never accumulate in the event queue.
+    const int interval = 1000 / FramesPerSecond;
+    m_frames.start(interval - int(elapsed.elapsed() % interval));
 }
 
 void Daemon::registerMethods()
@@ -172,7 +192,8 @@ void Daemon::registerMethods()
         reply({QJsonObject{{"version", Cli::Version}, {"protocol", 1},
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
-                           {"devices", m_devices->devices().size()}, {"fps", FramesPerSecond}}, {}, {}});
+                           {"devices", m_devices->devices().size()}, {"fps", FramesPerSecond},
+                           {"effect", m_renderer.id()}, {"renderBackend", m_renderer.backend()}}, {}, {}});
     });
     m_methods.insert("devices.list", [this](const QJsonObject &, Reply reply) {
         reply({m_devices->devices(), {}, {}});
@@ -190,8 +211,33 @@ void Daemon::registerMethods()
             reply({{}, "invalid_params", tr("Color must be #rrggbb.")});
             return;
         }
+        QString error;
+        if (!m_renderer.load("solid", {{"color", color}}, &error)) {
+            reply({{}, "invalid_params", error});
+            return;
+        }
         m_color = QColor(color.toString());
         reply({QJsonObject{{"color", m_color.name()}}, {}, {}});
+    });
+    m_methods.insert("effect.get", [this](const QJsonObject &, Reply reply) {
+        reply({m_renderer.state(), {}, {}});
+    });
+    m_methods.insert("effect.set", [this](const QJsonObject &params, Reply reply) {
+        if (!params.value("id").isString() || params.value("id").toString().isEmpty()
+            || (params.contains("parameters") && !params.value("parameters").isObject())) {
+            reply({{}, "invalid_params", tr("Expected effect id and optional parameters object.")});
+            return;
+        }
+        QString error;
+        if (!m_renderer.load(params.value("id").toString(), params.value("parameters").toObject(), &error)) {
+            reply({{}, "invalid_params", error});
+            return;
+        }
+        if (m_renderer.id() == "solid") {
+            m_color = QColor(m_renderer.state().value("parameters").toArray().first()
+                             .toObject().value("value").toString());
+        }
+        reply({m_renderer.state(), {}, {}});
     });
     m_methods.insert("devices.setProperty", [this](const QJsonObject &params, Reply reply) {
         const auto id = params.value("id");

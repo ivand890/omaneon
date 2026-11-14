@@ -1,7 +1,7 @@
 # Architecture
 
 The daemon, control socket, virtual device discovery and per-device JavaScript
-workers and Linux hidraw access are implemented. Effect rendering remains planned
+workers, Linux hidraw access and the effect engine core are implemented
 (see [DECISIONS.md](DECISIONS.md)).
 
 ```text
@@ -29,20 +29,25 @@ workers and Linux hidraw access are implemented. Effect rendering remains planne
 3. The device manager hands each device its colors.
 4. The plugin for that device turns colors into packets and writes them.
 
-The current loop uses a static fill at a target 30 fps (`Daemon::FramesPerSecond`).
-Its in-memory color starts from the Omarchy accent, falling back to white when
-no valid accent is available. `Daemon::FrameSource` takes a device snapshot and
-returns a compact `QList<QRgb>` in LED order. The future renderer/sampler replaces
-this function without changing DeviceManager. The frame timer runs on the main
-thread; slow devices drop frames independently.
+The daemon uses QGuiApplication and a hidden QQuickRenderControl canvas at
+320×200. EffectRenderer selects OpenGL once at startup, or software for headless
+operation. The isolated effect engine receives explicit time and declared theme
+inputs, without daemon objects. Candidate loads are transactional. See
+[EFFECT-API.md](EFFECT-API.md) for discovery and parameter contracts.
 
-Effects will use normalized coordinates, so they do not depend on canvas size.
+At 30 fps, the main thread renders one canvas, then samples every running device.
+A single-shot timer schedules the next future deadline after rendering: overrun
+frames are skipped. Device workers independently replace pending frames in their
+existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
 
 ## Layout
 
-A layout places devices on a 2D plane: position, size, rotation. Each device
-plugin declares its LED grid and where each LED sits inside it. The layout is
-a JSON file in `~/.config/omaneon/`, saved atomically.
+Layout is an in-memory value class with validated JSON serialization. Each device
+ID maps to normalized x, y, width, height and a rotation in degrees about its
+center. Unplaced devices receive full-width horizontal bands in sorted device-ID
+order. Sampler maps each LED cell center into its placement, rotates in normalized
+canvas coordinates, clamps, and reads the nearest pixel. Its single-point kernel
+can later support area averaging. Persistence and the layout editor are deferred.
 
 ## Device plugins
 
@@ -165,6 +170,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `devices.list` | Array of device snapshots (below) |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
 | `plugins.list` | Array of `{"name":"…","path":"…","state":"loaded" or "rejected","error":"…"}` |
+| `effect.get` | Active effect ID and parameter specs with values |
+| `effect.set` | Params: `{"id":"rainbow","parameters":{"speed":0.5}}`; returns active state |
 | `color.get` | `{"color":"#rrggbb"}` |
 | `color.set` | Params: `{"color":"#rrggbb"}` (exactly six hex digits, case insensitive); returns the normalized lowercase color |
 
@@ -181,8 +188,8 @@ ones; `fps` is the configured frame-loop target, not measured throughput.
 whose type and bounds follow the plugin spec. Invalid updates never fail a
 healthy device. A successful reply confirms the parameter value; plugin-driven
 layout changes become visible after the next render. Replies can arrive out of
-request order; clients correlate them by ID. Color is in-memory state and is
-reset on restart; it is shared by all devices using the default frame source.
+request order; clients correlate them by ID. Color and effect state are in memory and reset on restart. `color.set` selects
+the solid effect. Status also reports `effect` and `renderBackend`.
 
 Uptime is monotonic whole seconds since listening started.
 

@@ -1,0 +1,376 @@
+#include "effectrenderer.h"
+#include "parameters.h"
+#include "theme.h"
+#include <QDir>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QMetaProperty>
+#include <QOffscreenSurface>
+#include <QOpenGLContext>
+#include <QOpenGLFramebufferObject>
+#include <QQmlComponent>
+#include <QQmlEngine>
+#include <QQuickGraphicsDevice>
+#include <QQuickItem>
+#include <QQuickRenderControl>
+#include <QQuickRenderTarget>
+#include <QQuickWindow>
+#include <QSet>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+namespace {
+// One sleeping watchdog per engine bounds JavaScript during creation and frame evaluation.
+class Budget
+{
+public:
+    explicit Budget(QQmlEngine *engine) : thread([this, engine] {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!stopped) {
+            changed.wait(lock, [this] { return stopped || armed; });
+            if (stopped) {
+                break;
+            }
+            const auto current = generation;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+            if (!changed.wait_until(lock, deadline, [this, current] {
+                return stopped || !armed || generation != current;
+            })) {
+                engine->setInterrupted(true);
+                armed = false;
+            }
+        }
+    }) {}
+
+    ~Budget()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopped = true;
+            changed.notify_one();
+        }
+        thread.join();
+    }
+
+    void arm(bool enabled)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        armed = enabled;
+        ++generation;
+        changed.notify_one();
+    }
+
+    struct Guard {
+        Budget &budget;
+        explicit Guard(Budget &budget) : budget(budget) { budget.arm(true); }
+        ~Guard() { budget.arm(false); }
+    };
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopped = false;
+    bool armed = false;
+    unsigned generation = 0;
+    std::thread thread;
+};
+
+struct Effect
+{
+    QQmlEngine engine;
+    Budget budget{&engine};
+    std::unique_ptr<QQuickItem> root;
+    QList<QVariantMap> specs;
+    QStringList warnings;
+
+    Effect()
+    {
+        engine.setOutputWarningsToStandardError(false);
+        QObject::connect(&engine, &QQmlEngine::warnings, &engine, [this](const QList<QQmlError> &errors) {
+            for (const auto &error : errors) {
+                warnings.append(error.toString());
+            }
+        });
+    }
+
+    ~Effect()
+    {
+        QObject::disconnect(&engine, nullptr, &engine, nullptr);
+        Budget::Guard guard(budget);
+        root.reset();
+    }
+
+    bool create(const QString &path, const QJsonObject &values, QString *error)
+    {
+        Budget::Guard guard(budget);
+        const QUrl url = path.startsWith(':') ? QUrl("qrc" + path) : QUrl::fromLocalFile(path);
+        QQmlComponent component(&engine, url, QQmlComponent::PreferSynchronous);
+        std::unique_ptr<QObject> object(component.create());
+        auto *item = qobject_cast<QQuickItem *>(object.get());
+        if (!item || component.isError()) {
+            *error = component.errorString();
+            if (error->isEmpty()) {
+                *error = QObject::tr("Effect root must be an Item; asynchronous imports are not ready.");
+            }
+            return false;
+        }
+        root.reset(item);
+        object.release();
+        root->setSize(QSizeF(EffectRenderer::Width, EffectRenderer::Height));
+        // Theme inputs form the seam for live theme updates in milestone 6.
+        QColor accent(Theme::readAccent(QDir::homePath()
+                                       + "/.local/state/omarchy/current/theme/colors.toml", "#ffffff"));
+        const QVariantMap inputs{{"time", 0.0}, {"accent", accent},
+                                 {"background", QColor(Qt::black)}, {"foreground", QColor(Qt::white)}};
+        for (auto it = inputs.begin(); it != inputs.end(); ++it) {
+            if (root->metaObject()->indexOfProperty(it.key().toUtf8()) >= 0) {
+                root->setProperty(it.key().toUtf8(), it.value());
+            }
+        }
+        const int nameIndex = root->metaObject()->indexOfProperty("name");
+        const int parametersIndex = root->metaObject()->indexOfProperty("parameters");
+        if (nameIndex < 0 || root->metaObject()->property(nameIndex).isWritable()
+            || root->metaObject()->property(nameIndex).metaType().id() != QMetaType::QString
+            || (parametersIndex >= 0 && root->metaObject()->property(parametersIndex).isWritable())
+            || root->property("name").toString().isEmpty()) {
+            *error = QObject::tr("Effect requires a readonly string name and readonly parameters metadata.");
+            return false;
+        }
+        const auto raw = root->property("parameters");
+        QJSValue array = raw.value<QJSValue>();
+        QSet<QString> seen;
+        if (raw.isValid() && (!array.isArray() || array.property("length").toUInt() > 256)) {
+            *error = QObject::tr("Parameters must be an array of at most 256 specs.");
+            return false;
+        }
+        for (uint i = 0; i < array.property("length").toUInt(); ++i) {
+            const auto entry = array.property(i);
+            const auto spec = entry.toVariant().toMap();
+            const auto key = spec.value("property").toString();
+            const int index = root->metaObject()->indexOfProperty(key.toUtf8());
+            if (!Parameters::spec(entry, &engine) || seen.contains(key) || index < 0
+                || !root->metaObject()->property(index).isWritable()
+                || inputs.contains(key) || key == "name" || key == "parameters") {
+                *error = QObject::tr("Invalid or duplicate parameter: %1").arg(key);
+                return false;
+            }
+            seen.insert(key);
+            specs.append(spec);
+        }
+        for (auto it = values.begin(); it != values.end(); ++it) {
+            if (!seen.contains(it.key())) {
+                *error = QObject::tr("Unknown parameter: %1").arg(it.key());
+                return false;
+            }
+        }
+        for (const auto &spec : specs) {
+            const auto key = spec.value("property").toString();
+            const QVariant value = values.contains(key) ? values.value(key).toVariant() : spec.value("default");
+            if (!Parameters::value(spec, value) || !root->setProperty(key.toUtf8(), value)) {
+                *error = QObject::tr("Invalid parameter value: %1").arg(key);
+                return false;
+            }
+        }
+        if (engine.isInterrupted()) {
+            *error = QObject::tr("Effect JavaScript exceeded its 1000 ms budget.");
+            return false;
+        }
+        if (!warnings.isEmpty()) {
+            *error = warnings.join('\n');
+            return false;
+        }
+        return true;
+    }
+};
+}
+
+struct EffectRenderer::Private
+{
+    QString backend;
+    QString id;
+    QImage lastFrame;
+    QMap<QString, QString> files;
+    QOffscreenSurface surface;
+    QOpenGLContext context;
+    std::unique_ptr<QOpenGLFramebufferObject> fbo;
+    std::unique_ptr<QQuickRenderControl> control;
+    std::unique_ptr<QQuickWindow> window;
+    std::unique_ptr<Effect> active;
+    QImage image{Width, Height, QImage::Format_ARGB32_Premultiplied};
+};
+
+EffectRenderer::EffectRenderer() : d(std::make_unique<Private>()) {}
+
+EffectRenderer::~EffectRenderer()
+{
+    d->active.reset();
+    if (d->backend == "opengl") {
+        d->context.makeCurrent(&d->surface);
+    }
+    if (d->control) {
+        d->control->invalidate();
+    }
+    d->window.reset();
+    d->control.reset();
+    d->fbo.reset();
+}
+
+bool EffectRenderer::initialize(QString *error)
+{
+    if (d->window) {
+        return true;
+    }
+    const QString forced = qEnvironmentVariable("OMANEON_RENDER_BACKEND");
+    if (!forced.isEmpty() && forced != "software" && forced != "opengl") {
+        *error = QObject::tr("OMANEON_RENDER_BACKEND must be software or opengl.");
+        return false;
+    }
+    bool gpu = false;
+    if (forced == "opengl" || (forced.isEmpty() && QGuiApplication::platformName() != "offscreen")) {
+        if (d->context.create()) {
+            d->surface.setFormat(d->context.format());
+            d->surface.create();
+            gpu = d->surface.isValid() && d->context.makeCurrent(&d->surface);
+        }
+        if (!gpu && forced == "opengl") {
+            *error = QObject::tr("Cannot create or make current the offscreen OpenGL context.");
+            return false;
+        }
+    }
+    d->backend = gpu ? "opengl" : "software";
+    // Qt Quick fixes its scenegraph adaptation process-wide after the first window.
+    static QString selectedBackend;
+    if (selectedBackend.isEmpty()) {
+        QQuickWindow::setGraphicsApi(gpu ? QSGRendererInterface::OpenGL : QSGRendererInterface::Software);
+        selectedBackend = d->backend;
+    } else if (selectedBackend != d->backend) {
+        *error = QObject::tr("Cannot change the Qt Quick backend within one process.");
+        return false;
+    }
+    d->control = std::make_unique<QQuickRenderControl>();
+    d->window = std::make_unique<QQuickWindow>(d->control.get());
+    d->window->setGeometry(0, 0, Width, Height);
+    d->window->setColor(Qt::black);
+    if (gpu) {
+        d->window->setGraphicsDevice(QQuickGraphicsDevice::fromOpenGLContext(&d->context));
+        d->context.makeCurrent(&d->surface);
+        if (!d->control->initialize()) {
+            *error = QObject::tr("QQuickRenderControl OpenGL initialization failed "
+                                 "(requested API %1, actual %2).")
+                .arg(int(QQuickWindow::graphicsApi())).arg(int(d->window->rendererInterface()->graphicsApi()));
+            return false;
+        }
+        d->fbo = std::make_unique<QOpenGLFramebufferObject>(QSize(Width, Height),
+                                                         QOpenGLFramebufferObject::CombinedDepthStencil);
+        if (!d->fbo->isValid()) {
+            *error = QObject::tr("Cannot allocate the effect framebuffer.");
+            return false;
+        }
+        d->window->setRenderTarget(QQuickRenderTarget::fromOpenGLTexture(d->fbo->texture(),
+                                                                       QSize(Width, Height)));
+    } else {
+        d->window->setRenderTarget(QQuickRenderTarget::fromPaintDevice(&d->image));
+    }
+    return true;
+}
+
+QStringList EffectRenderer::effectPaths()
+{
+    if (qEnvironmentVariableIsSet("OMANEON_EFFECT_PATH")) {
+        return qEnvironmentVariable("OMANEON_EFFECT_PATH").split(':', Qt::SkipEmptyParts);
+    }
+    return {QDir::homePath() + "/.config/omaneon/effects", "/usr/share/omaneon/effects"};
+}
+
+QJsonArray EffectRenderer::discover(const QStringList &paths)
+{
+    d->files.clear();
+    QJsonArray entries;
+    for (const auto &directory : paths) {
+        for (const auto &file : QDir(directory).entryInfoList({"*.qml"}, QDir::Files, QDir::Name)) {
+            const auto id = file.completeBaseName();
+            if (d->files.contains(id)) {
+                continue;
+            }
+            d->files.insert(id, file.absoluteFilePath());
+            Effect candidate;
+            QString error;
+            candidate.create(file.absoluteFilePath(), {}, &error);
+            entries.append(QJsonObject{{"id", id}, {"path", file.absoluteFilePath()}, {"error", error}});
+        }
+    }
+    return entries;
+}
+
+bool EffectRenderer::load(const QString &id, const QJsonObject &parameters, QString *error)
+{
+    if (!d->files.contains(id)) {
+        *error = QObject::tr("Unknown effect: %1").arg(id);
+        return false;
+    }
+    auto candidate = std::make_unique<Effect>();
+    if (!candidate->create(d->files.value(id), parameters, error)) {
+        return false;
+    }
+    candidate->root->setParentItem(d->window->contentItem());
+    d->active = std::move(candidate);
+    d->id = id;
+    return true;
+}
+
+QImage EffectRenderer::render(double timeSeconds)
+{
+    if (!d->active) {
+        return {};
+    }
+    if (d->active->engine.isInterrupted() || !d->active->warnings.isEmpty()) {
+        return d->lastFrame;
+    }
+    Budget::Guard guard(d->active->budget);
+    if (d->active->root->metaObject()->indexOfProperty("time") >= 0) {
+        d->active->root->setProperty("time", timeSeconds);
+    }
+    const bool gpu = d->backend == "opengl";
+    if (gpu) {
+        d->context.makeCurrent(&d->surface);
+    }
+    d->control->polishItems();
+    if (gpu) {
+        d->control->beginFrame();
+    }
+    d->control->sync();
+    d->control->render();
+    if (gpu) {
+        d->control->endFrame();
+        d->context.makeCurrent(&d->surface);
+        d->image = d->fbo->toImage();
+    }
+    if (d->active->engine.isInterrupted() || !d->active->warnings.isEmpty()) {
+        qWarning().noquote() << QObject::tr("Effect evaluation failed: %1")
+            .arg(d->active->engine.isInterrupted() ? QObject::tr("JavaScript time budget exceeded")
+                                                 : d->active->warnings.join('\n'));
+        return d->lastFrame;
+    }
+    d->lastFrame = d->image.convertToFormat(QImage::Format_RGB32);
+    return d->lastFrame;
+}
+
+QString EffectRenderer::backend() const { return d->backend; }
+QString EffectRenderer::id() const { return d->id; }
+
+QJsonObject EffectRenderer::state() const
+{
+    QJsonArray parameters;
+    if (d->active) {
+        for (const auto &spec : d->active->specs) {
+            auto entry = QJsonObject::fromVariantMap(spec);
+            QVariant value = d->active->root->property(spec.value("property").toString().toUtf8());
+            if (value.canConvert<QColor>() && spec.value("type") == "color") {
+                value = value.value<QColor>().name();
+            }
+            entry.insert("value", QJsonValue::fromVariant(value));
+            parameters.append(entry);
+        }
+    }
+    return {{"id", d->id}, {"parameters", parameters}};
+}

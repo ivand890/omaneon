@@ -88,3 +88,9 @@ covers Nollie 8 v2; the daemon opens only endpoints accepted by a matching plugi
 
 MIT. Omaneon is an independent project, not affiliated with or endorsed by
 WhirlwindFX (SignalRGB), OpenRGB, Hypercolor or any hardware vendor.
+
+The daemon renders QML effects offscreen with OpenGL, or software when headless.
+Bundled effects are Solid, Gradient and Rainbow wave. See [EFFECT-API.md](docs/EFFECT-API.md)
+for effect authoring and the minimal effect socket API. `omaneon status --json`
+reports the selected effect and render backend. Effect UI, CLI and persistence
+are planned for a later task.

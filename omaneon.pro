@@ -25,3 +25,7 @@ SOURCES += src/deviceenumerator.cpp src/virtualenumerator.cpp src/devicemanager.
 
 HEADERS += src/hidrawenumerator.h src/hidrawtransport.h src/compositeenumerator.h
 SOURCES += src/hidrawenumerator.cpp src/hidrawtransport.cpp src/compositeenumerator.cpp
+
+QT += opengl
+HEADERS += src/parameters.h src/effectrenderer.h src/layout.h src/sampler.h
+SOURCES += src/parameters.cpp src/effectrenderer.cpp src/layout.cpp src/sampler.cpp

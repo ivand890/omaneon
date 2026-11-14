@@ -1,6 +1,8 @@
 #pragma once
 
 #include "devicemanager.h"
+#include "effectrenderer.h"
+#include "layout.h"
 #include <QColor>
 #include <QElapsedTimer>
 #include <QJsonObject>
@@ -47,5 +49,7 @@ private:
     QHash<QString, Handler> m_methods;
     QTimer m_frames;
     QColor m_color;
+    EffectRenderer m_renderer;
+    Layout m_layout;
     FrameSource m_frameSource;
 };

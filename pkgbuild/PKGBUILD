@@ -18,6 +18,9 @@ package() {
   cd "$startdir/.."
   install -Dm755 build/omaneon "$pkgdir/usr/bin/omaneon"
   install -Dm644 "$startdir/omaneon.service" "$pkgdir/usr/lib/systemd/user/omaneon.service"
+  for effect in effects/*.qml; do
+    install -Dm644 "$effect" "$pkgdir/usr/share/omaneon/effects/${effect##*/}"
+  done
   for plugin in plugins/*.js; do
     install -Dm644 "$plugin" "$pkgdir/usr/share/omaneon/plugins/${plugin##*/}"
   done

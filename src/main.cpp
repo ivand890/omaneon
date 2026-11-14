@@ -79,6 +79,8 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
             out << QObject::tr("Daemon is running. Version: %1, PID: %2, uptime: %3 seconds")
                 .arg(status.value("version").toString()).arg(status.value("pid").toInteger())
                 .arg(status.value("uptimeSeconds").toInteger()) << Qt::endl;
+            out << QObject::tr("Effect: %1, render backend: %2")
+                .arg(status.value("effect").toString(), status.value("renderBackend").toString()) << Qt::endl;
         }
     });
 }
@@ -204,6 +206,26 @@ int main(int argc, char *argv[])
     const auto options = Cli::parse(arguments);
     if (options.command == Cli::Command::Window) {
         return windowCommand(argc, argv);
+    }
+    if (options.command == Cli::Command::Daemon) {
+        if (!qEnvironmentVariableIsSet("WAYLAND_DISPLAY") && !qEnvironmentVariableIsSet("DISPLAY")
+            && !qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+        }
+        // GUI platform initialization can create threads; block signals before they inherit the mask.
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGINT);
+        sigaddset(&mask, SIGTERM);
+        if (sigprocmask(SIG_BLOCK, &mask, nullptr) != 0) {
+            QTextStream(stderr) << QObject::tr("Cannot block termination signals.") << Qt::endl;
+            return 1;
+        }
+        QGuiApplication app(argc, argv);
+        app.setQuitOnLastWindowClosed(false);
+        app.setApplicationName("omaneon");
+        app.setApplicationVersion(Cli::Version);
+        return daemonCommand(app);
     }
     QCoreApplication app(argc, argv);
     app.setApplicationName("omaneon");
