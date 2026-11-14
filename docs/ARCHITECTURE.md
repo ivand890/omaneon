@@ -46,25 +46,29 @@ existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
 ## Output correction
 
 The sampler produces display-space RGB bytes. Before DeviceManager::setFrame,
-OutputCorrection applies saturation, gamma, then brightness to every LED. Canvas
-snapshots and layout editor LED dots retain the original effect colors.
+OutputCorrection applies saturation, gamma, brightness, then per-channel white
+balance to every LED. Canvas snapshots and layout editor LED dots retain the original effect colors.
 
 Saturation uses Rec.709 luma `Y = 0.2126 R + 0.7152 G + 0.0722 B` and maps each
 channel to `clamp(round(Y + saturation * (channel - Y)), 0, 255)`. This scales
 chroma without reordering hue channels; clipping can reduce chroma at gamut edges.
 Saturation 1 bypasses the arithmetic for exact identity. Gamma maps each resulting
 byte to `round(255 * (channel / 255)^gamma)`; endpoints are exactly 0 and 255.
-Brightness maps that byte to `round(channel * brightness)`. Separate 256-entry
-lookup tables rebuild only when their respective value changes. Cached effective
-transforms operate in place on the sampled output list without per-LED allocation.
+Brightness maps that byte to `round(channel * brightness)`, then white balance
+maps it to `round(channel * gain)` for red, green or blue. Each round is nearest
+integer, with halves rounded up: `round(round(round(255 * (s / 255)^gamma)
+* brightness) * gain)`, where `s` is the saturated byte. Gains of 1 are exact
+identity. The three gains (0–1, default 1) are folded into per-channel 256-entry
+brightness tables, so the per-LED lookup count stays constant. Tables rebuild
+only when the corresponding values change. Cached effective transforms operate in place on the sampled output list without per-LED allocation.
 
 Defaults are gamma 2.2 (range 1–3), saturation 1 (0–2), brightness 1 (0–1).
-`state.json.output` contains these globals and a `devices` object keyed by device
-ID with partial overrides. Missing keys inherit globals; absent devices retain
+`state.json.output` contains these globals (including `red`, `green`, `blue`) and
+a `devices` object keyed by device ID with partial overrides. Missing keys inherit globals; absent devices retain
 saved overrides. Old state without output settings uses defaults. Invalid stored
 output fields are ignored. Changes use the existing 500 ms atomic save debounce.
 
-`output.get` returns `{gamma, saturation, brightness, devices: {id: {overrides}}}`.
+`output.get` returns `{gamma, saturation, brightness, red, green, blue, devices: {id: {overrides}}}`.
 `output.set` accepts one or more numeric fields and optional exact connected
 `device` ID; null clears a device override. Global nulls, unknown fields, invalid
 types/ranges, unknown devices and empty updates return `invalid_params` atomically.

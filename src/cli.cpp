@@ -278,3 +278,26 @@ QString Cli::humanDevice(const QJsonObject &device)
         .arg(device.value("name").toString(), device.value("state").toString(),
              device.value("error").toString()) + humanEffect(device);
 }
+
+QString Cli::humanOutput(const QJsonObject &output)
+{
+    const QStringList keys{"brightness", "gamma", "saturation", "red", "green", "blue"};
+    QString text = QCoreApplication::translate("Cli", "DEVICE\tBRIGHTNESS\tGAMMA\tSATURATION\tRED\tGREEN\tBLUE")
+        + '\n';
+    const auto row = [&](const QString &name, const QJsonObject &values) {
+        QString result = name;
+        for (const auto &key : keys) {
+            result += '\t';
+            result += values.contains(key) ? QString::number(values.value(key).toDouble(), 'f', 2) : "-";
+        }
+        return result + '\n';
+    };
+    text += row(QCoreApplication::translate("Cli", "Global"), output);
+    const auto devices = output.value("devices").toObject();
+    for (auto it = devices.begin(); it != devices.end(); ++it) {
+        if (!it.value().toObject().isEmpty()) {
+            text += row(it.key(), it.value().toObject());
+        }
+    }
+    return text;
+}

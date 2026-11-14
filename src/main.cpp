@@ -254,8 +254,9 @@ int outputCommand(QCoreApplication &app, const Cli::Options &options)
         Cli::outputValues(options, &values, &error);
         return sendOneRequest(app, values.isEmpty() ? "output.get" : "output.set", values,
             options.json, [&](const QJsonValue &value, QTextStream &out) {
-                out << QJsonDocument(value.toObject()).toJson(options.json
-                    ? QJsonDocument::Compact : QJsonDocument::Indented) << Qt::endl;
+                out << (options.json
+                    ? QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact)) + '\n'
+                    : Cli::humanOutput(value.toObject()));
             });
     }
     DaemonClient client(daemonSocketPath());
@@ -298,8 +299,9 @@ int outputCommand(QCoreApplication &app, const Cli::Options &options)
                         app.exit(1);
                         return;
                     }
-                    QTextStream(stdout) << QJsonDocument(output).toJson(options.json
-                        ? QJsonDocument::Compact : QJsonDocument::Indented) << Qt::endl;
+                    QTextStream(stdout) << (options.json
+                        ? QString::fromUtf8(QJsonDocument(output).toJson(QJsonDocument::Compact)) + '\n'
+                        : Cli::humanOutput(output));
                     app.exit(0);
                 });
         });
@@ -556,7 +558,8 @@ int main(int argc, char *argv[])
                                           "device <device-id> [name=value ...] [--json] | "
                                           "theme [--json] | color [#rrggbb] [--json] | effects [--json] | "
                                           "effect [id] [name=value ...] [--json] | "
-                                          "output [--device id] [gamma=value saturation=value brightness=value] [--json] | "
+                                          "output [--device id] [gamma=value saturation=value brightness=value "
+                                          "red=value green=value blue=value] [--json] | "
                                           "layout [reset] [device-id] [field=value ...] [--json] | "
                                           "--help | --version]") << Qt::endl;
         return 0;

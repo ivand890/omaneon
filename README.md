@@ -124,6 +124,14 @@ preview and LED dots show effect colors before correction. For example:
 `omaneon output --device virtual:0 gamma=2.0`, then
 `omaneon output --device virtual:0 gamma=inherit` to follow global gamma again.
 
+**Devices show different tones?** Open a device card's Advanced section and adjust
+White balance (red, green and blue, 0–1). Lower the channel that looks too strong
+to match the other devices. Plugin parameters stay at the top of each card;
+global Saturation remains visible in Output. Global White balance is collapsed
+by default and has its own reset. For example:
+`omaneon output --device virtual:0 red=0.85 green=1 blue=0.9`.
+Use `red=inherit` with `--device` to follow the global red gain again.
+
 Run `omaneon doctor` first. For logs:
 
 ```sh

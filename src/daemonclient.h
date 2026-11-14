@@ -39,6 +39,7 @@ public:
     QVariantMap output() const { return m_output; }
     Q_INVOKABLE void setOutput(const QString &device, const QString &key, const QVariant &value);
     Q_INVOKABLE void resetOutput();
+    Q_INVOKABLE void resetWhiteBalance();
     QVariantMap layout() const { return m_layout; }
     QString preview() const { return m_preview; }
     bool previewEnabled() const { return m_previewTimer.isActive(); }
@@ -67,6 +68,7 @@ private:
         QTimer *timer;
         QString method;
     };
+    void sendOutputEdits();
     void refresh();
     void failAll(const QString &message);
     void readReplies();
@@ -76,6 +78,8 @@ private:
     QProcess m_startProcess;
     QString m_startBinary = "systemctl";
     QStringList m_startArguments{"--user", "start", "omaneon"};
+    QTimer m_outputTimer;
+    QMap<QString, QJsonObject> m_outputEdits;
     QTimer m_layoutTimer;
     QMap<QString, QJsonObject> m_layoutEdits;
     quint64 m_layoutRevision = 0;

@@ -70,5 +70,15 @@
   "Gamma": "Gamma",
   "Inherit": "Inherit",
   "Reset output defaults": "Reset output defaults",
-  "Preview shows effect colors before LED correction.": "Preview shows effect colors before LED correction."
+  "Preview shows effect colors before LED correction.": "Preview shows effect colors before LED correction.",
+  "White balance": "White balance",
+  "Red": "Red",
+  "Green": "Green",
+  "Blue": "Blue",
+  "Advanced": "Advanced",
+  "Customized output": "Customized output",
+  "Reset white balance": "Reset white balance",
+  "Match this device to the others: lower the channel that looks too strong.": "Match this device to the others: lower the channel that looks too strong.",
+  "Global": "Global",
+  "DEVICE\tBRIGHTNESS\tGAMMA\tSATURATION\tRED\tGREEN\tBLUE": "DEVICE\tBRIGHTNESS\tGAMMA\tSATURATION\tRED\tGREEN\tBLUE"
 }
