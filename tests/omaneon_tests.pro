@@ -23,3 +23,17 @@ SOURCES += ../src/hidrawenumerator.cpp ../src/hidrawtransport.cpp ../src/composi
 SOURCES += hidraw_tests.cpp
 
 SOURCES += nollie_tests.cpp
+
+QT += opengl
+HEADERS += ../src/parameters.h ../src/effectrenderer.h ../src/layout.h ../src/sampler.h
+SOURCES += ../src/parameters.cpp ../src/effectrenderer.cpp ../src/layout.cpp ../src/sampler.cpp
+
+RESOURCES += ../src/resources.qrc
+
+SOURCES += effect_tests.cpp
+
+QT += gui-private
+HEADERS += ../src/settings.h
+SOURCES += ../src/settings.cpp
+
+SOURCES += product_tests.cpp

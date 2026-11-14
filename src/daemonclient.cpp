@@ -6,6 +6,23 @@
 DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     : QObject(parent), m_path(socketPath)
 {
+    m_previewTimer.setInterval(100);
+    m_editTimer.setSingleShot(true);
+    m_editTimer.setInterval(60);
+    connect(&m_editTimer, &QTimer::timeout, this, &DaemonClient::applyQueued);
+    connect(&m_previewTimer, &QTimer::timeout, this, [this] {
+        if (!connected() || m_previewPending) {
+            return;
+        }
+        m_previewPending = true;
+        request("canvas.get", {}, [this](const QJsonObject &result, const QString &error) {
+            m_previewPending = false;
+            if (error.isEmpty()) {
+                m_preview = "data:image/png;base64," + result.value("data").toString();
+                emit previewChanged();
+            }
+        });
+    });
     connect(&m_socket, &QLocalSocket::connected, this, &DaemonClient::changed);
     connect(&m_socket, &QLocalSocket::readyRead, this, &DaemonClient::readReplies);
     connect(&m_socket, &QLocalSocket::disconnected, this, [this] {
@@ -13,6 +30,10 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
         m_status = {};
         m_devices.clear();
         m_color.clear();
+        m_preview.clear();
+        m_effect.clear();
+        m_edits.clear();
+        emit previewChanged();
         emit changed();
         failAll(tr("Daemon disconnected."));
     });
@@ -57,6 +78,25 @@ void DaemonClient::startMonitoring(int intervalMs)
 
 void DaemonClient::refresh()
 {
+    requestValue("effects.list", {}, [this](const QJsonValue &result, const QString &error) {
+        const auto effects = result.toArray().toVariantList();
+        if (error.isEmpty() && effects != m_effects) {
+            m_effects = effects;
+            emit effectsChanged();
+        }
+    });
+    request("effect.get", {}, [this](const QJsonObject &result, const QString &error) {
+        if (error.isEmpty() && !m_editTimer.isActive()) {
+            m_effect = result.toVariantMap();
+            emit changed();
+        }
+    });
+    request("layout.get", {}, [this](const QJsonObject &result, const QString &error) {
+        if (error.isEmpty()) {
+            m_layout = result.toVariantMap();
+            emit changed();
+        }
+    });
     request("status", {}, [](const QJsonObject &, const QString &) {});
     requestValue("devices.list", {}, [this](const QJsonValue &value, const QString &error) {
         if (error.isEmpty() && value.isArray()) {
@@ -176,5 +216,65 @@ void DaemonClient::readReplies()
             emit changed();
         }
         pending.reply(value, {});
+    }
+}
+
+void DaemonClient::setPreviewEnabled(bool enabled)
+{
+    if (enabled) {
+        m_previewTimer.start();
+    } else {
+        m_previewTimer.stop();
+    }
+}
+
+void DaemonClient::selectEffect(const QString &id)
+{
+    // Flush edits before switching so a delayed slider update cannot target the new effect.
+    applyQueued();
+    request("effect.set", {{"id", id}}, [this](const QJsonObject &state, const QString &error) {
+        m_error = error;
+        if (error.isEmpty()) {
+            m_effect = state.toVariantMap();
+        }
+        emit changed();
+    });
+}
+
+void DaemonClient::setParameter(const QString &device, const QString &property, const QVariant &value)
+{
+    const QJsonObject edit{{"id", device}, {"property", property},
+                           {"value", QJsonValue::fromVariant(value)}};
+    m_edits.insert(device + '/' + property, edit);
+    if (!m_editTimer.isActive()) {
+        m_editTimer.start();
+    }
+}
+
+void DaemonClient::applyQueued()
+{
+    m_editTimer.stop();
+    const auto edits = m_edits;
+    m_edits.clear();
+    QJsonObject effectValues;
+    for (const auto &edit : edits) {
+        if (edit.value("id").toString().isEmpty()) {
+            effectValues.insert(edit.value("property").toString(), edit.value("value"));
+        } else {
+            request("devices.setProperty", edit, [this](const QJsonObject &, const QString &error) {
+                m_error = error;
+                emit changed();
+            });
+        }
+    }
+    if (!effectValues.isEmpty()) {
+        request("effect.set", {{"id", m_effect.value("id").toString()}, {"parameters", effectValues}},
+            [this](const QJsonObject &state, const QString &error) {
+                m_error = error;
+                if (error.isEmpty()) {
+                    m_effect = state.toVariantMap();
+                }
+                emit changed();
+            });
     }
 }

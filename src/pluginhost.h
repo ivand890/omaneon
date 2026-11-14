@@ -91,7 +91,6 @@ private:
     bool guarded(const std::function<QJSValue()> &operation, QJSValue *result);
     bool call(const QString &exportName, QJSValue *result, const QJSValueList &args = {});
     bool layout(QJSValue size, QJSValue names, QJSValue positions, PluginMetadata *out);
-    bool parameterValue(const QVariantMap &spec, const QVariant &value) const;
     QJSValue jsError(const QString &message);
     QJSValue transfer(QJSValue bytes, QJSValue length, bool feature);
     QJSValue byteArray(const QByteArray &bytes);

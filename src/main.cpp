@@ -79,6 +79,8 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
             out << QObject::tr("Daemon is running. Version: %1, PID: %2, uptime: %3 seconds")
                 .arg(status.value("version").toString()).arg(status.value("pid").toInteger())
                 .arg(status.value("uptimeSeconds").toInteger()) << Qt::endl;
+            out << QObject::tr("Effect: %1, render backend: %2")
+                .arg(status.value("effect").toString(), status.value("renderBackend").toString()) << Qt::endl;
         }
     });
 }
@@ -113,6 +115,81 @@ int colorCommand(QCoreApplication &app, const Cli::Options &options)
             out << value.toObject().value("color").toString() << Qt::endl;
         }
     });
+}
+
+int effectCommand(QCoreApplication &app, const Cli::Options &options)
+{
+    if (options.command == Cli::Command::Effects || (options.effect.isEmpty()
+        && options.assignments.isEmpty())) {
+        return sendOneRequest(app, options.command == Cli::Command::Effects ? "effects.list" : "effect.get",
+            {}, options.json, [&](const QJsonValue &value, QTextStream &out) {
+                const QJsonDocument document = value.isArray() ? QJsonDocument(value.toArray())
+                    : QJsonDocument(value.toObject());
+                out << document.toJson(options.json ? QJsonDocument::Compact : QJsonDocument::Indented);
+                out << Qt::endl;
+            });
+    }
+    DaemonClient client(daemonSocketPath());
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &app, [&] {
+        QTextStream(stderr) << QObject::tr("Daemon connection timed out.") << Qt::endl;
+        app.exit(1);
+    });
+    QObject::connect(&client, &DaemonClient::connectionFailed, &app,
+        [&](bool unavailable, const QString &message) {
+            QTextStream(stderr) << (unavailable ? QObject::tr("Daemon is not running.") : message)
+                                << Qt::endl;
+            app.exit(unavailable ? 3 : 1);
+        });
+    bool requested = false;
+    QObject::connect(&client, &DaemonClient::changed, &app, [&] {
+        if (!client.connected() || requested) {
+            return;
+        }
+        requested = true;
+        client.requestValue(options.effect.isEmpty() ? "effect.get" : "effects.list", {},
+            [&](const QJsonValue &result, const QString &failure) {
+                QJsonArray specs;
+                bool found = options.effect.isEmpty();
+                if (found) {
+                    specs = result.toObject().value("parameters").toArray();
+                } else {
+                    for (const auto &value : result.toArray()) {
+                        const auto entry = value.toObject();
+                        if (entry.value("id") == options.effect && entry.value("error").toString().isEmpty()) {
+                            found = true;
+                            specs = entry.value("parameters").toArray();
+                        }
+                    }
+                }
+                QString error = failure;
+                QJsonObject values;
+                if (!found || !error.isEmpty()
+                    || !Cli::typedValues(options.assignments, specs, &values, &error)) {
+                    QTextStream(stderr) << (error.isEmpty() ? QObject::tr("Unknown or rejected effect.")
+                                                          : error) << Qt::endl;
+                    app.exit(1);
+                    return;
+                }
+                QJsonObject params{{"parameters", values}};
+                if (!options.effect.isEmpty()) {
+                    params.insert("id", options.effect);
+                }
+                client.request("effect.set", params, [&](const QJsonObject &state, const QString &error) {
+                    if (!error.isEmpty()) {
+                        QTextStream(stderr) << error << Qt::endl;
+                        app.exit(1);
+                        return;
+                    }
+                    QTextStream(stdout) << QJsonDocument(state).toJson(QJsonDocument::Compact) << Qt::endl;
+                    app.exit(0);
+                });
+            });
+    });
+    deadline.start(6000);
+    QTimer::singleShot(0, &client, &DaemonClient::connectToDaemon);
+    return app.exec();
 }
 
 int daemonCommand(QCoreApplication &app)
@@ -205,6 +282,26 @@ int main(int argc, char *argv[])
     if (options.command == Cli::Command::Window) {
         return windowCommand(argc, argv);
     }
+    if (options.command == Cli::Command::Daemon) {
+        if (!qEnvironmentVariableIsSet("WAYLAND_DISPLAY") && !qEnvironmentVariableIsSet("DISPLAY")
+            && !qEnvironmentVariableIsSet("QT_QPA_PLATFORM")) {
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+        }
+        // GUI platform initialization can create threads; block signals before they inherit the mask.
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGINT);
+        sigaddset(&mask, SIGTERM);
+        if (sigprocmask(SIG_BLOCK, &mask, nullptr) != 0) {
+            QTextStream(stderr) << QObject::tr("Cannot block termination signals.") << Qt::endl;
+            return 1;
+        }
+        QGuiApplication app(argc, argv);
+        app.setQuitOnLastWindowClosed(false);
+        app.setApplicationName("omaneon");
+        app.setApplicationVersion(Cli::Version);
+        return daemonCommand(app);
+    }
     QCoreApplication app(argc, argv);
     app.setApplicationName("omaneon");
     app.setApplicationVersion(Cli::Version);
@@ -215,11 +312,15 @@ int main(int argc, char *argv[])
         return statusCommand(app, options);
     case Cli::Command::Devices:
         return devicesCommand(app, options);
+    case Cli::Command::Effects:
+    case Cli::Command::Effect:
+        return effectCommand(app, options);
     case Cli::Command::Color:
         return colorCommand(app, options);
     case Cli::Command::Help:
         QTextStream(stdout) << QObject::tr("Usage: omaneon [daemon | status [--json] | devices [--json] | "
-                                          "color [#rrggbb] [--json] | --help | --version]") << Qt::endl;
+                                          "color [#rrggbb] [--json] | effects [--json] | "
+                                          "effect [id] [name=value ...] [--json] | --help | --version]") << Qt::endl;
         return 0;
     case Cli::Command::Version:
         QTextStream(stdout) << Cli::Version << Qt::endl;

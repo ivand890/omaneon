@@ -1,4 +1,5 @@
 #include "pluginhost.h"
+#include "parameters.h"
 
 #include <QFileInfo>
 #include <QJSEngine>
@@ -17,11 +18,7 @@ bool integer(const QJSValue &v, int low, int high)
         && v.toNumber() <= high && std::floor(v.toNumber()) == v.toNumber();
 }
 
-bool numeric(const QVariant &v)
-{
-    return v.metaType().id() == QMetaType::Double || v.metaType().id() == QMetaType::Int
-        || v.metaType().id() == QMetaType::LongLong;
-}
+
 }
 
 // One watchdog sleeps between calls; the render loop never creates native threads.
@@ -208,36 +205,6 @@ bool PluginHost::layout(QJSValue size, QJSValue names, QJSValue positions, Plugi
     return true;
 }
 
-bool PluginHost::parameterValue(const QVariantMap &spec, const QVariant &value) const
-{
-    const QString type = spec.value("type").toString();
-    if (type == "boolean") {
-        return value.metaType().id() == QMetaType::Bool;
-    }
-    if (type == "color") {
-        return value.metaType().id() == QMetaType::QString
-            && QRegularExpression(QStringLiteral("^#[0-9a-fA-F]{6}$")).match(value.toString()).hasMatch();
-    }
-    if (type == "combobox") {
-        return value.metaType().id() == QMetaType::QString
-            && spec.value("values").toList().contains(value);
-    }
-    if (type != "number" || !numeric(value) || !std::isfinite(value.toDouble())) {
-        return false;
-    }
-    double n = value.toDouble();
-    if ((spec.contains("min") && n < spec.value("min").toDouble())
-        || (spec.contains("max") && n > spec.value("max").toDouble())) {
-        return false;
-    }
-    if (spec.contains("step")) {
-        double steps = (n - spec.value("min", 0).toDouble()) / spec.value("step").toDouble();
-        if (std::abs(steps - std::round(steps)) > 1e-8) {
-            return false;
-        }
-    }
-    return true;
-}
 
 bool PluginHost::load(const QString &path)
 {
@@ -320,58 +287,11 @@ bool PluginHost::loadMetadata(const QString &path)
             QJSValue item = value.property(i);
             QVariantMap spec = item.toVariant().toMap();
             QString property = spec.value("property").toString();
-            QString type = spec.value("type").toString();
-            QString problem = tr("invalid parameter spec at index %1").arg(i);
-            if (!item.property("property").isString()
-                || !QRegularExpression(QStringLiteral("^[A-Za-z_$][A-Za-z0-9_$]*$"))
-                        .match(property).hasMatch()
-                || property == "device" || m_engine->globalObject().hasProperty(property)
-                || QStringList({"let", "const", "var", "for", "while", "if", "else", "return",
-                                "function", "class", "new", "this", "super", "import", "export",
-                                "default", "delete", "typeof", "void", "in", "instanceof", "do",
-                                "switch", "case", "break", "continue", "try", "catch", "finally",
-                                "throw", "with", "debugger", "yield", "await", "enum", "extends",
-                                "implements", "interface", "package", "private", "protected",
-                                "public", "static", "null", "true", "false"}).contains(property)
-                || !item.property("label").isString() || spec.value("label").toString().isEmpty()
-                || !item.property("type").isString()
-                || !QStringList({"number", "boolean", "color", "combobox"}).contains(type)) {
-                return fail(problem);
+            if (!Parameters::spec(item, m_engine)) {
+                return fail(tr("invalid parameter spec at index %1").arg(i));
             }
             if (properties.contains(property)) {
                 return fail(tr("duplicate parameter property %1").arg(property));
-            }
-            const QStringList fields = {QStringLiteral("min"), QStringLiteral("max"), QStringLiteral("step")};
-            for (const QString &field : fields) {
-                if (spec.contains(field) && (type != "number" || !numeric(spec.value(field))
-                    || !std::isfinite(spec.value(field).toDouble())
-                    || (field == "step" && spec.value(field).toDouble() <= 0))) {
-                    return fail(problem);
-                }
-            }
-            if (spec.contains("min") && spec.contains("max")
-                && spec.value("min").toDouble() > spec.value("max").toDouble()) {
-                return fail(problem);
-            }
-            if (type == "combobox") {
-                QJSValue choices = item.property("values");
-                if (!choices.isArray() || choices.property("length").toUInt() == 0
-                    || choices.property("length").toUInt() > 256) {
-                    return fail(problem);
-                }
-                QSet<QString> seen;
-                for (uint j = 0; j < choices.property("length").toUInt(); ++j) {
-                    QJSValue choice = choices.property(j);
-                    if (!choice.isString() || seen.contains(choice.toString())) {
-                        return fail(problem);
-                    }
-                    seen.insert(choice.toString());
-                }
-            } else if (spec.contains("values")) {
-                return fail(problem);
-            }
-            if (!spec.contains("default") || !parameterValue(spec, spec.value("default"))) {
-                return fail(problem);
             }
             properties.insert(property);
             m_metadata.parameters.append(spec);
@@ -501,7 +421,7 @@ bool PluginHost::setProperty(const QString &property, const QVariant &value)
         return false;
     }
     for (const auto &spec : m_metadata.parameters) {
-        if (spec.value("property").toString() == property && parameterValue(spec, value)) {
+        if (spec.value("property").toString() == property && Parameters::value(spec, value)) {
             m_values.insert(property, value);
             return true;
         }
