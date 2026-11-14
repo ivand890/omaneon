@@ -49,6 +49,8 @@ private:
     QJsonArray m_pluginList;
     QMap<QString, Device> m_devices;
     QSet<DeviceWorker *> m_workers;
+    QSet<QString> m_smbusSeen;
+    QMap<QString, QVariantMap> m_smbusAdapters;
     struct PendingProperty {
         DeviceWorker *worker = nullptr;
         PropertyReply callback;

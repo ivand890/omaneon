@@ -24,6 +24,7 @@ SOURCES += hidraw_tests.cpp
 
 SOURCES += nollie_tests.cpp
 SOURCES += msi_tests.cpp
+SOURCES += asus_tests.cpp
 
 QT += opengl
 HEADERS += ../src/parameters.h ../src/effectrenderer.h ../src/layout.h ../src/sampler.h
@@ -41,3 +42,11 @@ SOURCES += product_tests.cpp
 
 HEADERS += ../src/layouteditor.h
 SOURCES += ../src/layouteditor.cpp
+
+HEADERS += ../src/smbusbus.h ../src/i2cdevbus.h ../src/smbustransport.h ../src/smbusenumerator.h
+SOURCES += ../src/i2cdevbus.cpp ../src/smbustransport.cpp ../src/smbusenumerator.cpp
+
+HEADERS += ../src/hostconfig.h
+SOURCES += ../src/hostconfig.cpp
+
+SOURCES += smbus_tests.cpp

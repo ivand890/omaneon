@@ -36,3 +36,9 @@ SOURCES += src/settings.cpp
 
 HEADERS += src/layouteditor.h
 SOURCES += src/layouteditor.cpp
+
+HEADERS += src/smbusbus.h src/i2cdevbus.h src/smbustransport.h src/smbusenumerator.h
+SOURCES += src/i2cdevbus.cpp src/smbustransport.cpp src/smbusenumerator.cpp
+
+HEADERS += src/hostconfig.h
+SOURCES += src/hostconfig.cpp

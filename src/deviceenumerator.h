@@ -8,6 +8,8 @@
 struct DeviceEndpoint
 {
     QString bus;
+    QVariantMap adapter;
+    int address = 0;
     int vendorId = 0;
     int productId = 0;
     int interface = 0;

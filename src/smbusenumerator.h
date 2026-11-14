@@ -1,0 +1,30 @@
+#pragma once
+
+#include "deviceenumerator.h"
+#include "smbustransport.h"
+#include <QFileSystemWatcher>
+#include <QMap>
+#include <QMutex>
+#include <QTimer>
+
+class SmbusEnumerator final : public DeviceEnumerator
+{
+    Q_OBJECT
+public:
+    using BusFactory = std::function<std::shared_ptr<SmbusBus>(const QString &node)>;
+    explicit SmbusEnumerator(const QString &sysRoot = "/sys", const QString &devRoot = "/dev",
+                             BusFactory factory = {}, QObject *parent = nullptr);
+    QList<DeviceEndpoint> endpoints() const override;
+    std::unique_ptr<Transport> open(const DeviceEndpoint &endpoint, QString *error) override;
+    void rescan();
+
+private:
+    QString m_sysRoot;
+    QString m_devRoot;
+    BusFactory m_factory;
+    QFileSystemWatcher m_watcher;
+    QTimer m_debounce;
+    mutable QMutex m_mutex;
+    QList<DeviceEndpoint> m_endpoints;
+    QMap<QString, std::shared_ptr<SmbusAdapter>> m_adapters;
+};

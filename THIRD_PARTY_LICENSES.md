@@ -4,7 +4,9 @@
 
 [Hypercolor](https://github.com/hyperb1iss/hypercolor), Apache-2.0.
 Protocol documentation used as a reference for
-[docs/protocols/nollie-gen1.md](docs/protocols/nollie-gen1.md); no code ported.
+[docs/protocols/nollie-gen1.md](docs/protocols/nollie-gen1.md) and
+[docs/protocols/asus-aura-gpu-ene.md](docs/protocols/asus-aura-gpu-ene.md);
+the latter also describes its driver behavior. No code ported.
 
 ## Protocol references (no code used)
 

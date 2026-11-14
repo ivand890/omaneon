@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "daemonclient.h"
 #include <QCoreApplication>
 #include <QHash>
 #include <QRegularExpression>
@@ -13,7 +14,8 @@ Cli::Options Cli::parse(const QStringList &arguments)
     }
     const QString command = arguments.first();
     const QHash<QString, Command> commands{{"daemon", Command::Daemon}, {"status", Command::Status},
-                                          {"devices", Command::Devices}, {"color", Command::Color},
+                                          {"devices", Command::Devices}, {"device", Command::Device},
+                                          {"color", Command::Color},
                                           {"layout", Command::Layout}, {"effects", Command::Effects},
                                           {"theme", Command::Theme}, {"effect", Command::Effect},
                                           {"--help", Command::Help}, {"--version", Command::Version}};
@@ -25,17 +27,21 @@ Cli::Options Cli::parse(const QStringList &arguments)
     for (int i = 1; i < arguments.size(); ++i) {
         const auto &argument = arguments[i];
         const bool jsonCommand = result.command == Command::Status || result.command == Command::Devices
-            || result.command == Command::Color || result.command == Command::Effects
-            || result.command == Command::Theme || result.command == Command::Effect || result.command == Command::Layout;
+            || result.command == Command::Device || result.command == Command::Color
+            || result.command == Command::Effects
+            || result.command == Command::Theme || result.command == Command::Effect
+            || result.command == Command::Layout;
         if (jsonCommand && argument == "--json" && !result.json) {
             result.json = true;
         } else if (result.command == Command::Layout && argument == "reset"
                    && result.device.isEmpty() && !result.reset && result.assignments.isEmpty()) {
             result.reset = true;
-        } else if (result.command == Command::Layout && !result.reset && !result.device.isEmpty()
+        } else if ((result.command == Command::Layout || result.command == Command::Device)
+                   && !result.reset && !result.device.isEmpty()
                    && argument.contains('=')) {
             result.assignments.append(argument);
-        } else if (result.command == Command::Layout && result.device.isEmpty()
+        } else if ((result.command == Command::Layout || result.command == Command::Device)
+                   && result.device.isEmpty()
                    && !argument.startsWith('-') && !argument.contains('=')) {
             result.device = argument;
         } else if (result.command == Command::Color && result.color.isEmpty()
@@ -53,11 +59,15 @@ Cli::Options Cli::parse(const QStringList &arguments)
             break;
         }
     }
+    if (result.command == Command::Device && result.device.isEmpty()) {
+        result.command = Command::Error;
+        result.error = QCoreApplication::translate("Cli", "Expected device id.");
+    }
     return result;
 }
 
 bool Cli::typedValues(const QStringList &assignments, const QJsonArray &specs,
-                      QJsonObject *values, QString *error)
+                      QJsonObject *values, QString *error, bool effect)
 {
     QJsonObject parsed;
     for (const auto &assignment : assignments) {
@@ -81,7 +91,9 @@ bool Cli::typedValues(const QStringList &assignments, const QJsonArray &specs,
             value = text == "true" ? QJsonValue(true)
                 : text == "false" ? QJsonValue(false) : QJsonValue();
         }
-        if (split <= 0 || spec.isEmpty() || !Parameters::effectValue(spec.toVariantMap(), value.toVariant())) {
+        const bool valid = effect ? Parameters::effectValue(spec.toVariantMap(), value.toVariant())
+                                  : Parameters::value(spec.toVariantMap(), value.toVariant());
+        if (split <= 0 || spec.isEmpty() || !valid) {
             *error = QCoreApplication::translate("Cli", "Invalid value for parameter: %1").arg(name);
             return false;
         }
@@ -137,8 +149,99 @@ QString Cli::humanEffect(const QJsonValue &value)
                 }
                 text += " [" + values.join(", ") + "]";
             }
+            if (p.contains("step")) {
+                text += QCoreApplication::translate("Cli", " (step %1)")
+                    .arg(p.value("step").toVariant().toString());
+            }
             text += '\n';
         }
     }
     return text;
+}
+
+namespace {
+using DeviceReply = std::function<void(const QJsonObject &, const QString &)>;
+
+void deviceResult(DaemonClient *client, const QString &id, const DeviceReply &reply)
+{
+    client->requestValue("devices.list", {}, [id, reply](const QJsonValue &result, const QString &error) {
+        if (!error.isEmpty()) {
+            reply({}, error);
+            return;
+        }
+        for (const auto &entry : result.toArray()) {
+            const auto device = entry.toObject();
+            if (device.value("id") == id) {
+                reply(device, {});
+                return;
+            }
+        }
+        reply({}, QCoreApplication::translate("Cli", "Device went away: %1").arg(id));
+    });
+}
+
+void setDeviceValues(DaemonClient *client, const QString &id, QJsonObject values, const DeviceReply &reply)
+{
+    if (values.isEmpty()) {
+        deviceResult(client, id, reply);
+        return;
+    }
+    const auto property = values.begin().key();
+    const auto value = values.take(property);
+    client->request("devices.setProperty", {{"id", id}, {"property", property}, {"value", value}},
+        [client, id, values, reply](const QJsonObject &, const QString &error) {
+            if (!error.isEmpty()) {
+                reply({}, error);
+                return;
+            }
+            setDeviceValues(client, id, values, reply);
+        });
+}
+}
+
+void Cli::requestDevice(DaemonClient *client, const Options &options, DeviceReply reply)
+{
+    client->requestValue("devices.list", {}, [client, options, reply](const QJsonValue &result,
+                                                                    const QString &failure) {
+        if (!failure.isEmpty()) {
+            reply({}, failure);
+            return;
+        }
+        QStringList ids;
+        for (const auto &entry : result.toArray()) {
+            ids.append(entry.toObject().value("id").toString());
+        }
+        QString error;
+        const auto id = resolveDevice(options.device, ids, &error);
+        if (!error.isEmpty()) {
+            reply({}, error);
+            return;
+        }
+        for (const auto &entry : result.toArray()) {
+            const auto device = entry.toObject();
+            if (device.value("id") != id) {
+                continue;
+            }
+            if (options.assignments.isEmpty()) {
+                reply(device, {});
+                return;
+            }
+            QJsonObject values;
+            // Validate the whole command before sending any updates to the worker.
+            if (!typedValues(options.assignments, device.value("parameters").toArray(),
+                             &values, &error, false)) {
+                reply({}, error);
+                return;
+            }
+            setDeviceValues(client, id, values, reply);
+            return;
+        }
+    });
+}
+
+QString Cli::humanDevice(const QJsonObject &device)
+{
+    return QCoreApplication::translate("Cli", "Name: %1\nState: %2\nError: %3\n")
+        .arg(device.value("name").toString(), device.value("state").toString(),
+             device.value("error").toString()) + humanEffect(device);
 }
