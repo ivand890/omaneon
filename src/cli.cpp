@@ -13,7 +13,7 @@ Cli::Options Cli::parse(const QStringList &arguments)
         return result;
     }
     const QString command = arguments.first();
-    const QHash<QString, Command> commands{{"daemon", Command::Daemon}, {"status", Command::Status},
+    const QHash<QString, Command> commands{{"doctor", Command::Doctor}, {"daemon", Command::Daemon}, {"status", Command::Status},
                                           {"devices", Command::Devices}, {"device", Command::Device},
                                           {"color", Command::Color},
                                           {"layout", Command::Layout}, {"effects", Command::Effects},
@@ -26,7 +26,7 @@ Cli::Options Cli::parse(const QStringList &arguments)
     }
     for (int i = 1; i < arguments.size(); ++i) {
         const auto &argument = arguments[i];
-        const bool jsonCommand = result.command == Command::Status || result.command == Command::Devices
+        const bool jsonCommand = result.command == Command::Doctor || result.command == Command::Status || result.command == Command::Devices
             || result.command == Command::Device || result.command == Command::Color
             || result.command == Command::Effects
             || result.command == Command::Theme || result.command == Command::Effect

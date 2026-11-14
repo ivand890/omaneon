@@ -4,7 +4,9 @@ pkgrel=1
 pkgdesc='RGB lighting engine for Omarchy'
 arch=('x86_64' 'aarch64')
 license=('MIT')
-depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'xdg-desktop-portal')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon')
+optdepends=('i2c-tools: inspecting I2C buses when debugging GPU lighting')
+install=omaneon.install
 makedepends=('gcc' 'make')
 source=()
 sha256sums=()
@@ -18,12 +20,13 @@ package() {
   cd "$startdir/.."
   install -Dm755 build/omaneon "$pkgdir/usr/bin/omaneon"
   install -Dm644 "$startdir/omaneon.service" "$pkgdir/usr/lib/systemd/user/omaneon.service"
-  for effect in effects/*.qml; do
-    install -Dm644 "$effect" "$pkgdir/usr/share/omaneon/effects/${effect##*/}"
+  # Copy whole trees so future shaders, assets and plugin support files ship too.
+  install -d "$pkgdir/usr/share/omaneon"
+  cp -a effects plugins "$pkgdir/usr/share/omaneon/"
+  for doc in README.md docs/PLUGIN-API.md docs/EFFECT-API.md; do
+    install -Dm644 "$doc" "$pkgdir/usr/share/doc/omaneon/${doc##*/}"
   done
-  for plugin in plugins/*.js; do
-    install -Dm644 "$plugin" "$pkgdir/usr/share/omaneon/plugins/${plugin##*/}"
-  done
+  install -Dm644 THIRD_PARTY_LICENSES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES.md"
   install -Dm644 "$startdir/60-omaneon.rules" "$pkgdir/usr/lib/udev/rules.d/60-omaneon.rules"
   install -Dm644 "$startdir/omaneon-i2c.conf" "$pkgdir/usr/lib/modules-load.d/omaneon.conf"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

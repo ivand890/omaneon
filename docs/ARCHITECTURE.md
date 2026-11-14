@@ -133,7 +133,8 @@ Both roots are injectable for tests. The endpoint list and node map are protecte
 by a mutex because open runs on a device worker.
 
 Only a plugin matching bus and VID/PID, and accepting Validate, can cause an open.
-No real HID plugin is bundled yet, so default discovery opens no real device.
+The bundled HID plugins claim Nollie 8 v2 and the verified MSI MS-7D30 board;
+other HID devices are never opened without a matching plugin.
 HidrawTransport owns a nonblocking, close-on-exec descriptor. Reads use poll with
 up to a 1000 ms timeout; writes use a 250 ms deadline and reject short reports.
 Output writes and feature ioctls share one persistent helper per transport,
@@ -340,3 +341,33 @@ any QQuickWindow. The retained RHI is imported by Qt Quick to avoid probing one
 context but rendering on another. Automatic failure warns and selects software;
 forced `OMANEON_RENDER_BACKEND=opengl` fails startup. This uses Qt's version-bound
 RHI headers, so builds must use a matching Qt GUI development package.
+
+## Sleep, conflicts and installation diagnostics
+
+`SleepNotifier` isolates sleep notification and inhibitor ownership from the daemon;
+unit tests inject a fake. The production implementation subscribes to logind's
+system-bus `PrepareForSleep(bool)` and asynchronously acquires a delay inhibitor
+(`sleep`, `Omaneon`, `Restore device lighting state`, `delay`) at startup.
+Failure warns once and leaves the daemon operational. On sleep the frame timer
+stops and device mailboxes discard pending frames. Workers call `Shutdown(true)`
+on their own threads. The inhibitor is released after all workers complete or
+three seconds, whichever comes first. Resume reacquires the inhibitor, clears
+SMBus probe history and creates fresh plugin sessions from enumerated endpoints.
+Old workers finish before replacement writers start. Rendering resumes, and saved
+parameters are reapplied to initialized devices.
+
+`ConflictDetector` reads numeric `/proc` directories, checking `comm` and the
+basename of the `exe` symlink. The canonical case-insensitive list lives in
+`src/conflictdetector.cpp`: openrgb, hypercolor, hypercolord, signalrgb. This covers
+OpenRGB, SignalRGB and SignalRgb variants. Startup and 30-second scans publish
+`status.conflicts` as `{name, pid}` entries, one per process. No signals are sent.
+The window offers a dismissible banner and the status CLI prints each conflict.
+
+`doctor` combines a bounded socket status request with local metadata inspection.
+It discovers effects and probes plugin metadata without opening transports.
+HID and GPU enumeration reads sysfs; node permissions use `access(R_OK|W_OK)` only.
+All filesystem roots and discovery directories are injectable through DoctorPaths.
+No device or bus transaction is performed, including when the daemon is absent.
+Warnings and problems both yield exit 1; all-ok results yield exit 0. The GUI's
+Start daemon action runs an injectable QProcess command, defaulting to
+`systemctl --user start omaneon`, without blocking its event loop.

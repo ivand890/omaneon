@@ -17,7 +17,7 @@
 6. **Omarchy theme sync (done).** Live palette inputs, linked color defaults, Theme breathe and Aurora.
 7. **MSI Mystic Light plugin (done).**
 8. **ASUS Aura GPU plugin (SMBus; done).**
-9. **Package.** PKGBUILD with the service and udev rules, README screenshot.
+9. **Package (done).** PKGBUILD with the service and udev rules, README screenshot.
 
 ## After the MVP
 
@@ -27,3 +27,8 @@
 - Aula F75, Logitech G502 HERO and G733 plugins.
 - Fan control and sensors.
 - Licensing review, then make the repository public.
+
+- Device hot-swap tests on real hardware.
+- Per-zone naming for motherboard zones.
+- Effect speed sync across restarts.
+- Crash recovery for devices left in direct mode.

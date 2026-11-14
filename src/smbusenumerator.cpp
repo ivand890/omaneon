@@ -156,3 +156,10 @@ std::unique_ptr<Transport> SmbusEnumerator::open(const DeviceEndpoint &endpoint,
     error->clear();
     return std::make_unique<SmbusTransport>(adapter, endpoint.address);
 }
+
+QString SmbusEnumerator::nodePath(const DeviceEndpoint &endpoint) const
+{
+    QMutexLocker lock(&m_mutex);
+    const auto adapter = m_adapters.value(endpoint.path);
+    return adapter ? adapter->node : QString();
+}

@@ -67,6 +67,9 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     connect(&m_frames, &QTimer::timeout, this, &Daemon::renderFrame);
     m_frames.setSingleShot(true);
     m_frames.setTimerType(Qt::PreciseTimer);
+    if (m_ownedEnumerator) {
+        setSleepNotifier(new LogindSleepNotifier(this));
+    }
     registerMethods();
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
     connect(&m_server, &QLocalServer::newConnection, this, [this] {
@@ -188,6 +191,9 @@ void Daemon::setFrameSource(FrameSource source)
 
 void Daemon::renderFrame()
 {
+    if (m_sleeping) {
+        return;
+    }
     QElapsedTimer elapsed;
     elapsed.start();
     const auto devices = m_devices->devices();
@@ -293,7 +299,7 @@ void Daemon::registerMethods()
     });
     m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });
     m_methods.insert("status", [this](const QJsonObject &, Reply reply) {
-        reply({QJsonObject{{"version", Cli::Version}, {"protocol", 1},
+        reply({QJsonObject{{"conflicts", m_conflicts.conflicts()}, {"version", Cli::Version}, {"protocol", 1},
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
                            {"devices", m_devices->devices().size()}, {"fps", FramesPerSecond},
@@ -466,4 +472,34 @@ void Daemon::restoreDevices()
         }
     }
     m_restoredDevices.intersect(present);
+}
+
+void Daemon::setSleepNotifier(SleepNotifier *notifier)
+{
+    m_sleep = notifier;
+    m_sleepDeadline.setSingleShot(true);
+    connect(&m_sleepDeadline, &QTimer::timeout, notifier, &SleepNotifier::release);
+    connect(m_devices.get(), &DeviceManager::suspended, this, [this] {
+        m_sleepDeadline.stop();
+        if (m_sleeping) {
+            m_sleep->release();
+        }
+    });
+    connect(notifier, &SleepNotifier::preparingForSleep, this, [this](bool sleeping) {
+        if (m_sleeping == sleeping) {
+            return;
+        }
+        m_sleeping = sleeping;
+        if (sleeping) {
+            m_frames.stop();
+            m_sleepDeadline.start(3000);
+            m_devices->suspend();
+        } else {
+            m_sleepDeadline.stop();
+            m_sleep->inhibit();
+            m_devices->resume();
+            m_frames.start(0);
+        }
+    });
+    notifier->inhibit();
 }

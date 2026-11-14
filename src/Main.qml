@@ -16,6 +16,7 @@ ApplicationWindow {
     Material.theme: Material.Dark
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
+    property bool conflictsDismissed: false
     property bool helpVisible: false
     Binding {
         target: daemonClient
@@ -85,7 +86,34 @@ ApplicationWindow {
                         horizontalAlignment: Text.AlignHCenter
                         Layout.alignment: Qt.AlignHCenter
                     }
+                    Button {
+                        text: qsTr("Start daemon")
+                        Layout.alignment: Qt.AlignHCenter
+                        onClicked: daemonClient.startDaemon()
+                    }
+                    Label {
+                        text: daemonClient.error
+                        visible: text.length > 0
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                    }
                     Item { Layout.fillHeight: true }
+                }
+                RowLayout {
+                    visible: daemonClient.connected && !win.conflictsDismissed
+                             && (daemonClient.status.conflicts || []).length > 0
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        color: "#ffcc66"
+                        text: qsTr("Competing RGB programs: %1. Stop them to avoid corrupted lighting.")
+                            .arg((daemonClient.status.conflicts || []).map(c => c.name).join(", "))
+                    }
+                    Button {
+                        text: qsTr("Dismiss")
+                        onClicked: win.conflictsDismissed = true
+                    }
                 }
                 GridLayout {
                     visible: daemonClient.connected

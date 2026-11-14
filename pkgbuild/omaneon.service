@@ -1,10 +1,14 @@
 [Unit]
 Description=Omaneon RGB lighting daemon
+# Stop the daemon when Hyprland stops its graphical session.
 PartOf=graphical-session.target
+# The session must import WAYLAND_DISPLAY into the user manager before activation.
 After=graphical-session.target
 
 [Service]
 ExecStart=/usr/bin/omaneon daemon
+# Allow bounded worker cleanup to restore device state.
+TimeoutStopSec=10
 Restart=on-failure
 RestartSec=2
 UMask=0077

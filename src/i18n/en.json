@@ -62,5 +62,8 @@
   "Intensity": "Intensity",
   "Theme: %1": "Theme: %1",
   "320 × 200 · %1 · %2 ms": "320 × 200 · %1 · %2 ms",
-  "Render: %1 ms": "Render: %1 ms"
+  "Render: %1 ms": "Render: %1 ms",
+  "Start daemon": "Start daemon",
+  "Dismiss": "Dismiss",
+  "Competing RGB programs: %1. Stop them to avoid corrupted lighting.": "Competing RGB programs: %1. Stop them to avoid corrupted lighting."
 }

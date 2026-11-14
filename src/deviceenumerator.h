@@ -29,6 +29,7 @@ class DeviceEnumerator : public QObject
     Q_OBJECT
 public:
     using QObject::QObject;
+    virtual void rescan() {}
     virtual QList<DeviceEndpoint> endpoints() const = 0;
     // Called on a device worker. Implementations must be thread-safe, bounded,
     // and return a transport created on that calling thread, even during removal.

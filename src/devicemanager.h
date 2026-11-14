@@ -28,6 +28,8 @@ public:
     static QStringList pluginPaths();
     void start();
     void shutdown();
+    void suspend();
+    void resume();
     QJsonArray devices() const;
     QJsonArray plugins() const;
     void setFrame(const QString &id, const QList<QRgb> &colors);
@@ -35,6 +37,7 @@ public:
 
 signals:
     void changed();
+    void suspended();
 
 private:
     struct Device {
@@ -57,6 +60,8 @@ private:
     };
     QMap<quint64, PendingProperty> m_replies;
     quint64 m_ticket = 0;
+    bool m_resumePending = false;
+    bool m_suspended = false;
     bool m_started = false;
     bool m_stopping = false;
 };
