@@ -3,8 +3,31 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 mkdir -p "$ROOT/build/pkg"
 cd "$ROOT/pkgbuild"
+# namcap reports diagnostics on stdout and may return success even for errors.
+check_namcap() {
+  report=$(mktemp)
+  if namcap "$1" >"$report" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  cat "$report"
+  if grep -Eq '(^|[[:space:]])E:' "$report"; then
+    status=1
+  fi
+  rm -f "$report"
+  return "$status"
+}
+if command -v namcap >/dev/null 2>&1; then
+  lint=true
+  check_namcap PKGBUILD
+else
+  lint=false
+  echo 'namcap is not installed; skipping PKGBUILD and package lint.'
+fi
 PKGDEST="$ROOT/build/pkg" makepkg -f
 PKGDEST="$ROOT/build/pkg" makepkg --packagelist | while IFS= read -r package; do
   echo "$package"
   bsdtar -tf "$package"
+  if "$lint"; then check_namcap "$package"; fi
 done

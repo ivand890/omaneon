@@ -2,9 +2,10 @@ pkgname=omaneon
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='RGB lighting engine for Omarchy'
+url='https://github.com/ivand890/omaneon'
 arch=('x86_64' 'aarch64')
 license=('MIT')
-depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'libgcc' 'libstdc++' 'glibc' 'libglvnd' 'libxkbcommon' 'hicolor-icon-theme' 'systemd')
 optdepends=('i2c-tools: inspecting I2C buses when debugging GPU lighting')
 install=omaneon.install
 makedepends=('gcc' 'make')
@@ -13,7 +14,13 @@ sha256sums=()
 
 build() {
   cd "$startdir/.."
-  ./bin/build
+  mkdir -p build
+  cd build
+  # System libraries need no embedded search path in a distribution package.
+  qmake6 ../omaneon.pro CONFIG+=no_qt_rpath
+  # Relink even when bin/build left a binary with different linker flags.
+  rm -f omaneon
+  make -j"$(nproc)"
 }
 
 package() {
@@ -23,6 +30,8 @@ package() {
   # Copy whole trees so future shaders, assets and plugin support files ship too.
   install -d "$pkgdir/usr/share/omaneon"
   cp -a effects plugins "$pkgdir/usr/share/omaneon/"
+  find "$pkgdir/usr/share/omaneon" -type d -exec chmod 755 {} +
+  find "$pkgdir/usr/share/omaneon" -type f -exec chmod 644 {} +
   for doc in README.md docs/PLUGIN-API.md docs/EFFECT-API.md; do
     install -Dm644 "$doc" "$pkgdir/usr/share/doc/omaneon/${doc##*/}"
   done

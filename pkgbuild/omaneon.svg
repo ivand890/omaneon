@@ -1,3 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <rect width="64" height="64" rx="14" fill="#FFD60A"/>
+  <defs>
+    <linearGradient id="light" x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ff537e"/>
+      <stop offset=".33" stop-color="#ffc857"/>
+      <stop offset=".66" stop-color="#55efb4"/>
+      <stop offset="1" stop-color="#648aff"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#131b2b"/>
+  <!-- A bent strip surrounds the sampling point; broad segments survive small sizes. -->
+  <path d="M22 13 H42 Q51 13 51 22 V42 Q51 51 42 51 H22 Q13 51 13 42 V22 Q13 13 22 13 Z"
+        fill="none" stroke="url(#light)" stroke-width="8" stroke-dasharray="12 5" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="6" fill="#eef5ff"/>
 </svg>

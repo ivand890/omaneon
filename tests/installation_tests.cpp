@@ -10,6 +10,7 @@
 #include <QLocalSocket>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <QXmlStreamReader>
 
 class FakeSleep final : public SleepNotifier
 {
@@ -43,6 +44,46 @@ class InstallationTests : public QObject
         QCOMPARE(file.write(data), data.size());
     }
 private slots:
+    void applicationIcon()
+    {
+        QFile file(QFINDTESTDATA("../pkgbuild/omaneon.svg"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto data = file.readAll();
+        QXmlStreamReader xml(data);
+        int shapes = 0;
+        bool gradient = false;
+        bool root = true;
+        while (!xml.atEnd()) {
+            xml.readNext();
+            QVERIFY(!xml.isDTD());
+            if (!xml.isStartElement()) {
+                continue;
+            }
+            if (root) {
+                QCOMPARE(xml.name(), QString("svg"));
+                QCOMPARE(xml.attributes().value("viewBox"), QString("0 0 64 64"));
+                root = false;
+            }
+            const auto name = xml.name();
+            QVERIFY(name != "image" && name != "foreignObject" && name != "script"
+                    && name != "style" && name != "text" && name != "use");
+            shapes += name == "path" || name == "circle" || name == "rect";
+            gradient |= name == "linearGradient" || name == "radialGradient";
+            for (const auto &attribute : xml.attributes()) {
+                const auto value = attribute.value().toString();
+                QVERIFY(attribute.name() != "href");
+                QVERIFY(!value.contains("data:") && !value.contains("://"));
+                if (value.contains("url(")) {
+                    QVERIFY(value.startsWith("url(#") && value.endsWith(')'));
+                }
+            }
+        }
+        QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
+        QVERIFY(!root);
+        QVERIFY(shapes > 1);
+        QVERIFY(gradient);
+    }
+
     void parsing()
     {
         QCOMPARE(Cli::parse({"doctor"}).command, Cli::Command::Doctor);
