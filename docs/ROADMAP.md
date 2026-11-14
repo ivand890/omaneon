@@ -5,7 +5,10 @@
 1. **Daemon skeleton (done).** `omaneon daemon`, the local socket, `omaneon status`,
    the systemd user unit.
 2. **Plugin host.** `docs/PLUGIN-API.md`, the JS host, a virtual device plugin
-   used by tests, hidraw/libusb/i2c access with udev rules.
+   used by tests, hidraw/libusb/i2c access with udev rules. Part A implements the
+   API, in-process host, transport abstraction and virtual transport/plugin.
+   Discovery, device management, worker integration, control methods and real
+   hardware access remain pending.
 3. **Nollie 8 v2 plugin.** First real hardware.
 4. **Effect engine.** Offscreen canvas, sampler, three native effects (solid,
    gradient, rainbow wave).

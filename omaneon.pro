@@ -16,3 +16,6 @@ SOURCES += \
     src/translator.cpp
 
 RESOURCES += src/resources.qrc
+
+HEADERS += src/transport.h src/virtualtransport.h src/pluginhost.h
+SOURCES += src/virtualtransport.cpp src/pluginhost.cpp

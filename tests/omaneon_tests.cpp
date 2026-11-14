@@ -264,5 +264,13 @@ private:
     }
 };
 
-QTEST_MAIN(OmaneonTests)
+int runPluginTests(int argc, char **argv);
+
+int main(int argc, char **argv)
+{
+    QGuiApplication app(argc, argv);
+    OmaneonTests tests;
+    int result = QTest::qExec(&tests, argc, argv);
+    return result | runPluginTests(argc, argv);
+}
 #include "omaneon_tests.moc"

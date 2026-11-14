@@ -42,7 +42,14 @@ One JavaScript file per device or device family, in `plugins/` (bundled) or
 `~/.config/omaneon/plugins/` (user). A plugin exports metadata functions and
 lifecycle functions (`Initialize`, `Render`, `Shutdown`), and writes to the
 device through a small `device` object the host provides. The full API is
-specified in `docs/PLUGIN-API.md` (to be written in milestone 2).
+specified in [PLUGIN-API.md](PLUGIN-API.md).
+
+The in-process host, transport interface, and bundled virtual device are
+implemented. Each host owns a QJSEngine; metadata probing requires no transport.
+A native watchdog interrupts runaway JavaScript without relying on the host
+thread's event loop. VirtualTransport records packets and supplies scripted
+replies for tests. Discovery, device management, worker-thread integration,
+real hardware transports, and daemon/CLI integration remain planned.
 
 ## Theme
 

@@ -1,0 +1,635 @@
+#include "pluginhost.h"
+
+#include <QFileInfo>
+#include <QJSEngine>
+#include <QRegularExpression>
+#include <QSet>
+#include <QThread>
+#include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+namespace {
+bool integer(const QJSValue &v, int low, int high)
+{
+    return v.isNumber() && std::isfinite(v.toNumber()) && v.toNumber() >= low
+        && v.toNumber() <= high && std::floor(v.toNumber()) == v.toNumber();
+}
+
+bool numeric(const QVariant &v)
+{
+    return v.metaType().id() == QMetaType::Double || v.metaType().id() == QMetaType::Int
+        || v.metaType().id() == QMetaType::LongLong;
+}
+}
+
+PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
+    : QObject(parent), m_engine(new QJSEngine(this)), m_transport(transport),
+      m_budgetMs(qBound(1, budgetMs, 60000))
+{
+    // A closure prevents plugins from reaching QObject's inherited invokables.
+    QJSValue factory = m_engine->evaluate(QStringLiteral(R"JS(
+        (function(bridge) {
+            const device = {};
+            for (const key of ['write', 'read', 'sendFeatureReport', 'getFeatureReport',
+                               'color', 'colors', 'setLeds', 'setSize', 'pause', 'log', 'property']) {
+                device[key] = function(...args) { return bridge[key](...args); };
+            }
+            Object.defineProperty(device, 'name', {
+                get: function() { return bridge.name; },
+                set: function(value) { bridge.name = value; }
+            });
+            return Object.freeze(device);
+        })
+    )JS"));
+    m_engine->globalObject().setProperty(QStringLiteral("device"),
+                                         factory.call({m_engine->newQObject(this)}));
+}
+
+bool PluginHost::fail(const QString &message)
+{
+    m_failed = true;
+    m_error = message;
+    return false;
+}
+
+bool PluginHost::guarded(const std::function<QJSValue()> &operation, QJSValue *result)
+{
+    if (m_guardActive) {
+        *result = operation();
+        if (result->isError()) {
+            return fail(tr("%1:%2: %3").arg(m_path)
+                        .arg(result->property("lineNumber").toInt()).arg(result->toString()));
+        }
+        return true;
+    }
+    m_guardActive = true;
+    std::mutex mutex;
+    std::condition_variable done;
+    bool finished = false;
+    bool expired = false;
+    // setInterrupted is explicitly thread-safe; no event loop on the engine thread is required.
+    std::thread watchdog([&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!done.wait_for(lock, std::chrono::milliseconds(m_budgetMs), [&] { return finished; })) {
+            expired = true;
+            m_engine->setInterrupted(true);
+        }
+    });
+    *result = operation();
+    bool pendingException = m_engine->hasError();
+    if (pendingException) {
+        *result = m_engine->catchError();
+    }
+    QString exception;
+    // Error properties can themselves execute JavaScript, so format before disarming the watchdog.
+    if (result->isError() || pendingException) {
+        QString file = result->property("fileName").toString();
+        int line = result->property("lineNumber").toInt();
+        exception = tr("%1:%2: %3").arg(file.isEmpty() ? m_path : file).arg(line).arg(result->toString());
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        finished = true;
+    }
+    done.notify_one();
+    watchdog.join();
+    m_guardActive = false;
+    if (expired) {
+        return fail(tr("%1: plugin exceeded %2 ms execution budget").arg(m_path).arg(m_budgetMs));
+    }
+    if (!exception.isEmpty()) {
+        return fail(exception);
+    }
+    return true;
+}
+
+bool PluginHost::call(const QString &exportName, QJSValue *result, const QJSValueList &args)
+{
+    QJSValue function = m_module.property(exportName);
+    if (!function.isCallable()) {
+        return fail(tr("%1: missing or non-function export %2").arg(m_path, exportName));
+    }
+    return guarded([&] {
+        // QJSValue::call returns a primitive thrown value as an ordinary value.
+        // Normalize non-Error throws inside JavaScript so they cannot look like success.
+        QJSValue invoke = m_engine->evaluate(QStringLiteral(R"JS(
+            (function(fn, args) {
+                try {
+                    return fn(...args);
+                } catch (error) {
+                    return error instanceof Error ? error : new Error('Uncaught exception: ' + error);
+                }
+            })
+        )JS"), m_path + QStringLiteral(" (host invocation)"));
+        QJSValue arguments = m_engine->newArray(args.size());
+        for (qsizetype i = 0; i < args.size(); ++i) {
+            arguments.setProperty(uint(i), args[i]);
+        }
+        return invoke.call({function, arguments});
+    }, result);
+}
+
+bool PluginHost::layout(QJSValue size, QJSValue names, QJSValue positions, PluginMetadata *out)
+{
+    if (!size.isArray() || size.property("length").toUInt() != 2
+        || !integer(size.property(0), 1, 65536) || !integer(size.property(1), 1, 65536)) {
+        return fail(tr("Size must be [width, height], positive integers up to 65536"));
+    }
+    if (!names.isArray() || names.property("length").toUInt() > 65536) {
+        return fail(tr("LedNames must be an array of at most 65536 strings"));
+    }
+    if (!positions.isArray() || positions.property("length").toUInt() != names.property("length").toUInt()) {
+        return fail(tr("LedNames/LedPositions length mismatch or LedPositions is not an array"));
+    }
+    PluginMetadata candidate = *out;
+    candidate.size = QSize(size.property(0).toInt(), size.property(1).toInt());
+    candidate.ledNames.clear();
+    candidate.ledPositions.clear();
+    for (uint i = 0; i < names.property("length").toUInt(); ++i) {
+        if (!names.property(i).isString() || names.property(i).toString().isEmpty()) {
+            return fail(tr("LedNames[%1] must be a nonempty string").arg(i));
+        }
+        QJSValue p = positions.property(i);
+        if (!p.isArray() || p.property("length").toUInt() != 2
+            || !integer(p.property(0), 0, candidate.size.width() - 1)
+            || !integer(p.property(1), 0, candidate.size.height() - 1)) {
+            return fail(tr("LedPositions[%1] must be an integer cell inside Size").arg(i));
+        }
+        candidate.ledNames.append(names.property(i).toString());
+        candidate.ledPositions.append(QPoint(p.property(0).toInt(), p.property(1).toInt()));
+    }
+    *out = candidate;
+    return true;
+}
+
+bool PluginHost::parameterValue(const QVariantMap &spec, const QVariant &value) const
+{
+    const QString type = spec.value("type").toString();
+    if (type == "boolean") {
+        return value.metaType().id() == QMetaType::Bool;
+    }
+    if (type == "color") {
+        return value.metaType().id() == QMetaType::QString
+            && QRegularExpression(QStringLiteral("^#[0-9a-fA-F]{6}$")).match(value.toString()).hasMatch();
+    }
+    if (type == "combobox") {
+        return value.metaType().id() == QMetaType::QString
+            && spec.value("values").toList().contains(value);
+    }
+    if (type != "number" || !numeric(value) || !std::isfinite(value.toDouble())) {
+        return false;
+    }
+    double n = value.toDouble();
+    if ((spec.contains("min") && n < spec.value("min").toDouble())
+        || (spec.contains("max") && n > spec.value("max").toDouble())) {
+        return false;
+    }
+    if (spec.contains("step")) {
+        double steps = (n - spec.value("min", 0).toDouble()) / spec.value("step").toDouble();
+        if (std::abs(steps - std::round(steps)) > 1e-8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PluginHost::load(const QString &path)
+{
+    QJSValue result;
+    return guarded([&] { return QJSValue(loadMetadata(path)); }, &result) && result.toBool();
+}
+
+bool PluginHost::loadMetadata(const QString &path)
+{
+    if (m_loaded || m_failed) {
+        return false;
+    }
+    m_path = QFileInfo(path).absoluteFilePath();
+    if (!guarded([&] { return m_engine->importModule(m_path); }, &m_module)) {
+        return false;
+    }
+    QJSValue value;
+    for (const QString &key : {QStringLiteral("Name"), QStringLiteral("Publisher"), QStringLiteral("Type")}) {
+        if (key == "Publisher" && m_module.property(key).isUndefined()) {
+            continue;
+        }
+        if (!call(key, &value)) {
+            return false;
+        }
+        if (!value.isString() || value.toString().isEmpty()) {
+            return fail(tr("%1 must return a nonempty string").arg(key));
+        }
+        if (key == "Name") {
+            m_metadata.name = value.toString();
+        } else if (key == "Publisher") {
+            m_metadata.publisher = value.toString();
+        } else {
+            m_metadata.type = value.toString();
+        }
+    }
+    if (!QStringList({"hid", "smbus", "virtual"}).contains(m_metadata.type)) {
+        return fail(tr("Type must be hid, smbus or virtual"));
+    }
+    if (m_metadata.type == "hid") {
+        for (const QString &key : {QStringLiteral("VendorId"), QStringLiteral("ProductId")}) {
+            if (!call(key, &value)) {
+                return false;
+            }
+            if (!integer(value, 0, 65535)) {
+                return fail(tr("%1 must return an integer USB ID (0..65535)").arg(key));
+            }
+            if (key == "VendorId") {
+                m_metadata.vendorId = value.toInt();
+            } else {
+                m_metadata.productId = value.toInt();
+            }
+        }
+    }
+    QJSValue size;
+    QJSValue names;
+    QJSValue positions;
+    if (!call("Size", &size) || !call("LedNames", &names) || !call("LedPositions", &positions)
+        || !layout(size, names, positions, &m_metadata)) {
+        return false;
+    }
+    for (const QString &key : {QStringLiteral("Initialize"), QStringLiteral("Render"),
+                               QStringLiteral("Shutdown")}) {
+        if (!m_module.property(key).isCallable()) {
+            return fail(tr("missing or non-function export %1").arg(key));
+        }
+    }
+    QJSValue validate = m_module.property("Validate");
+    if (!validate.isUndefined() && (m_metadata.type != "hid" || !validate.isCallable())) {
+        return fail(tr("Validate must be a function and is allowed only for hid plugins"));
+    }
+    if (!m_module.property("ControllableParameters").isUndefined()) {
+        if (!call("ControllableParameters", &value)) {
+            return false;
+        }
+        if (!value.isArray() || value.property("length").toUInt() > 256) {
+            return fail(tr("ControllableParameters must return an array of at most 256 specs"));
+        }
+        QSet<QString> properties;
+        for (uint i = 0; i < value.property("length").toUInt(); ++i) {
+            QJSValue item = value.property(i);
+            QVariantMap spec = item.toVariant().toMap();
+            QString property = spec.value("property").toString();
+            QString type = spec.value("type").toString();
+            QString problem = tr("invalid parameter spec at index %1").arg(i);
+            if (!item.property("property").isString()
+                || !QRegularExpression(QStringLiteral("^[A-Za-z_$][A-Za-z0-9_$]*$"))
+                        .match(property).hasMatch()
+                || property == "device" || m_engine->globalObject().hasProperty(property)
+                || QStringList({"let", "const", "var", "for", "while", "if", "else", "return",
+                                "function", "class", "new", "this", "super", "import", "export",
+                                "default", "delete", "typeof", "void", "in", "instanceof", "do",
+                                "switch", "case", "break", "continue", "try", "catch", "finally",
+                                "throw", "with", "debugger", "yield", "await", "enum", "extends",
+                                "implements", "interface", "package", "private", "protected",
+                                "public", "static", "null", "true", "false"}).contains(property)
+                || !item.property("label").isString() || spec.value("label").toString().isEmpty()
+                || !item.property("type").isString()
+                || !QStringList({"number", "boolean", "color", "combobox"}).contains(type)) {
+                return fail(problem);
+            }
+            if (properties.contains(property)) {
+                return fail(tr("duplicate parameter property %1").arg(property));
+            }
+            const QStringList fields = {QStringLiteral("min"), QStringLiteral("max"), QStringLiteral("step")};
+            for (const QString &field : fields) {
+                if (spec.contains(field) && (type != "number" || !numeric(spec.value(field))
+                    || !std::isfinite(spec.value(field).toDouble())
+                    || (field == "step" && spec.value(field).toDouble() <= 0))) {
+                    return fail(problem);
+                }
+            }
+            if (spec.contains("min") && spec.contains("max")
+                && spec.value("min").toDouble() > spec.value("max").toDouble()) {
+                return fail(problem);
+            }
+            if (type == "combobox") {
+                QJSValue choices = item.property("values");
+                if (!choices.isArray() || choices.property("length").toUInt() == 0
+                    || choices.property("length").toUInt() > 256) {
+                    return fail(problem);
+                }
+                QSet<QString> seen;
+                for (uint j = 0; j < choices.property("length").toUInt(); ++j) {
+                    QJSValue choice = choices.property(j);
+                    if (!choice.isString() || seen.contains(choice.toString())) {
+                        return fail(problem);
+                    }
+                    seen.insert(choice.toString());
+                }
+            } else if (spec.contains("values")) {
+                return fail(problem);
+            }
+            if (!spec.contains("default") || !parameterValue(spec, spec.value("default"))) {
+                return fail(problem);
+            }
+            properties.insert(property);
+            m_metadata.parameters.append(spec);
+        }
+    }
+    for (const auto &spec : m_metadata.parameters) {
+        QString key = spec.value("property").toString();
+        m_values.insert(key, spec.value("default"));
+        QJSValue define = m_engine->evaluate(QStringLiteral(R"JS(
+            (function(global, bridge, key) {
+                Object.defineProperty(global, key, {
+                    get: function() { return bridge.property(key); }, configurable: false
+                });
+            })
+        )JS"));
+        define.call({m_engine->globalObject(), m_engine->newQObject(this), QJSValue(key)});
+    }
+    m_name = m_metadata.name;
+    m_loaded = true;
+    return true;
+}
+
+bool PluginHost::probe(const QString &path, PluginMetadata *metadata, QString *error,
+                       const QVariantMap &endpoint, bool *accepted, int budgetMs)
+{
+    PluginHost host(nullptr, budgetMs);
+    bool ok = host.load(path);
+    if (ok && accepted) {
+        ok = host.validateEndpoint(endpoint, accepted);
+    }
+    if (ok && metadata) {
+        *metadata = host.metadata();
+    }
+    if (error) {
+        *error = host.error();
+    }
+    return ok;
+}
+
+bool PluginHost::validateEndpoint(const QVariantMap &endpoint, bool *accepted)
+{
+    if (!m_loaded || m_failed || !accepted) {
+        return false;
+    }
+    *accepted = true;
+    if (m_module.property("Validate").isUndefined()) {
+        return true;
+    }
+    QJSValue value;
+    if (!call("Validate", &value, {m_engine->toScriptValue(endpoint)})) {
+        return false;
+    }
+    if (!value.isBool()) {
+        return fail(tr("Validate must return a boolean"));
+    }
+    *accepted = value.toBool();
+    return true;
+}
+
+bool PluginHost::initialize()
+{
+    if (!m_loaded || m_failed || m_initialized || m_stopped) {
+        return false;
+    }
+    QJSValue result;
+    m_initialized = call("Initialize", &result);
+    return m_initialized;
+}
+
+bool PluginHost::render(const QList<QList<int>> &colors)
+{
+    if (!m_initialized || m_failed || m_stopped) {
+        return false;
+    }
+    if (colors.size() != m_metadata.ledNames.size()) {
+        m_error = tr("Frame length must match LED count");
+        return false;
+    }
+    for (const auto &rgb : colors) {
+        if (rgb.size() != 3 || rgb[0] < 0 || rgb[0] > 255 || rgb[1] < 0 || rgb[1] > 255
+            || rgb[2] < 0 || rgb[2] > 255) {
+            m_error = tr("Frame colors must be RGB bytes");
+            return false;
+        }
+    }
+    m_colors = colors;
+    QJSValue result;
+    return call("Render", &result);
+}
+
+bool PluginHost::shutdown(bool suspending)
+{
+    if (!m_initialized || m_failed || m_stopped) {
+        return false;
+    }
+    m_stopped = true;
+    QJSValue result;
+    return call("Shutdown", &result, {QJSValue(suspending)});
+}
+
+bool PluginHost::setProperty(const QString &property, const QVariant &value)
+{
+    if (!m_loaded || m_failed || m_stopped) {
+        return false;
+    }
+    for (const auto &spec : m_metadata.parameters) {
+        if (spec.value("property").toString() == property && parameterValue(spec, value)) {
+            m_values.insert(property, value);
+            return true;
+        }
+    }
+    m_error = tr("Unknown parameter or invalid value: %1").arg(property);
+    return false;
+}
+
+const PluginMetadata &PluginHost::metadata() const
+{
+    return m_metadata;
+}
+
+QString PluginHost::error() const
+{
+    return m_error;
+}
+
+bool PluginHost::failed() const
+{
+    return m_failed;
+}
+
+QString PluginHost::name() const
+{
+    return m_name;
+}
+
+void PluginHost::setName(const QString &name)
+{
+    m_name = name;
+}
+
+QJSValue PluginHost::jsError(const QString &message)
+{
+    m_engine->throwError(message);
+    return {};
+}
+
+QJSValue PluginHost::byteArray(const QByteArray &bytes)
+{
+    QJSValue result = m_engine->newArray(bytes.size());
+    for (qsizetype i = 0; i < bytes.size(); ++i) {
+        result.setProperty(uint(i), QJSValue(uchar(bytes[i])));
+    }
+    return result;
+}
+
+QJSValue PluginHost::transfer(QJSValue bytes, QJSValue length, bool feature)
+{
+    if (!integer(length, 0, 1048576)) {
+        return jsError(tr("Packet length must be an integer (0..1048576)"));
+    }
+    QJSValue isBytes = m_engine->evaluate(
+        QStringLiteral("(v => Array.isArray(v) || v instanceof Uint8Array)"));
+    if (!isBytes.call({bytes}).toBool()) {
+        return jsError(tr("Packet must be a number[] or Uint8Array"));
+    }
+    QByteArray packet(length.toInt(), '\0');
+    uint count = qMin(uint(packet.size()), bytes.property("length").toUInt());
+    for (uint i = 0; i < count; ++i) {
+        if (!integer(bytes.property(i), 0, 255)) {
+            return jsError(tr("Packet elements must be integer bytes"));
+        }
+        packet[int(i)] = char(bytes.property(i).toInt());
+    }
+    if (!m_transport) {
+        return jsError(tr("No transport available"));
+    }
+    QString error;
+    qint64 written = feature ? m_transport->sendFeatureReport(packet, &error)
+                             : m_transport->write(packet, &error);
+    if (!error.isEmpty() || written < 0) {
+        return jsError(error.isEmpty() ? tr("Transport write failed") : error);
+    }
+    return QJSValue(double(written));
+}
+
+QJSValue PluginHost::write(QJSValue bytes, QJSValue length)
+{
+    return transfer(bytes, length, false);
+}
+
+QJSValue PluginHost::sendFeatureReport(QJSValue bytes, QJSValue length)
+{
+    return transfer(bytes, length, true);
+}
+
+QJSValue PluginHost::read(QJSValue length, QJSValue timeoutMs)
+{
+    if (!integer(length, 0, 1048576) || !integer(timeoutMs, 0, 1000)) {
+        return jsError(tr("Read requires length (0..1048576) and timeout (0..1000 ms)"));
+    }
+    if (!m_transport) {
+        return jsError(tr("No transport available"));
+    }
+    QString error;
+    QByteArray bytes = m_transport->read(length.toInt(), timeoutMs.toInt(), &error);
+    return error.isEmpty() ? byteArray(bytes.left(length.toInt())) : jsError(error);
+}
+
+QJSValue PluginHost::getFeatureReport(QJSValue reportId, QJSValue length)
+{
+    if (!integer(reportId, 0, 255) || !integer(length, 0, 1048576)) {
+        return jsError(tr("Feature report requires byte ID and length (0..1048576)"));
+    }
+    if (!m_transport) {
+        return jsError(tr("No transport available"));
+    }
+    QString error;
+    QByteArray bytes = m_transport->getFeatureReport(reportId.toInt(), length.toInt(), &error);
+    return error.isEmpty() ? byteArray(bytes.left(length.toInt())) : jsError(error);
+}
+
+QJSValue PluginHost::color(QJSValue x, QJSValue y)
+{
+    QList<int> rgb = {0, 0, 0};
+    if (integer(x, 0, m_metadata.size.width() - 1) && integer(y, 0, m_metadata.size.height() - 1)) {
+        qsizetype index = m_metadata.ledPositions.indexOf(QPoint(x.toInt(), y.toInt()));
+        if (index >= 0 && index < m_colors.size()) {
+            rgb = m_colors[index];
+        }
+    }
+    QByteArray bytes;
+    for (int channel : rgb) {
+        bytes.append(char(channel));
+    }
+    return byteArray(bytes);
+}
+
+QJSValue PluginHost::colors()
+{
+    QList<int> flat;
+    for (qsizetype i = 0; i < m_metadata.ledNames.size(); ++i) {
+        flat.append(i < m_colors.size() ? m_colors[i] : QList<int>({0, 0, 0}));
+    }
+    QByteArray bytes;
+    for (int channel : flat) {
+        bytes.append(char(channel));
+    }
+    return byteArray(bytes);
+}
+
+void PluginHost::setLeds(QJSValue names, QJSValue positions)
+{
+    QJSValue size = m_engine->newArray(2);
+    size.setProperty(0, m_metadata.size.width());
+    size.setProperty(1, m_metadata.size.height());
+    if (!layout(size, names, positions, &m_metadata)) {
+        jsError(m_error);
+    } else {
+        m_colors.clear();
+    }
+}
+
+void PluginHost::setSize(QJSValue size)
+{
+    QJSValue names = m_engine->newArray(m_metadata.ledNames.size());
+    for (qsizetype i = 0; i < m_metadata.ledNames.size(); ++i) {
+        names.setProperty(uint(i), m_metadata.ledNames[i]);
+    }
+    QJSValue positions = m_engine->newArray(m_metadata.ledPositions.size());
+    for (qsizetype i = 0; i < m_metadata.ledPositions.size(); ++i) {
+        const QPoint p = m_metadata.ledPositions[i];
+        QJSValue position = m_engine->newArray(2);
+        position.setProperty(0, p.x());
+        position.setProperty(1, p.y());
+        positions.setProperty(uint(i), position);
+    }
+    if (!layout(size, names, positions, &m_metadata)) {
+        jsError(m_error);
+    }
+}
+
+void PluginHost::pause(QJSValue ms)
+{
+    if (!integer(ms, 0, 1000)) {
+        jsError(tr("Pause must be an integer (0..1000 ms)"));
+        return;
+    }
+    // Short slices let an expired watchdog end a pause promptly.
+    int remaining = ms.toInt();
+    while (remaining > 0 && !m_engine->isInterrupted()) {
+        int slice = qMin(remaining, 5);
+        QThread::msleep(slice);
+        remaining -= slice;
+    }
+}
+
+void PluginHost::log(const QString &message)
+{
+    emit messageLogged(message);
+}
+
+QJSValue PluginHost::property(const QString &name)
+{
+    return m_values.contains(name) ? m_engine->toScriptValue(m_values.value(name)) : QJSValue();
+}
