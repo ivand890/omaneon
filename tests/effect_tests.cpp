@@ -1,6 +1,9 @@
 #include "effectrenderer.h"
 #include "layout.h"
 #include "sampler.h"
+#include "samplingreference.h"
+#include "hostconfig.h"
+#include "framerate.h"
 #include "daemon.h"
 #include "theme.h"
 #include "parameters.h"
@@ -510,11 +513,74 @@ Item {
             auto point = Sampler::point(device, leds[i].toObject(), p);
             QVERIFY(qAbs(point.x() - px) < 1e-12);
             QVERIFY(qAbs(point.y() - py) < 1e-12);
-            QCOMPARE(colors[i], image.pixel(int(point.x() * 320), int(point.y() * 200)));
+            QCOMPARE(colors[i], referenceSample(image, device, leds[i].toObject(), p));
         }
         p = {0, 0, 1, 1, 90};
         device.insert("size", QJsonArray{1, 1});
         QCOMPARE(Sampler::point(device, {{"x", 100}, {"y", 100}}, p), QPointF(0, 1));
+    }
+
+    void areaSampling()
+    {
+        QJsonObject device{{"size", QJsonArray{1, 1}},
+                           {"leds", QJsonArray{QJsonObject{{"x", 0}, {"y", 0}}}}};
+        QImage image(4, 4, QImage::Format_RGB32);
+        image.fill(qRgb(0, 0, 0));
+        image.setPixel(2, 2, qRgb(160, 80, 32));
+        QCOMPARE(Sampler::sample(image, device, {}).first(), qRgb(10, 5, 2));
+        QVERIFY(Sampler::sample(image, device, {}).first() != image.pixel(2, 2));
+        image.setPixel(3, 3, qRgb(16, 32, 48));
+        // A footprint centred on the bottom-right edge contains only the last pixel.
+        QCOMPARE(Sampler::sample(image, device, {0.75, 0.75, 0.5, 0.5, 0}).first(), image.pixel(3, 3));
+        const QImage pattern = image;
+        for (double angle : {0.0, 37.0, 90.0}) {
+            image = pattern;
+            const Placement p{-0.25, 0.1, 1, 0.6, angle};
+            QCOMPARE(Sampler::sample(image, device, p).first(),
+                     referenceSample(image, device, device["leds"].toArray()[0].toObject(), p));
+            image.fill(qRgb(17, 91, 203));
+            QCOMPARE(Sampler::sample(image, device, p).first(), qRgb(17, 91, 203));
+        }
+        QCOMPARE(Sampler::sample(image, device, {0.5, 0.5, 0.001, 0.001, 37}).first(), qRgb(17, 91, 203));
+        QCOMPARE(Sampler::sample({}, device, {}).first(), qRgb(0, 0, 0));
+    }
+
+    void fpsConfiguration()
+    {
+        QTemporaryDir config;
+        QCOMPARE(HostConfig::framesPerSecond(config.path()), 30);
+        write(config.filePath("config.json"), "{}");
+        QCOMPARE(HostConfig::framesPerSecond(config.path()), 30);
+        for (int fps : {1, 24, 30, 60}) {
+            write(config.filePath("config.json"), QJsonDocument(QJsonObject{{"fps", fps}}).toJson());
+            QCOMPARE(HostConfig::framesPerSecond(config.path()), fps);
+        }
+        for (const auto &value : QList<QJsonValue>{0, -1, 61, 29.5, "60", true, QJsonValue::Null,
+                                                  QJsonArray{}, QJsonObject{}}) {
+            write(config.filePath("config.json"), QJsonDocument(QJsonObject{{"fps", value}}).toJson());
+            QTest::ignoreMessage(QtWarningMsg, "Invalid config.json setting 'fps'; using 30.");
+            QCOMPARE(HostConfig::framesPerSecond(config.path()), 30);
+        }
+    }
+
+    void measuredFrameRate()
+    {
+        FrameRate rate;
+        rate.reset(10000);
+        QCOMPARE(rate.measured(10000), 0.0);
+        QCOMPARE(rate.measured(10500), 0.0);
+        for (int i = 1; i <= 20; ++i) {
+            rate.record(10000 + i * 100);
+        }
+        QCOMPARE(rate.measured(12000), 10.0);
+        QCOMPARE(rate.measured(13000), 5.0);
+        QCOMPARE(rate.measured(14000), 0.0);
+        rate.record(14000);
+        QCOMPARE(rate.measured(14000), 0.5);
+        rate.reset(15000);
+        QCOMPARE(rate.measured(16000), 0.0);
+        rate.record(16000);
+        QCOMPARE(rate.measured(16000), 1.0);
     }
 
     void socketAndPackets()
@@ -523,6 +589,8 @@ Item {
         QTemporaryDir plugins;
         QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
         qputenv("OMANEON_EFFECT_PATH", effects().toUtf8());
+        QDir().mkpath(HostConfig::directory());
+        write(HostConfig::directory() + "/config.json", "{\"fps\":24}");
         VirtualEnumerator enumerator(1);
         Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
         QString error;
@@ -554,6 +622,11 @@ Item {
         }
         QTRY_COMPARE(enumerator.packets("virtual:0").last().bytes, expected);
         auto status = request(socket, "status").value("result").toObject();
+        QCOMPARE(status.value("fps").toInt(), 24);
+        QVERIFY(status.value("measuredFps").isDouble());
+        QVERIFY(status.value("measuredFps").toDouble() > 0);
+        write(HostConfig::directory() + "/config.json", "{\"fps\":60}");
+        QCOMPARE(request(socket, "status")["result"].toObject()["fps"].toInt(), 24);
         QCOMPARE(status.value("effect").toString(), QString("gradient"));
         QCOMPARE(status.value("renderBackend").toString(), QString("software"));
         for (const auto &params : QList<QJsonObject>{{}, {{"id", 5}}, {{"id", "missing"}},

@@ -98,7 +98,15 @@ overridden by `OMANEON_CONFIG_DIR`.
 |---|---|
 | `state.json` | Saved effect selection, per-effect values, device parameters and output correction |
 | `layout.json` | Remembered device positions, sizes and rotations |
-| `config.json` | Optional host configuration; `{"smbus":false}` disables SMBus |
+| `config.json` | Optional host configuration; settings below apply on daemon restart |
+
+| Host setting | Default | Values |
+|---|---|---|
+| `smbus` | `true` | `false` disables SMBus |
+| `fps` | `30` | Integer frame-rate target, 1–60; invalid values use 30 and log a warning |
+
+For example, `{"smbus":false,"fps":24}` disables SMBus and targets 24 fps.
+`omaneon status` shows both target and measured frames per second.
 
 State and layout save atomically and survive restarts. Corrupt state files are
 preserved with a `.bad` suffix. Restart the daemon after changing `config.json`.
