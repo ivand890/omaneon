@@ -314,7 +314,15 @@ private slots:
         QCOMPARE(host.metadata().type, QString("smbus"));
         QCOMPARE(host.metadata().publisher, QString("Omaneon"));
         QCOMPARE(host.metadata().addresses, QList<int>{0x67});
-        QVERIFY(host.metadata().parameters.isEmpty());
+        QCOMPARE(host.metadata().parameters.size(), 1);
+        const auto rate = host.metadata().parameters.first();
+        QCOMPARE(rate.value("property").toString(), QString("updatesPerSecond"));
+        QCOMPARE(rate.value("label").toString(), QString("Updates per second"));
+        QCOMPARE(rate.value("type").toString(), QString("number"));
+        QCOMPARE(rate.value("default").toInt(), 2);
+        QCOMPARE(rate.value("min").toInt(), 1);
+        QCOMPARE(rate.value("max").toInt(), 30);
+        QCOMPARE(rate.value("step").toInt(), 1);
         const QList<QVariantMap> rejected{
             {{"pciVendor", 0x1002}}, {{"pciVendor", 0x8086}},
             {{"pciSubsystemVendor", 0x1462}}, {{"pciClass", 0x0c0500}},
@@ -478,6 +486,8 @@ private slots:
     {
         Session session;
         QVERIFY(session.start());
+        // Exercise consecutive bus sequences independently of the default pacing.
+        QVERIFY(session.host.setProperty("updatesPerSecond", 30));
         QSignalSpy messages(&session.host, &PluginHost::messageLogged);
         session.bus->log.clear();
         QList<QRgb> colors{qRgb(0x10, 0x20, 0x30), qRgb(0xaa, 0xbb, 0xcc)};
@@ -503,12 +513,14 @@ private slots:
     {
         Session session;
         QVERIFY(session.start());
+        // Exercise consecutive bus sequences independently of the default pacing.
+        QVERIFY(session.host.setProperty("updatesPerSecond", 30));
         QList<QRgb> colors{qRgb(1, 2, 3), qRgb(4, 5, 6)};
         QVERIFY(session.host.renderFrame(colors));
         for (int frame = 1; frame < 60; ++frame) {
             session.bus->log.clear();
             if (frame % 2 == 0) {
-                colors[0] = qRgb(frame, 2, 3);
+                colors[0] = qRgb(frame * 3, 2, 3);
             }
             QVERIFY(session.host.renderFrame(colors));
             QCOMPARE(session.bus->log.size(), frame % 2 == 0 ? 2 : 0);
@@ -528,6 +540,194 @@ private slots:
         QVERIFY(session.host.shutdown(false));
     }
 
+    void updateCadence_data()
+    {
+        QTest::addColumn<int>("rate");
+        QTest::addColumn<int>("passes");
+        QTest::newRow("30") << 30 << 90;
+        QTest::newRow("10") << 10 << 30;
+        QTest::newRow("5") << 5 << 15;
+        QTest::newRow("1") << 1 << 3;
+    }
+
+    void updateCadence()
+    {
+        QFETCH(int, rate);
+        QFETCH(int, passes);
+        Session session("AUMA0-E6K5-0107", 19);
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", rate));
+        const int interval = qRound(30.0 / rate);
+        QList<Transaction> expected;
+        int pairs = 0;
+        for (int frame = 0; frame < 90; ++frame) {
+            session.bus->log.clear();
+            const QList<QRgb> colors(19, qRgb((frame * 7) % 256, (frame * 11) % 256, 90));
+            QVERIFY(session.host.renderFrame(colors));
+            if (frame % interval == 0) {
+                expected = frameLog(colors);
+                QCOMPARE(session.bus->log, expected);
+                pairs += 19;
+            } else {
+                QVERIFY(session.bus->log.isEmpty());
+            }
+        }
+        QCOMPARE(pairs, passes * 19);
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void runtimeCadenceChange()
+    {
+        Session session;
+        QVERIFY(session.start());
+        for (const QVariant &bad : {QVariant(0), QVariant(31), QVariant(1.5),
+                                    QVariant("10"), QVariant(true)}) {
+            QVERIFY(!session.host.setProperty("updatesPerSecond", bad));
+        }
+        session.bus->log.clear();
+        const QList<QRgb> first(2, qRgb(10, 20, 30));
+        QVERIFY(session.host.renderFrame(first));
+        QCOMPARE(session.bus->log, frameLog(first)); // First call bypasses the default six-call wait.
+        session.bus->log.clear();
+        const QList<QRgb> latest(2, qRgb(80, 90, 100));
+        QVERIFY(session.host.renderFrame(latest));
+        QVERIFY(session.bus->log.isEmpty());
+        QVERIFY(session.host.setProperty("updatesPerSecond", 30));
+        QVERIFY(session.host.renderFrame(latest));
+        QCOMPARE(session.bus->log, frameLog(latest));
+        session.bus->log.clear();
+        QVERIFY(session.host.setProperty("updatesPerSecond", 1));
+        for (int call = 1; call < 30; ++call) {
+            QVERIFY(session.host.renderFrame(first));
+            QVERIFY(session.bus->log.isEmpty());
+        }
+        QVERIFY(session.host.setProperty("updatesPerSecond", 10));
+        QVERIFY(session.host.renderFrame(first));
+        QCOMPARE(session.bus->log, frameLog(first));
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void perceptualThreshold_data()
+    {
+        QTest::addColumn<int>("delta");
+        QTest::newRow("one") << 1;
+        QTest::newRow("two") << 2;
+        QTest::newRow("three") << 3;
+    }
+
+    void perceptualThreshold()
+    {
+        QFETCH(int, delta);
+        Session session;
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", 10));
+        const QList<QRgb> first(2, qRgb(100, 100, 100));
+        QVERIFY(session.host.renderFrame(first));
+        session.bus->log.clear();
+        auto target = first;
+        target[1] = qRgb(100, 100 + delta, 100);
+        const int due = delta > 2 ? 3 : 15;
+        for (int call = 1; call <= due; ++call) {
+            QVERIFY(session.host.renderFrame(target));
+            if (call < due) {
+                QVERIFY(session.bus->log.isEmpty());
+            }
+        }
+        const auto expected = frameLog(target).last(2);
+        QCOMPARE(session.bus->log, expected);
+        session.bus->log.clear();
+        for (int call = 0; call < 15; ++call) {
+            QVERIFY(session.host.renderFrame(target));
+            QVERIFY(session.bus->log.isEmpty());
+        }
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void accumulatedDeltasAndExactBlack()
+    {
+        Session session;
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", 30));
+        QList<QRgb> colors(2, qRgb(10, 10, 10));
+        QVERIFY(session.host.renderFrame(colors));
+        session.bus->log.clear();
+        for (int delta = 1; delta <= 3; ++delta) {
+            colors[0] = qRgb(10 + delta, 10, 10);
+            colors[1] = qRgb(11, 10, 10);
+            QVERIFY(session.host.renderFrame(colors));
+            if (delta < 3) {
+                QVERIFY(session.bus->log.isEmpty());
+            }
+        }
+        QCOMPARE(session.bus->log, frameLog(colors).first(2));
+        colors.fill(qRgb(1, 2, 1));
+        QVERIFY(session.host.renderFrame(colors));
+        session.bus->log.clear();
+        colors.fill(qRgb(0, 0, 0));
+        for (int call = 1; call <= 15; ++call) {
+            QVERIFY(session.host.renderFrame(colors));
+            if (call < 15) {
+                QVERIFY(session.bus->log.isEmpty());
+            }
+        }
+        QCOMPARE(session.bus->log, frameLog(colors));
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void unstableSmallDeltasSettleOnlyOnAllowedPass()
+    {
+        Session session;
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", 1));
+        QList<QRgb> colors(2, qRgb(100, 100, 100));
+        QVERIFY(session.host.renderFrame(colors));
+        session.bus->log.clear();
+        for (int call = 1; call <= 30; ++call) {
+            colors.fill(qRgb(100 + call % 2, 100, 100));
+            QVERIFY(session.host.renderFrame(colors));
+            QVERIFY(session.bus->log.isEmpty());
+        }
+        colors.fill(qRgb(102, 100, 100));
+        for (int call = 1; call <= 30; ++call) {
+            QVERIFY(session.host.renderFrame(colors));
+            if (call < 30) {
+                QVERIFY(session.bus->log.isEmpty());
+            }
+        }
+        QCOMPARE(session.bus->log, frameLog(colors));
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void periodicRefreshAtEachRate_data()
+    {
+        updateCadence_data();
+    }
+
+    void periodicRefreshAtEachRate()
+    {
+        QFETCH(int, rate);
+        Session session;
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", rate));
+        QList<QRgb> colors{qRgb(10, 20, 30), qRgb(40, 50, 60)};
+        QVERIFY(session.host.renderFrame(colors));
+        const int interval = qRound(30.0 / rate);
+        for (int call = 1; call <= 120; ++call) {
+            session.bus->log.clear();
+            // Keep LED 1 unchanged, proving LED 0's writes cannot postpone its refresh.
+            colors[0] = qRgb((call * 7) % 256, 20, 30);
+            QVERIFY(session.host.renderFrame(colors));
+            if (call % 60 == 0) {
+                QCOMPARE(session.bus->log, frameLog(colors));
+            } else if (call % interval == 0) {
+                QCOMPARE(session.bus->log, frameLog(colors).first(2));
+            } else {
+                QVERIFY(session.bus->log.isEmpty());
+            }
+        }
+        QVERIFY(session.host.shutdown(false));
+    }
+
     void frameFailure_data()
     {
         QTest::addColumn<int>("failAt");
@@ -541,6 +741,8 @@ private slots:
         QFETCH(int, failAt);
         Session session;
         QVERIFY(session.start());
+        // Exercise consecutive bus sequences independently of the default pacing.
+        QVERIFY(session.host.setProperty("updatesPerSecond", 30));
         const QList<QRgb> colors{qRgb(1, 2, 3), qRgb(4, 5, 6)};
         QVERIFY(session.host.renderFrame(colors));
         session.bus->log.clear();

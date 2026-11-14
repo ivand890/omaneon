@@ -27,6 +27,10 @@ let countValidated = false;
 let originalDirect = null;
 let lastFrame = null;
 let callsSinceFull = 0;
+let callsSincePass = 0;
+let stableCalls = 0;
+const candidate = [];
+const block = [0, 0, 0];
 
 export function MatchAdapter(adapter) {
     const accepted = adapter.pciVendor === 0x10de && adapter.pciSubsystemVendor === 0x1043
@@ -61,7 +65,10 @@ export function LedPositions() {
 }
 
 export function ControllableParameters() {
-    return [];
+    return [
+        {property: "updatesPerSecond", label: "Updates per second", type: "number",
+         min: 1, max: 30, step: 1, default: 2}
+    ];
 }
 
 function inRange(value, low, high) {
@@ -248,18 +255,46 @@ export function Render() {
         if (colors.length !== count * 3 || !colors.every(byte => inRange(byte, 0, 255))) {
             throw new Error("Aura GPU frame does not match the validated layout");
         }
-        // No clock is exposed by the API. Sixty Render intervals at the daemon's 30 fps are 2 s.
+        let stable = true;
+        for (let channel = 0; channel < colors.length; ++channel) {
+            stable = stable && candidate[channel] === colors[channel];
+            candidate[channel] = colors[channel];
+        }
+        stableCalls = stable ? Math.min(stableCalls + 1, 15) : 1;
+        // The API supplies no clock: the daemon's 30 Render calls/s make 60 calls a 2-second keepalive.
+        // Parameter changes apply here immediately, including while a newer candidate is pending.
         ++callsSinceFull;
+        ++callsSincePass;
+        const interval = Math.round(30 / updatesPerSecond);
+        if (lastFrame !== null && callsSincePass < interval) {
+            return;
+        }
         const full = lastFrame === null || callsSinceFull >= 60;
+        if (lastFrame === null) {
+            lastFrame = new Array(colors.length);
+        }
         for (let led = 0; led < count; ++led) {
             const base = 3 * led;
-            if (full || colors.slice(base, base + 3).some((byte, channel) =>
-                byte !== lastFrame[base + channel])) {
+            let different = false;
+            let perceptible = false;
+            for (let channel = 0; channel < 3; ++channel) {
+                const delta = Math.abs(candidate[base + channel] - lastFrame[base + channel]);
+                different = different || delta !== 0;
+                perceptible = perceptible || delta > 2;
+            }
+            if (full || perceptible || (different && stableCalls >= 15)) {
+                block[0] = candidate[base];
+                block[1] = candidate[base + 2];
+                block[2] = candidate[base + 1];
                 busOperation("pointer", 0x8100 + base);
-                busOperation("block", [colors[base], colors[base + 2], colors[base + 1]]);
+                busOperation("block", block);
+                // Suppressed deltas must accumulate against the last successful LED write.
+                for (let channel = 0; channel < 3; ++channel) {
+                    lastFrame[base + channel] = candidate[base + channel];
+                }
             }
         }
-        lastFrame = colors.slice();
+        callsSincePass = 0;
         if (full) {
             callsSinceFull = 0;
         }
