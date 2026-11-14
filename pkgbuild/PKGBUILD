@@ -18,6 +18,9 @@ package() {
   cd "$startdir/.."
   install -Dm755 build/omaneon "$pkgdir/usr/bin/omaneon"
   install -Dm644 "$startdir/omaneon.service" "$pkgdir/usr/lib/systemd/user/omaneon.service"
+  for plugin in plugins/*.js; do
+    install -Dm644 "$plugin" "$pkgdir/usr/share/omaneon/plugins/${plugin##*/}"
+  done
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$startdir/omaneon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/omaneon.svg"
   install -Dm644 "$startdir/omaneon.desktop" "$pkgdir/usr/share/applications/omaneon.desktop"

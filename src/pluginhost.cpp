@@ -24,10 +24,54 @@ bool numeric(const QVariant &v)
 }
 }
 
+// One watchdog sleeps between calls; the render loop never creates native threads.
+struct PluginHost::Watchdog
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopping = false;
+    bool armed = false;
+    bool expired = false;
+    quint64 generation = 0;
+    std::chrono::steady_clock::time_point deadline;
+    std::thread thread;
+
+    explicit Watchdog(QJSEngine *engine) : thread([this, engine] {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!stopping) {
+            changed.wait(lock, [this] { return stopping || armed; });
+            if (stopping) {
+                break;
+            }
+            const auto current = generation;
+            const auto due = deadline;
+            if (!changed.wait_until(lock, due, [this, current] {
+                return stopping || !armed || generation != current;
+            })) {
+                expired = true;
+                armed = false;
+                // Qt explicitly permits interruption from another thread.
+                engine->setInterrupted(true);
+            }
+        }
+    }) {}
+
+    ~Watchdog()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        changed.notify_one();
+        thread.join();
+    }
+};
+
 PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
     : QObject(parent), m_engine(new QJSEngine(this)), m_transport(transport),
       m_budgetMs(qBound(1, budgetMs, 60000))
 {
+    m_watchdog = std::make_unique<Watchdog>(m_engine);
     // A closure prevents plugins from reaching QObject's inherited invokables.
     QJSValue factory = m_engine->evaluate(QStringLiteral(R"JS(
         (function(bridge) {
@@ -47,6 +91,8 @@ PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
                                          factory.call({m_engine->newQObject(this)}));
 }
 
+PluginHost::~PluginHost() = default;
+
 bool PluginHost::fail(const QString &message)
 {
     m_failed = true;
@@ -65,18 +111,15 @@ bool PluginHost::guarded(const std::function<QJSValue()> &operation, QJSValue *r
         return true;
     }
     m_guardActive = true;
-    std::mutex mutex;
-    std::condition_variable done;
-    bool finished = false;
-    bool expired = false;
-    // setInterrupted is explicitly thread-safe; no event loop on the engine thread is required.
-    std::thread watchdog([&] {
-        std::unique_lock<std::mutex> lock(mutex);
-        if (!done.wait_for(lock, std::chrono::milliseconds(m_budgetMs), [&] { return finished; })) {
-            expired = true;
-            m_engine->setInterrupted(true);
-        }
-    });
+    {
+        std::lock_guard<std::mutex> lock(m_watchdog->mutex);
+        m_watchdog->expired = false;
+        m_watchdog->armed = true;
+        ++m_watchdog->generation;
+        m_watchdog->deadline = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(m_budgetMs);
+    }
+    m_watchdog->changed.notify_one();
     *result = operation();
     bool pendingException = m_engine->hasError();
     if (pendingException) {
@@ -89,12 +132,13 @@ bool PluginHost::guarded(const std::function<QJSValue()> &operation, QJSValue *r
         int line = result->property("lineNumber").toInt();
         exception = tr("%1:%2: %3").arg(file.isEmpty() ? m_path : file).arg(line).arg(result->toString());
     }
+    bool expired;
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        finished = true;
+        std::lock_guard<std::mutex> lock(m_watchdog->mutex);
+        m_watchdog->armed = false;
+        expired = m_watchdog->expired;
     }
-    done.notify_one();
-    watchdog.join();
+    m_watchdog->changed.notify_one();
     m_guardActive = false;
     if (expired) {
         return fail(tr("%1: plugin exceeded %2 ms execution budget").arg(m_path).arg(m_budgetMs));
@@ -387,6 +431,12 @@ bool PluginHost::validateEndpoint(const QVariantMap &endpoint, bool *accepted)
     return true;
 }
 
+void PluginHost::attachTransport(Transport *transport)
+{
+    Q_ASSERT(!m_initialized);
+    m_transport = transport;
+}
+
 bool PluginHost::initialize()
 {
     if (!m_loaded || m_failed || m_initialized || m_stopped) {
@@ -412,6 +462,23 @@ bool PluginHost::render(const QList<QList<int>> &colors)
             m_error = tr("Frame colors must be RGB bytes");
             return false;
         }
+    }
+    QList<QRgb> packed;
+    packed.reserve(colors.size());
+    for (const auto &rgb : colors) {
+        packed.append(qRgb(rgb[0], rgb[1], rgb[2]));
+    }
+    return renderFrame(packed);
+}
+
+bool PluginHost::renderFrame(const QList<QRgb> &colors)
+{
+    if (!m_initialized || m_failed || m_stopped) {
+        return false;
+    }
+    if (colors.size() != m_metadata.ledNames.size()) {
+        m_error = tr("Frame length must match LED count");
+        return false;
     }
     m_colors = colors;
     QJSValue result;
@@ -551,7 +618,7 @@ QJSValue PluginHost::getFeatureReport(QJSValue reportId, QJSValue length)
 
 QJSValue PluginHost::color(QJSValue x, QJSValue y)
 {
-    QList<int> rgb = {0, 0, 0};
+    QRgb rgb = qRgb(0, 0, 0);
     if (integer(x, 0, m_metadata.size.width() - 1) && integer(y, 0, m_metadata.size.height() - 1)) {
         qsizetype index = m_metadata.ledPositions.indexOf(QPoint(x.toInt(), y.toInt()));
         if (index >= 0 && index < m_colors.size()) {
@@ -559,21 +626,21 @@ QJSValue PluginHost::color(QJSValue x, QJSValue y)
         }
     }
     QByteArray bytes;
-    for (int channel : rgb) {
-        bytes.append(char(channel));
-    }
+    bytes.append(char(qRed(rgb)));
+    bytes.append(char(qGreen(rgb)));
+    bytes.append(char(qBlue(rgb)));
     return byteArray(bytes);
 }
 
 QJSValue PluginHost::colors()
 {
-    QList<int> flat;
-    for (qsizetype i = 0; i < m_metadata.ledNames.size(); ++i) {
-        flat.append(i < m_colors.size() ? m_colors[i] : QList<int>({0, 0, 0}));
-    }
     QByteArray bytes;
-    for (int channel : flat) {
-        bytes.append(char(channel));
+    bytes.reserve(m_metadata.ledNames.size() * 3);
+    for (qsizetype i = 0; i < m_metadata.ledNames.size(); ++i) {
+        const QRgb rgb = i < m_colors.size() ? m_colors[i] : qRgb(0, 0, 0);
+        bytes.append(char(qRed(rgb)));
+        bytes.append(char(qGreen(rgb)));
+        bytes.append(char(qBlue(rgb)));
     }
     return byteArray(bytes);
 }

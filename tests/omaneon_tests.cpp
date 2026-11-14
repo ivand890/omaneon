@@ -184,6 +184,7 @@ private slots:
         Theme theme(dir.path());
         QCOMPARE(theme.accent(), QString("#FFD60A"));
         QCOMPARE(theme.accentForeground(), QString("black"));
+        QVERIFY(Theme::readAccent(dir.filePath("missing"), {}).isEmpty());
     }
 
     void themeReadsAccent()
@@ -265,12 +266,14 @@ private:
 };
 
 int runPluginTests(int argc, char **argv);
+int runDeviceTests(int argc, char **argv);
 
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
     OmaneonTests tests;
     int result = QTest::qExec(&tests, argc, argv);
-    return result | runPluginTests(argc, argv);
+    result |= runPluginTests(argc, argv);
+    return result | runDeviceTests(argc, argv);
 }
 #include "omaneon_tests.moc"

@@ -3,6 +3,8 @@
 #include "transport.h"
 #include <QList>
 #include <QQueue>
+#include <QMutex>
+#include <memory>
 
 class VirtualTransport final : public Transport
 {
@@ -15,6 +17,12 @@ public:
         int reportId = 0;
     };
 
+    struct Recording {
+        QMutex mutex;
+        QList<Packet> packets;
+    };
+
+    explicit VirtualTransport(std::shared_ptr<Recording> recording = {}) : m_recording(recording) {}
     QList<Packet> packets;
     QQueue<QByteArray> replies;
     QQueue<QByteArray> featureReplies;
@@ -26,5 +34,7 @@ public:
     QByteArray getFeatureReport(int reportId, int length, QString *error) override;
 
 private:
+    std::shared_ptr<Recording> m_recording;
+    void record(const Packet &packet);
     bool fail(QString *error);
 };

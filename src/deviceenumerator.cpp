@@ -1,0 +1,17 @@
+#include "deviceenumerator.h"
+
+QString DeviceEndpoint::id() const
+{
+    if (bus == "virtual") {
+        return "virtual:" + path;
+    }
+    return QString("%1:%2:%3:%4").arg(bus).arg(vendorId, 4, 16, QChar('0'))
+        .arg(productId, 4, 16, QChar('0')).arg(serial.isEmpty() ? path : serial);
+}
+
+QVariantMap DeviceEndpoint::properties() const
+{
+    return {{"bus", bus}, {"vendorId", vendorId}, {"productId", productId},
+            {"interface", interface}, {"usage", usage}, {"usagePage", usagePage},
+            {"collection", collection}, {"path", path}, {"serial", serial}, {"name", name}};
+}

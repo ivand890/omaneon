@@ -1,4 +1,17 @@
 #include "virtualtransport.h"
+#include <QMutexLocker>
+
+void VirtualTransport::record(const Packet &packet)
+{
+    // Standalone hosts keep their original log; worker tests read the synchronized recording.
+    if (m_recording) {
+        QMutexLocker lock(&m_recording->mutex);
+        m_recording->packets.append(packet);
+    } else {
+        packets.append(packet);
+    }
+}
+
 
 bool VirtualTransport::fail(QString *error)
 {
@@ -9,13 +22,13 @@ bool VirtualTransport::fail(QString *error)
 
 qint64 VirtualTransport::write(const QByteArray &bytes, QString *error)
 {
-    packets.append({Packet::Write, bytes, int(bytes.size()), 0, 0});
+    record({Packet::Write, bytes, int(bytes.size()), 0, 0});
     return fail(error) ? -1 : bytes.size();
 }
 
 QByteArray VirtualTransport::read(int length, int timeoutMs, QString *error)
 {
-    packets.append({Packet::Read, {}, length, timeoutMs, 0});
+    record({Packet::Read, {}, length, timeoutMs, 0});
     if (fail(error) || replies.isEmpty()) {
         return {};
     }
@@ -24,13 +37,13 @@ QByteArray VirtualTransport::read(int length, int timeoutMs, QString *error)
 
 qint64 VirtualTransport::sendFeatureReport(const QByteArray &bytes, QString *error)
 {
-    packets.append({Packet::SendFeature, bytes, int(bytes.size()), 0, 0});
+    record({Packet::SendFeature, bytes, int(bytes.size()), 0, 0});
     return fail(error) ? -1 : bytes.size();
 }
 
 QByteArray VirtualTransport::getFeatureReport(int reportId, int length, QString *error)
 {
-    packets.append({Packet::GetFeature, {}, length, 0, reportId});
+    record({Packet::GetFeature, {}, length, 0, reportId});
     if (fail(error) || featureReplies.isEmpty()) {
         return {};
     }

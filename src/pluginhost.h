@@ -7,6 +7,8 @@
 #include <QSize>
 #include <QVariant>
 #include <functional>
+#include <memory>
+#include <QRgb>
 
 class QJSEngine;
 
@@ -31,13 +33,17 @@ class PluginHost final : public QObject
 public:
     explicit PluginHost(Transport *transport = nullptr, int budgetMs = 1000,
                         QObject *parent = nullptr);
+    ~PluginHost() override;
     bool load(const QString &path);
     // Probe engines have no transport and cannot perform device I/O.
     static bool probe(const QString &path, PluginMetadata *metadata, QString *error,
                       const QVariantMap &endpoint = {}, bool *accepted = nullptr, int budgetMs = 1000);
     bool validateEndpoint(const QVariantMap &endpoint, bool *accepted);
+    void attachTransport(Transport *transport);
     bool initialize();
     bool render(const QList<QList<int>> &colors);
+    bool renderFrame(const QList<QRgb> &colors);
+    QVariantMap values() const { return m_values; }
     bool shutdown(bool suspending);
     bool setProperty(const QString &property, const QVariant &value);
     const PluginMetadata &metadata() const;
@@ -62,12 +68,14 @@ signals:
     void messageLogged(const QString &message);
 
 private:
+    struct Watchdog;
     QJSEngine *m_engine;
+    std::unique_ptr<Watchdog> m_watchdog;
     Transport *m_transport;
     QJSValue m_module;
     PluginMetadata m_metadata;
     QVariantMap m_values;
-    QList<QList<int>> m_colors;
+    QList<QRgb> m_colors;
     QString m_error;
     QString m_name;
     QString m_path;

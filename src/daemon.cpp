@@ -1,24 +1,57 @@
 #include "daemon.h"
 #include "cli.h"
+#include "theme.h"
+#include "virtualenumerator.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QJsonDocument>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QLocalSocket>
-#include <functional>
+#include <QPointer>
+#include <QRegularExpression>
 #include <sys/stat.h>
 #include <unistd.h>
 
-QString daemonSocketPath() {
+QString daemonSocketPath()
+{
     const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
     return runtime.isEmpty() ? QString() : runtime + "/omaneon/daemon.sock";
 }
-static QJsonObject failure(const QJsonValue &id, const QString &code, const QString &message) {
+
+static QJsonObject failure(const QJsonValue &id, const QString &code, const QString &message)
+{
     return {{"id", id}, {"error", QJsonObject{{"code", code}, {"message", message}}}};
 }
-Daemon::Daemon(const QString &socketPath, QObject *parent) : QObject(parent), m_path(socketPath) {
+
+Daemon::Daemon(const QString &socketPath, QObject *parent)
+    : Daemon(socketPath, nullptr, DeviceManager::pluginPaths(), parent)
+{
+}
+
+Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QStringList &pluginPaths,
+               QObject *parent)
+    : QObject(parent), m_path(socketPath)
+{
+    if (!enumerator) {
+        bool valid = false;
+        const int count = qEnvironmentVariableIntValue("OMANEON_VIRTUAL_DEVICES", &valid);
+        m_ownedEnumerator = std::make_unique<VirtualEnumerator>(valid ? qMax(0, count) : 0);
+        enumerator = m_ownedEnumerator.get();
+    }
+    m_devices = std::make_unique<DeviceManager>(enumerator, pluginPaths);
+    m_color = QColor(Theme::readAccent(QDir::homePath()
+                                     + "/.local/state/omarchy/current/theme/colors.toml", {}));
+    if (!m_color.isValid()) {
+        m_color = Qt::white;
+    }
+    setFrameSource([this](const QJsonObject &device) {
+        return QList<QRgb>(device.value("leds").toArray().size(), m_color.rgb());
+    });
+    connect(&m_frames, &QTimer::timeout, this, &Daemon::renderFrame);
+    m_frames.setTimerType(Qt::PreciseTimer);
+    registerMethods();
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
     connect(&m_server, &QLocalServer::newConnection, this, [this] {
         while (auto *socket = m_server.nextPendingConnection()) {
@@ -30,65 +63,181 @@ Daemon::Daemon(const QString &socketPath, QObject *parent) : QObject(parent), m_
                 while (!buffer->isEmpty()) {
                     const qsizetype newline = buffer->indexOf('\n');
                     if (newline > MaxLine || (newline < 0 && buffer->size() > MaxLine)) {
-                        socket->write(QJsonDocument(failure(QJsonValue::Null, "line_too_long", tr("Request exceeds 1 MiB."))).toJson(QJsonDocument::Compact) + '\n');
+                        const auto error = failure(QJsonValue::Null, "line_too_long",
+                                                   tr("Request exceeds 1 MiB."));
+                        socket->write(QJsonDocument(error).toJson(QJsonDocument::Compact) + '\n');
                         socket->disconnectFromServer();
                         buffer->clear();
                         return;
                     }
-                    if (newline < 0) return;
+                    if (newline < 0) {
+                        return;
+                    }
                     const QByteArray line = buffer->left(newline);
                     buffer->remove(0, newline + 1);
-                    socket->write(QJsonDocument(dispatch(line)).toJson(QJsonDocument::Compact) + '\n');
+                    // Property replies can outlive both the request and its connection.
+                    dispatch(line, [guard = QPointer<QLocalSocket>(socket)](const QJsonObject &response) {
+                        if (guard && guard->state() == QLocalSocket::ConnectedState) {
+                            guard->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
+                        }
+                    });
                 }
             });
         }
     });
 }
-Daemon::~Daemon() { m_server.close(); }
-bool Daemon::start(QString *error) {
-    if (m_path.isEmpty()) { *error = tr("XDG_RUNTIME_DIR is not set."); return false; }
+
+Daemon::~Daemon()
+{
+    m_frames.stop();
+    m_server.close();
+    m_devices->shutdown();
+}
+
+bool Daemon::start(QString *error)
+{
+    if (m_path.isEmpty()) {
+        *error = tr("XDG_RUNTIME_DIR is not set.");
+        return false;
+    }
     const QString directory = QFileInfo(m_path).absolutePath();
-    if (!QDir().mkpath(directory)) { *error = tr("Cannot create socket directory."); return false; }
+    if (!QDir().mkpath(directory)) {
+        *error = tr("Cannot create socket directory.");
+        return false;
+    }
     struct stat info {};
     // Refuse symlinks and foreign directories before changing permissions.
-    if (::lstat(QFile::encodeName(directory).constData(), &info) || !S_ISDIR(info.st_mode) || info.st_uid != ::getuid()
-        || ::chmod(QFile::encodeName(directory).constData(), 0700)) {
-        *error = tr("Socket directory must be owned by the current user."); return false;
+    if (::lstat(QFile::encodeName(directory).constData(), &info) || !S_ISDIR(info.st_mode)
+        || info.st_uid != ::getuid() || ::chmod(QFile::encodeName(directory).constData(), 0700)) {
+        *error = tr("Socket directory must be owned by the current user.");
+        return false;
     }
     m_lock = std::make_unique<QLockFile>(m_path + ".lock");
     m_lock->setStaleLockTime(0);
-    if (!m_lock->tryLock()) { *error = tr("Another daemon owns the control socket."); return false; }
+    if (!m_lock->tryLock()) {
+        *error = tr("Another daemon owns the control socket.");
+        return false;
+    }
     QLocalSocket probe;
     probe.connectToServer(m_path);
     if (probe.waitForConnected(250)) {
-        *error = tr("A daemon is already listening on the control socket."); m_lock.reset(); return false;
+        *error = tr("A daemon is already listening on the control socket.");
+        m_lock.reset();
+        return false;
     }
-    if (probe.error() != QLocalSocket::ServerNotFoundError && probe.error() != QLocalSocket::ConnectionRefusedError) {
-        *error = tr("Cannot check the existing control socket: %1").arg(probe.errorString()); m_lock.reset(); return false;
+    if (probe.error() != QLocalSocket::ServerNotFoundError
+        && probe.error() != QLocalSocket::ConnectionRefusedError) {
+        *error = tr("Cannot check the existing control socket: %1").arg(probe.errorString());
+        m_lock.reset();
+        return false;
     }
     if (QFileInfo::exists(m_path) && !QLocalServer::removeServer(m_path)) {
-        *error = tr("Cannot remove stale control socket."); m_lock.reset(); return false;
+        *error = tr("Cannot remove stale control socket.");
+        m_lock.reset();
+        return false;
     }
-    if (!m_server.listen(m_path)) { *error = m_server.errorString(); m_lock.reset(); return false; }
+    if (!m_server.listen(m_path)) {
+        *error = m_server.errorString();
+        m_lock.reset();
+        return false;
+    }
     m_uptime.start();
+    m_devices->start();
+    m_frames.start(1000 / FramesPerSecond);
     return true;
 }
-QJsonObject Daemon::dispatch(const QByteArray &line) const {
+
+void Daemon::setFrameSource(FrameSource source)
+{
+    m_frameSource = std::move(source);
+}
+
+void Daemon::renderFrame()
+{
+    for (const auto &value : m_devices->devices()) {
+        const auto device = value.toObject();
+        if (device.value("state") == "running" && m_frameSource) {
+            m_devices->setFrame(device.value("id").toString(), m_frameSource(device));
+        }
+    }
+}
+
+void Daemon::registerMethods()
+{
+    m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });
+    m_methods.insert("status", [this](const QJsonObject &, Reply reply) {
+        reply({QJsonObject{{"version", Cli::Version}, {"protocol", 1},
+                           {"pid", QCoreApplication::applicationPid()},
+                           {"uptimeSeconds", m_uptime.elapsed() / 1000},
+                           {"devices", m_devices->devices().size()}, {"fps", FramesPerSecond}}, {}, {}});
+    });
+    m_methods.insert("devices.list", [this](const QJsonObject &, Reply reply) {
+        reply({m_devices->devices(), {}, {}});
+    });
+    m_methods.insert("plugins.list", [this](const QJsonObject &, Reply reply) {
+        reply({m_devices->plugins(), {}, {}});
+    });
+    m_methods.insert("color.get", [this](const QJsonObject &, Reply reply) {
+        reply({QJsonObject{{"color", m_color.name()}}, {}, {}});
+    });
+    m_methods.insert("color.set", [this](const QJsonObject &params, Reply reply) {
+        const auto color = params.value("color");
+        if (!color.isString() || !QRegularExpression("^#[0-9a-fA-F]{6}$")
+            .match(color.toString()).hasMatch()) {
+            reply({{}, "invalid_params", tr("Color must be #rrggbb.")});
+            return;
+        }
+        m_color = QColor(color.toString());
+        reply({QJsonObject{{"color", m_color.name()}}, {}, {}});
+    });
+    m_methods.insert("devices.setProperty", [this](const QJsonObject &params, Reply reply) {
+        const auto id = params.value("id");
+        const auto property = params.value("property");
+        if (!id.isString() || id.toString().isEmpty() || !property.isString()
+            || property.toString().isEmpty() || !params.contains("value")) {
+            reply({{}, "invalid_params", tr("Expected id, property and value.")});
+            return;
+        }
+        m_devices->setProperty(id.toString(), property.toString(), params.value("value").toVariant(),
+                              [reply](const QString &code, const QString &message) {
+            reply({QJsonObject{}, code, message});
+        });
+    });
+}
+
+void Daemon::dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply)
+{
     QJsonParseError error;
-    // Wrapping permits valid scalar JSON to be distinguished from malformed JSON.
+    // Wrapping distinguishes valid scalar JSON from malformed JSON.
     const auto wrapped = QJsonDocument::fromJson("[" + line + "]", &error);
-    if (error.error != QJsonParseError::NoError || wrapped.array().size() != 1)
-        return failure(QJsonValue::Null, "malformed_json", tr("Malformed JSON."));
-    if (!wrapped.array().first().isObject()) return failure(QJsonValue::Null, "non_object", tr("Request must be an object."));
+    if (error.error != QJsonParseError::NoError || wrapped.array().size() != 1) {
+        reply(failure(QJsonValue::Null, "malformed_json", tr("Malformed JSON.")));
+        return;
+    }
+    if (!wrapped.array().first().isObject()) {
+        reply(failure(QJsonValue::Null, "non_object", tr("Request must be an object.")));
+        return;
+    }
     const auto request = wrapped.array().first().toObject();
-    const auto id = request.value("id").isUndefined() ? QJsonValue(QJsonValue::Null) : request.value("id");
-    if (!request.value("method").isString() || request.value("method").toString().isEmpty())
-        return failure(id, "missing_method", tr("Request requires a method string."));
-    const QHash<QString, std::function<QJsonObject()>> methods{
-        {"ping", [] { return QJsonObject{}; }},
-        {"status", [this] { return QJsonObject{{"version", Cli::Version}, {"protocol", 1}, {"pid", QCoreApplication::applicationPid()}, {"uptimeSeconds", m_uptime.elapsed() / 1000}}; }}
-    };
-    const auto method = methods.constFind(request.value("method").toString());
-    if (method == methods.cend()) return failure(id, "unknown_method", tr("Unknown method."));
-    return {{"id", id}, {"result", (*method)()}};
+    const auto id = request.contains("id") ? request.value("id") : QJsonValue(QJsonValue::Null);
+    if (!request.value("method").isString() || request.value("method").toString().isEmpty()) {
+        reply(failure(id, "missing_method", tr("Request requires a method string.")));
+        return;
+    }
+    const auto method = m_methods.constFind(request.value("method").toString());
+    if (method == m_methods.cend()) {
+        reply(failure(id, "unknown_method", tr("Unknown method.")));
+        return;
+    }
+    if (request.contains("params") && !request.value("params").isObject()) {
+        reply(failure(id, "invalid_params", tr("Params must be an object.")));
+        return;
+    }
+    (*method)(request.value("params").toObject(), [id, reply](Result result) {
+        if (!result.code.isEmpty()) {
+            reply(failure(id, result.code, result.message));
+        } else {
+            reply({{"id", id}, {"result", result.value}});
+        }
+    });
 }

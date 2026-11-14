@@ -19,7 +19,7 @@ public:
     QString accentForeground() const;
     int radius() const { return m_radius; }
 
-    static QString readAccent(const QString &path);
+    static QString readAccent(const QString &path, const QString &fallback = "#FFD60A");
 
 signals:
     void changed();

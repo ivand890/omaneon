@@ -96,6 +96,9 @@ all operations and destruction belong on its owning thread. It can be moved
 with its children before use, using normal QObject thread-affinity rules. There
 is no shared plugin state. The caller retains ownership of Transport and must
 keep it alive longer than the host; transport calls occur on the host thread.
+DeviceManager constructs and destroys both on a per-device QThread. Discovery
+may load and validate without a transport, then call `attachTransport` before
+initialization to bind the worker-created transport to the same module instance.
 
 `load(path)` is single use. `probe(path, metadata, error, endpoint, accepted)`
 creates a temporary host without a transport and reads all metadata. When an
@@ -112,15 +115,18 @@ boundary; their diagnostic location identifies that boundary rather than the
 original throw. Plugins should throw Error objects to preserve source locations.
 Load, metadata, and Validate exceptions also fail the host.
 
-`render` takes one RGB triple of integer bytes per LED. Invalid caller frames
+`render` takes one RGB triple of integer bytes per LED; `renderFrame` accepts
+compact `QList<QRgb>` frames for the worker mailbox. Both require exactly one
+color per LED and expose the same RGB bytes to JavaScript. Invalid caller frames
 return false with a diagnostic without executing the plugin or failing it.
 The error accessor holds the most recent diagnostic; successful calls do not
 clear previous diagnostics. Callers must inspect the boolean result.
 
 Every lifecycle call has a wall-clock budget of 1000 ms by default (constructor
 configurable, clamped to 1–60000 ms). Module evaluation plus metadata loading,
-and each Validate call, are also guarded. A native watchdog thread calls
+and each Validate call, are also guarded. A persistent native watchdog thread per host calls
 QJSEngine::setInterrupted directly, independently of the engine event loop.
+It sleeps between calls; frames do not create native threads.
 Budget expiration permanently fails the instance with a clear diagnostic.
 Pause counts in full and checks interruption at most every 5 ms. Scheduling and
 engine unwinding add small overhead, so the budget is not a real-time deadline.

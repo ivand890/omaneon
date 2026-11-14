@@ -1,22 +1,51 @@
 #pragma once
-#include <QObject>
-#include <QLocalServer>
+
+#include "devicemanager.h"
+#include <QColor>
 #include <QElapsedTimer>
 #include <QJsonObject>
+#include <QLocalServer>
 #include <QLockFile>
+#include <QTimer>
+#include <functional>
 #include <memory>
+
 QString daemonSocketPath();
-class Daemon : public QObject {
+
+class Daemon : public QObject
+{
     Q_OBJECT
 public:
     static constexpr qsizetype MaxLine = 1024 * 1024;
+    static constexpr int FramesPerSecond = 30;
+    using FrameSource = std::function<QList<QRgb>(const QJsonObject &device)>;
     explicit Daemon(const QString &socketPath, QObject *parent = nullptr);
+    // Injected enumerators must outlive the daemon. Tests never need device nodes.
+    Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QStringList &pluginPaths,
+           QObject *parent = nullptr);
     ~Daemon() override;
     bool start(QString *error);
+    void setFrameSource(FrameSource source);
+
 private:
-    QJsonObject dispatch(const QByteArray &line) const;
+    struct Result {
+        QJsonValue value = QJsonObject{};
+        QString code;
+        QString message;
+    };
+    using Reply = std::function<void(Result)>;
+    using Handler = std::function<void(const QJsonObject &, Reply)>;
+    void registerMethods();
+    void dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply);
+    void renderFrame();
     QString m_path;
     QLocalServer m_server;
     QElapsedTimer m_uptime;
     std::unique_ptr<QLockFile> m_lock;
+    std::unique_ptr<DeviceEnumerator> m_ownedEnumerator;
+    std::unique_ptr<DeviceManager> m_devices;
+    QHash<QString, Handler> m_methods;
+    QTimer m_frames;
+    QColor m_color;
+    FrameSource m_frameSource;
 };
