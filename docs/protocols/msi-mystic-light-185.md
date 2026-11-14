@@ -452,3 +452,32 @@ No hardware execution of these steps was performed for this document. The startu
 14. **Read/write failure recovery:** does firmware need a settling interval or resynchronization after short/failed feature transfers? No safe retry or reset command is identified; avoid inventing one.
 
 Until these questions are resolved, the document provides a precise source-based protocol model and a conservative refusal policy, not a claim of independently verified hardware safety.
+
+## 11. Hardware check on the owner's board, 2026-11-14
+
+Observed on an MPG Z690 CARBON WIFI (MS-7D30) with `plugins/msi-mystic-light.js`,
+no other RGB software running. These observations override the open questions
+above where they answer them.
+
+- GET_FEATURE 0x52 with capacity 186 through hidraw returned exactly 185 bytes
+  with report id 0x52 (question 3).
+- Firmware replies: byte 2 was 0x02 for the application query and 0x15 for the
+  loader query.
+- Before the first write the board was already in direct mode (offset 74 =
+  0x25), left by whichever program drove it last. Its stored image equalled the
+  section 5.2 synchronized template except at two offsets: 62 read 0x04
+  (template 0x00) and 82 read 0x9F (template 0xBF). Whether the firmware
+  normalizes these or another program wrote them is not known.
+- Direct entry with the section 5.2 template, then 725-byte synchronized frames
+  at up to 30 per second (identical frames skipped, keepalive every 2 seconds):
+  solid red, green and blue displayed correctly on the onboard LEDs, confirmed
+  by the owner (questions 2 and 11, for solid colors).
+- With the JRAINBOW1 and JRAINBOW2 counts set to 40, an MSI MPG AIO cooler's
+  CPU-block LEDs followed the same colors, so that cooler is on one of the two
+  JRAINBOW headers. Which one, and its exact LED count, were not determined.
+- Shutdown restore (reread, current image, original image, save byte 0): a
+  state read afterwards was identical in all 185 bytes to the state read
+  before the test, and the controller stayed responsive (question 12).
+
+Not checked: JCORSAIR, the JRGB1 header, per-LED order and positions of the
+onboard and PIPE1 LEDs, animated content, suspend and resume.

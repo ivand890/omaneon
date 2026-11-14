@@ -18,7 +18,7 @@ plugins that make new hardware easy to add.
 ## Supported devices
 
 - Nollie 8 v2: solid colors verified on hardware (2026-11-14).
-- MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`): not yet verified on hardware.
+- MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`): solid colors verified on hardware (2026-11-14), onboard LEDs and JRAINBOW headers.
 - Omaneon Virtual Strip: hardware-free testing.
 
 ## Build
