@@ -472,3 +472,42 @@ The following are **unresolved**; no bus access was performed to answer them.
 13. Do the delivered udev permissions actually grant the unprivileged daemon access after boot and login? Are session ACL timing, group membership and adapter-wide privileges appropriate? No daemon-root workaround is acceptable.
 
 **Recommendation:** retain manual findings with firmware and PCI identifiers, transaction descriptions, latency/error observations and restoration outcomes, without user names, serial numbers or private captures. Keep automated tests on virtual transports and temporary metadata trees; they must never reach a real bus. The source tests establish encoder/probe-helper behavior, not proof of this card's wiring, identity-read safety, timing or shutdown semantics.
+
+## 11. Hardware check on the owner's card, 2026-11-14
+
+ASUS GeForce RTX 3060, PCI `10de:2504`, subsystem `1043:8818`, proprietary
+nvidia driver, no other RGB software running. These observations override
+the sections above where they differ, for firmware AUMA0-E6K5-0107.
+
+- Six adapters named `NVIDIA i2c adapter N at 1:00.0` were eligible. The
+  read-only 0xA0..0xAF signature matched only on `NVIDIA i2c adapter 1`, at
+  0x67 (questions 2 and 3).
+- Firmware bytes at 0x1000: `AUMA0-E6K5-0107`, NUL padded (question 5).
+- Configuration bytes 0x00..0x03 read `04 01 01 13`; byte 0x13 read `05`;
+  byte 0x23 read `53`; bytes 0x24..0x3A read `ff`; the rest `00`. The LED
+  count at offset 0x03 is therefore **19**, above the ten LEDs section 4
+  documents for the direct bank (question 7).
+- Write Word Data, Write Byte Data and counted three-byte Write Block Data
+  all work on this adapter (question 4).
+- **Enabling 0x8020 = 1 alone has no visible effect.** Colors written to the
+  direct bank were stored (readback of 0x8020, 0x8100 and 0x8103 returned the
+  written values) but the card kept showing its previous output. After one
+  transient apply, **0x80A0 = 0x01**, the direct bank became live, and later
+  color writes showed immediately with no further apply (question 8). This
+  contradicts the Hypercolor implementation, which sends no apply on GPUs.
+- **Leaving needs the same apply.** Writing the original 0x8020 value (0x00)
+  back without an apply left the card frozen on the last direct colors.
+  Writing 0x8020 = 0x00 and then 0x80A0 = 0x01 returned the card to its own
+  effect (question 11). The persistent-save value 0xAA was never written.
+- Color order R, B, G confirmed with solid red, green and blue (question 9).
+- All 19 LEDs are addressable at 0x8100 + 3i. The direct bank therefore
+  extends to 0x8138 on this card; the effect bank at 0x8160 leaves room for
+  32 LEDs, which is the limit the plugin enforces.
+- A moving rainbow at the daemon's 30 fps looked smooth to the owner with the
+  1 ms pointer-to-data pause and changed-LED-only updates (question 10, by
+  eye only; no latency measurements were taken).
+
+Not checked: suspend and resume, behavior after a daemon crash in direct
+mode (expected: frozen on the last colors until the next apply or power
+cycle), other firmware variants, and whether the stored effect survives a
+power cycle unchanged (nothing was saved to flash).

@@ -3,9 +3,14 @@
 #include <QStringList>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <functional>
+
+class DaemonClient;
 
 namespace Cli {
-enum class Command { Window, Daemon, Status, Theme, Devices, Color, Effects, Effect, Layout, Help, Version, Error };
+enum class Command {
+    Window, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Help, Version, Error
+};
 
 struct Options {
     Command command = Command::Window;
@@ -19,8 +24,11 @@ struct Options {
 };
 
 bool typedValues(const QStringList &assignments, const QJsonArray &specs,
-                 QJsonObject *values, QString *error);
+                 QJsonObject *values, QString *error, bool effect = true);
 QString resolveDevice(const QString &prefix, const QStringList &ids, QString *error);
+void requestDevice(DaemonClient *client, const Options &options,
+                   std::function<void(const QJsonObject &, const QString &)> reply);
+QString humanDevice(const QJsonObject &device);
 QString humanEffect(const QJsonValue &value);
 Options parse(const QStringList &arguments);
 inline constexpr const char *Version = "0.1.0";

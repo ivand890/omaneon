@@ -13,6 +13,20 @@
 #include <optional>
 
 namespace {
+QString smbusAudit(const DeviceEndpoint &endpoint, const QString &path)
+{
+    const auto &pci = endpoint.adapter;
+    return QObject::tr("adapter \"%1\" pci %2:%3 subsystem %4:%5 class %6 address 0x%7 plugin %8")
+        .arg(endpoint.name)
+        .arg(pci.value("pciVendor").toUInt(), 4, 16, QChar('0'))
+        .arg(pci.value("pciDevice").toUInt(), 4, 16, QChar('0'))
+        .arg(pci.value("pciSubsystemVendor").toUInt(), 4, 16, QChar('0'))
+        .arg(pci.value("pciSubsystemDevice").toUInt(), 4, 16, QChar('0'))
+        .arg(pci.value("pciClass").toUInt(), 6, 16, QChar('0'))
+        .arg(endpoint.address, 2, 16, QChar('0'))
+        .arg(QFileInfo(path).fileName());
+}
+
 QJsonObject snapshot(const QString &id, const DevicePlugin &plugin, const PluginHost *host,
                      const QString &state, const QString &error = {})
 {
@@ -128,22 +142,14 @@ protected:
                     }
                 }
                 // Identity and outcome only: never include reply bytes or plugin diagnostics.
-                const auto &pci = m_endpoint.adapter;
-                qInfo().noquote() << tr("SMBus probe") << m_endpoint.name
-                    << pci.value("pciVendor") << pci.value("pciDevice")
-                    << pci.value("pciSubsystemVendor") << pci.value("pciSubsystemDevice")
-                    << pci.value("pciClass") << QString("0x%1").arg(m_endpoint.address, 2, 16, QChar('0'))
-                    << plugin.path << (identified ? "true" : "false");
+                qInfo().noquote() << tr("SMBus probe: %1 -> %2")
+                    .arg(smbusAudit(m_endpoint, plugin.path), identified ? tr("match") : tr("no match"));
                 if (!identified) {
                     host.reset();
                     transport.reset();
                     continue;
                 }
-                qInfo().noquote() << tr("SMBus device created") << m_endpoint.name
-                    << pci.value("pciVendor") << pci.value("pciDevice")
-                    << pci.value("pciSubsystemVendor") << pci.value("pciSubsystemDevice")
-                    << pci.value("pciClass") << QString("0x%1").arg(m_endpoint.address, 2, 16, QChar('0'))
-                    << plugin.path;
+                qInfo().noquote() << tr("SMBus device created: %1").arg(smbusAudit(m_endpoint, plugin.path));
             }
             selected = plugin;
             break;

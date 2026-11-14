@@ -152,11 +152,11 @@ The package ships `60-omaneon.rules` with per-device hidraw `uaccess` grants for
 the active local session. Source users install that file manually (see README).
 Access errors explain the rules requirement; the daemon never needs root.
 Libusb remains reserved for a future device. SMBus host support and the ASUS Aura GPU
-plugin are implemented; GPU hardware validation is pending.
+plugin are implemented; entry, colors and restoration were verified on the owner's RTX 3060.
 
 ### SMBus access
 
-SmbusEnumerator reads the i2c-adapter sysfs class, names, and the nearest PCI
+SmbusEnumerator reads the adapters under `/sys/bus/i2c/devices`, their names, and the nearest PCI
 ancestor's vendor, device, subsystem vendor/device and full class code. It never
 opens a device node or performs a bus transaction during enumeration. Only
 complete, readable PCI display-controller identities (`0x03xxxx`) are exposed.
@@ -177,7 +177,7 @@ Bus errors, exceptions and false results are ordinary absence; no device failure
 or retry loop results. Probes run off the main thread, serialized per adapter,
 at startup and after adapter-set changes. Unrelated HID changes do not repeat
 them. The first positive plugin owns the address. Device creation and probe
-outcomes are audited with adapter name, PCI IDs, slave and plugin path, never
+outcomes are audited with adapter name, PCI IDs, slave and plugin file name, never
 reply bytes. Initialize failures publish failed snapshots, suppress Render and
 bus access, and still attempt one bounded Shutdown callback.
 
@@ -185,9 +185,15 @@ For the ASUS NVIDIA ENE plugin at 0x67, all sixteen read-only signature bytes
 (commands 0xA0..0xAF returning 0x00..0x0F) constitute positive ENE identification
 under decision 16. This authorizes only pointer writes for firmware reads at
 0x1000..0x100F. Exact supported GPU firmware with NUL/space padding then authorizes
-configuration reads; a validated count of 1..10 and original direct flag of 0/1
-are required before takeover. One plugin gate enforces stage-specific operations,
-register ranges and values, including cleanup; a bus error ends write authority.
+configuration reads; a validated count of 1..32 and original direct flag of 0/1
+are required before takeover. The direct bank ends before the effect bank at 0x8160.
+Entry and shutdown each write the direct flag at 0x8020, then one transient apply
+(0x80A0 = 0x01); frames need no apply. A one-shot permission armed by the flag write
+allows only that immediately following apply. The persistent-save value 0xAA is
+never sent. One plugin gate enforces stage-specific operations, register ranges
+and values, including cleanup; a bus error ends write authority. If restoring the
+flag succeeds but the exit apply fails, the log warns that the card may stay on
+its last colors until the next power cycle.
 
 SmbusTransport exposes four bound operations through device.smbus. Every device
 on an adapter shares one backend and mutex, covering slave selection and one

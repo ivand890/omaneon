@@ -206,6 +206,7 @@ void checkWriteAllowList(const QList<Transaction> &log, int count, bool pointerR
 {
     int pointer = -1;
     bool pending = false;
+    bool applyArmed = false;
     for (const auto &entry : log) {
         QCOMPARE(entry.address, 0x67);
         if (entry.kind == Word) {
@@ -216,7 +217,12 @@ void checkWriteAllowList(const QList<Transaction> &log, int count, bool pointerR
                 || (pointer >= 0x1c00 && pointer <= 0x1c3f) || pointer == 0x8020;
             const bool colors = pointer >= 0x8100 && pointer + 2 < 0x8100 + 3 * count
                 && (pointer - 0x8100) % 3 == 0;
-            QVERIFY(readRange || (!pointerReadsOnly && colors));
+            const bool apply = !pointerReadsOnly && applyArmed && pointer == 0x80a0;
+            QVERIFY(readRange || (!pointerReadsOnly && colors) || apply);
+            if (applyArmed) {
+                QVERIFY(apply);
+            }
+            QVERIFY(pointer < 0x8160);
             pending = true;
         } else if (entry.kind == Read) {
             if (entry.command == 0x81) {
@@ -232,13 +238,22 @@ void checkWriteAllowList(const QList<Transaction> &log, int count, bool pointerR
             QVERIFY(pending);
             if (entry.kind == Byte) {
                 QCOMPARE(entry.command, 0x01);
-                QCOMPARE(pointer, 0x8020);
-                QVERIFY(entry.value == 0 || entry.value == 1);
+                QVERIFY(entry.value != 0xaa);
+                if (pointer == 0x80a0) {
+                    QVERIFY(applyArmed);
+                    QCOMPARE(entry.value, 1);
+                    applyArmed = false;
+                } else {
+                    QCOMPARE(pointer, 0x8020);
+                    QVERIFY(entry.value == 0 || entry.value == 1);
+                    applyArmed = true;
+                }
             } else {
                 QCOMPARE(entry.kind, Block);
                 QCOMPARE(entry.command, 0x03);
                 QCOMPARE(entry.bytes.size(), 3);
                 QVERIFY(pointer >= 0x8100 && pointer + 2 < 0x8100 + 3 * count);
+                QVERIFY(pointer + 2 < 0x8160);
                 QCOMPARE((pointer - 0x8100) % 3, 0);
             }
             pending = false;
@@ -246,13 +261,38 @@ void checkWriteAllowList(const QList<Transaction> &log, int count, bool pointerR
     }
 }
 
-QString instrumentedPlugin(QTemporaryDir &temp)
+QString instrumentedPlugin(QTemporaryDir &temp, const QByteArray &before = {},
+                           const QByteArray &after = {})
 {
     QFile original(pluginPath());
     if (!original.open(QIODevice::ReadOnly)) {
         return {};
     }
     auto source = original.readAll();
+    const QByteArray pointerCall = "    busOperation(\"pointer\", 0x80a0);";
+    if (source.count(pointerCall) != 1) {
+        return {};
+    }
+    source.replace(pointerCall, before + pointerCall + after);
+    if (!before.isEmpty()) {
+        source.replace("        stage = \"takeover\";", R"JS(
+        let rejected = false;
+        try {
+            busOperation("pointer", 0x80a0);
+        } catch (error) {
+            rejected = true;
+        }
+        if (!rejected) {
+            throw Error("Config stage accepted apply");
+        }
+        stage = "takeover";
+)JS");
+        source.replace("    busOperation(\"byte\", 0x01);", R"JS(
+    busOperation("byte", 0x01);
+    reject("pointer", 0x80a0);
+    reject("byte", 0x01);
+)JS");
+    }
     // Test-only entry points let us attack the internal gate without widening the installed API.
     source += "\nexport function TestOperation(op, value) { return busOperation(op, value); }\n";
     QFile copy(temp.filePath("guard-test.js"));
@@ -362,7 +402,7 @@ private slots:
         QTest::newRow("NUL followed by garbage")
             << QByteArray("LED-0116\0garbage", 16) << 2 << 0 << 0;
         QTest::newRow("zero LEDs") << QByteArray("AUMA0-E6K5-0107") << 0 << 0 << 1;
-        QTest::newRow("eleven LEDs") << QByteArray("AUMA0-E6K5-0107") << 11 << 0 << 1;
+        QTest::newRow("thirty-three LEDs") << QByteArray("AUMA0-E6K5-0107") << 33 << 0 << 1;
         QTest::newRow("invalid direct flag") << QByteArray("AUMA0-E6K5-0107") << 2 << 2 << 2;
     }
 
@@ -401,7 +441,8 @@ private slots:
             }
         }
         QTest::newRow("one LED") << QByteArray("AUMA0-E6K5-0107") << 1;
-        QTest::newRow("ten LEDs") << QByteArray("AUMA0-E6K5-0107") << 10;
+        QTest::newRow("nineteen LEDs") << QByteArray("AUMA0-E6K5-0107") << 19;
+        QTest::newRow("thirty-two LEDs") << QByteArray("AUMA0-E6K5-0107") << 32;
     }
 
     void initializeVariants()
@@ -413,6 +454,8 @@ private slots:
         QVERIFY2(session.start(), qPrintable(session.host.error()));
         auto expected = identificationLog();
         expected.append(selectRegister(0x8020));
+        expected.append({Byte, 0x01, 1, {}});
+        expected.append(selectRegister(0x80a0));
         expected.append({Byte, 0x01, 1, {}});
         QCOMPARE(session.bus->log, expected);
         QCOMPARE(session.host.metadata().size, QSize(count, 1));
@@ -526,7 +569,7 @@ private slots:
     void initializeBusFailure_data()
     {
         QTest::addColumn<int>("failAt");
-        for (int operation : {17, 18, 47, 48, 49, 50, 175, 176, 177, 178, 179, 180}) {
+        for (int operation : {17, 18, 47, 48, 49, 50, 175, 176, 177, 178, 179, 180, 181, 182}) {
             QTest::newRow(qPrintable(QString("NACK transaction %1").arg(operation))) << operation;
         }
     }
@@ -535,16 +578,23 @@ private slots:
     {
         QFETCH(int, failAt);
         Session session;
-        QVERIFY(session.load());
+        QTemporaryDir temp;
+        const auto path = instrumentedPlugin(temp);
+        QVERIFY(!path.isEmpty());
+        QVERIFY(session.load(path));
         QVERIFY(session.host.probeSmbus());
         session.bus->failAt = failAt;
         QVERIFY(!session.host.initialize());
         QVERIFY(session.host.failed());
         QCOMPARE(session.bus->log.size(), failAt);
         checkWriteAllowList(session.bus->log, 2);
+        const auto gate = module(session.host, path).property("TestOperation");
+        QVERIFY(gate.call({"pointer", 0x80a0}).isError());
+        QVERIFY(gate.call({"byte", 1}).isError());
+        QVERIFY(gate.call({"byte", 0xaa}).isError());
         session.host.shutdown(false);
-        QVERIFY(!module(session.host).property("Shutdown").call({false}).isError());
-        QVERIFY(!module(session.host).property("Render").call().isError());
+        QVERIFY(!module(session.host, path).property("Shutdown").call({false}).isError());
+        QVERIFY(!module(session.host, path).property("Render").call().isError());
         QCOMPARE(session.bus->log.size(), failAt);
     }
 
@@ -570,12 +620,13 @@ private slots:
         session.bus->log.clear();
         QVERIFY(session.host.shutdown(suspending));
         QCOMPARE(session.bus->log, (QList<Transaction>{
-            selectRegister(0x8020), {Byte, 1, direct, {}}}));
+            selectRegister(0x8020), {Byte, 1, direct, {}},
+            selectRegister(0x80a0), {Byte, 1, 1, {}}}));
         QCOMPARE(uchar(session.bus->registers[0x8020]), direct);
         QVERIFY(messages.last()[0].toString().contains("restoration written"));
         QVERIFY(!module(session.host).property("Shutdown").call({suspending}).isError());
         QVERIFY(!module(session.host).property("Render").call().isError());
-        QCOMPARE(session.bus->log.size(), 2);
+        QCOMPARE(session.bus->log.size(), 4);
     }
 
     void shutdownBusFailure_data()
@@ -583,6 +634,8 @@ private slots:
         QTest::addColumn<int>("failAt");
         QTest::newRow("pointer NACK") << 1;
         QTest::newRow("data NACK") << 2;
+        QTest::newRow("apply pointer NACK") << 3;
+        QTest::newRow("apply data NACK") << 4;
     }
 
     void shutdownBusFailure()
@@ -595,32 +648,42 @@ private slots:
         session.bus->failAt = session.bus->operations + failAt;
         QVERIFY(!session.host.shutdown(false));
         QCOMPARE(session.bus->log.size(), failAt);
-        QVERIFY(messages.last()[0].toString().contains("restoration not written"));
+        const auto diagnostic = messages.last()[0].toString();
+        if (failAt <= 2) {
+            QVERIFY(diagnostic.contains("restoration not written"));
+        } else {
+            QVERIFY(diagnostic.contains("exit apply failed"));
+            QVERIFY(diagnostic.contains("may stay on its last colors until the next power cycle"));
+            QCOMPARE(uchar(session.bus->registers[0x8020]), 0);
+        }
         QVERIFY(!module(session.host).property("Shutdown").call({false}).isError());
         QCOMPARE(session.bus->log.size(), failAt);
     }
 
     void randomizedSessionAllowList()
     {
-        Session session("AUMA0-E6K5-0008", 10);
+        Session session("AUMA0-E6K5-0008", 32);
         const auto before = session.bus->registers;
         QVERIFY(session.start());
         QRandomGenerator random(0x10438818);
-        QList<QRgb> colors(10, qRgb(0, 0, 0));
+        QList<QRgb> colors(32, qRgb(0, 0, 0));
         for (int frame = 0; frame < 2000; ++frame) {
             if (random.bounded(4) != 0) {
-                colors[random.bounded(10)] = qRgb(random.bounded(256), random.bounded(256),
+                colors[random.bounded(32)] = qRgb(random.bounded(256), random.bounded(256),
                                                    random.bounded(256));
             }
             QVERIFY2(session.host.renderFrame(colors), qPrintable(session.host.error()));
         }
         QVERIFY(session.host.shutdown(false));
-        checkWriteAllowList(session.bus->log, 10);
+        checkWriteAllowList(session.bus->log, 32);
         // Besides the explicitly authorized control flag and bank, every byte stays untouched.
         auto after = session.bus->registers;
-        after.replace(0x8100, 30, before.mid(0x8100, 30));
+        after.replace(0x8100, 96, before.mid(0x8100, 96));
+        after[0x80a0] = before[0x80a0];
         QCOMPARE(after, before);
         QVERIFY(session.bus->log.size() > 3000);
+        QCOMPARE(session.bus->log.count(selectRegister(0x80a0)), 2);
+        QCOMPARE(session.bus->log.count(Transaction{Byte, 0x01, 1, {}}), 3);
     }
 
     void gateRejectsUndocumentedOperations()
@@ -638,6 +701,7 @@ private slots:
             QCOMPARE(session.bus->log.size(), before);
         };
         reject("pointer", 0x1000);
+        reject("pointer", 0x80a0);
         reject("byte", 1);
         reject("read");
         QVERIFY(session.host.probeSmbus());
@@ -651,7 +715,7 @@ private slots:
             reject("pointer", address);
         }
         reject("read");
-        QVERIFY(!gate.call({"pointer", 0x8020}).isError());
+        reject("pointer", 0x8020);
         reject("byte", 2);
         reject("byte", 0xaa);
         auto *engine = session.host.findChild<QJSEngine *>();
@@ -664,27 +728,98 @@ private slots:
         QVERIFY(session.host.shutdown(false));
         reject("pointer", 0x8020);
         reject("pointer", 0x8100);
+        reject("pointer", 0x80a0);
     }
 
-    void tenLedRenderTiming()
+    void transitionGateIsOneShot()
     {
-        Session session("AUMA0-E6K5-0107", 10);
+        QTemporaryDir temp;
+        // Inject attacks at both legitimate apply sites, exercising the shipped gate verbatim.
+        const QByteArray before = R"JS(
+    const reject = (op, value) => {
+        let rejected = false;
+        try {
+            busOperation(op, value);
+        } catch (error) {
+            rejected = true;
+        }
+        if (!rejected) {
+            throw Error("Gate accepted forbidden apply operation");
+        }
+    };
+    for (const address of [0x8020, 0x8100, 0x8160, 0x1000, 0x1c00]) {
+        reject("pointer", address);
+    }
+    reject("read");
+    reject("signature", 0xa0);
+    reject("byte", 1);
+    reject("block", [1, 2, 3]);
+)JS";
+        const QByteArray after = R"JS(
+    reject("pointer", 0x80a0);
+    for (let value = 0; value <= 255; ++value) {
+        if (value !== 1) {
+            reject("byte", value);
+        }
+    }
+    for (const value of [-1, 256, 1.5, "1", true, null, undefined]) {
+        reject("byte", value);
+    }
+    reject("read");
+    reject("block", [1, 2, 3]);
+)JS";
+        const auto path = instrumentedPlugin(temp, before, after);
+        QVERIFY(!path.isEmpty());
+        Session session;
+        QVERIFY(session.load(path));
+        QVERIFY(session.host.probeSmbus());
+        QVERIFY2(session.host.initialize(), qPrintable(session.host.error()));
+        for (int frame = 0; frame < 125; ++frame) {
+            QVERIFY(session.host.renderFrame({qRgb(frame, 2, 3), qRgb(4, 5, frame)}));
+        }
+        QVERIFY2(session.host.shutdown(false), qPrintable(session.host.error()));
+        checkWriteAllowList(session.bus->log, 2);
+        QCOMPARE(session.bus->log.count(selectRegister(0x80a0)), 2);
+        QCOMPARE(session.bus->log.count(Transaction{Byte, 1, 1, {}}), 3);
+        const auto gate = module(session.host, path).property("TestOperation");
+        const auto operations = session.bus->log.size();
+        QVERIFY(gate.call({"pointer", 0x80a0}).isError());
+        QVERIFY(gate.call({"byte", 0xaa}).isError());
+        QCOMPARE(session.bus->log.size(), operations);
+    }
+
+    void renderTiming_data()
+    {
+        QTest::addColumn<int>("count");
+        QTest::newRow("owner's nineteen LEDs") << 19;
+        QTest::newRow("maximum thirty-two LEDs") << 32;
+    }
+
+    void renderTiming()
+    {
+        QFETCH(int, count);
+        Session session("AUMA0-E6K5-0107", count);
         QVERIFY(session.start());
         session.bus->log.clear();
         QElapsedTimer timer;
         timer.start();
-        QVERIFY(session.host.renderFrame(QList<QRgb>(10, qRgb(1, 2, 3))));
+        QVERIFY(session.host.renderFrame(QList<QRgb>(count, qRgb(1, 2, 3))));
         const auto elapsed = timer.nsecsElapsed();
-        QCOMPARE(session.bus->log.size(), 20);
-        // A generous scheduler allowance still excludes ten 30 ms DRAM waits or a watchdog-length call.
-        QVERIFY2(elapsed < 100000000, qPrintable(QString("Render took %1 ms").arg(elapsed / 1000000.0)));
-        QVERIFY(elapsed >= 9000000);
-        for (int led = 0; led < 10; ++led) {
+        QCOMPARE(session.bus->log, frameLog(QList<QRgb>(count, qRgb(1, 2, 3))));
+        QCOMPARE(session.bus->log[2 * (count - 1)], selectRegister(0x8100 + 3 * (count - 1)));
+        if (count == 32) {
+            QCOMPARE(session.bus->log[62], selectRegister(0x815d));
+        }
+        checkWriteAllowList(session.bus->log, count);
+        // Even with scheduling overhead, full frames leave at least 800 ms of the 1000 ms budget.
+        QVERIFY2(elapsed < 200000000, qPrintable(QString("Render took %1 ms").arg(elapsed / 1000000.0)));
+        QVERIFY(elapsed >= count * 900000);
+        for (int led = 0; led < count; ++led) {
             const auto delay = session.bus->log[2 * led + 1].nanoseconds
                 - session.bus->log[2 * led].nanoseconds;
             QVERIFY(delay >= 900000);
         }
-        qInfo() << "ASUS fake-bus 10-LED Render:" << elapsed / 1000000.0 << "ms";
+        qInfo() << "ASUS fake-bus" << count << "LED Render:" << elapsed / 1000000.0 << "ms";
         QVERIFY(session.host.shutdown(false));
     }
 };

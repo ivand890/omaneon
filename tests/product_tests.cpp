@@ -242,6 +242,101 @@ private slots:
         qunsetenv("OMANEON_EFFECT_PATH");
     }
 
+    void deviceCliParsing()
+    {
+        const auto show = Cli::parse({"device", "virtual:0", "--json"});
+        QCOMPARE(show.command, Cli::Command::Device);
+        QCOMPARE(show.device, QString("virtual:0"));
+        QVERIFY(show.json);
+        QVERIFY(show.assignments.isEmpty());
+        const auto edit = Cli::parse({"device", "--json", "virtual:", "ledCount=7", "enabled=false"});
+        QCOMPARE(edit.command, Cli::Command::Device);
+        QCOMPARE(edit.device, QString("virtual:"));
+        QCOMPARE(edit.assignments, (QStringList{"ledCount=7", "enabled=false"}));
+        for (const auto &args : QList<QStringList>{{"device"}, {"device", "--json"},
+                 {"device", "ledCount=7"}, {"device", "a", "b"}, {"device", "a", "--bogus"},
+                 {"device", "a", "--json", "--json"}}) {
+            const auto invalid = Cli::parse(args);
+            QCOMPARE(invalid.command, Cli::Command::Error);
+            QVERIFY(!invalid.error.isEmpty());
+        }
+    }
+
+    void deviceCliRoundTrip()
+    {
+        QTemporaryDir runtime("/tmp/omp.XXXXXX");
+        QTemporaryDir plugins;
+        QFile original(QFINDTESTDATA("../plugins/virtual.js"));
+        QVERIFY(original.open(QIODevice::ReadOnly));
+        auto source = original.readAll();
+        source.replace("    return [\n",
+            "    return [\n"
+            "        {property: 'tint', label: 'Tint', type: 'color', default: '#ffffff'},\n"
+            "        {property: 'mode', label: 'Mode', type: 'combobox', default: 'solid', "
+            "values: ['solid', 'wave']},\n");
+        write(plugins.filePath("virtual.js"), source);
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(25);
+        QTRY_COMPARE(client.devices().size(), 1);
+        QTRY_COMPARE(client.devices().first().toMap().value("state").toString(), QString("running"));
+        QJsonObject result;
+        QString failure;
+        const auto run = [&](const QStringList &arguments) {
+            bool done = false;
+            Cli::requestDevice(&client, Cli::parse(arguments),
+                [&](const QJsonObject &device, const QString &error) {
+                    result = device;
+                    failure = error;
+                    done = true;
+                });
+            QTRY_VERIFY(done);
+        };
+        run({"device", "virtual:"});
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+        QCOMPARE(result.value("id").toString(), QString("virtual:0"));
+        QCOMPARE(parameter(result, "ledCount"), QJsonValue(4));
+        const auto text = Cli::humanDevice(result);
+        QVERIFY(text.contains("Omaneon Virtual Strip"));
+        QVERIFY(text.contains("running"));
+        QVERIFY(text.contains("ledCount = 4 [1, 16] (step 1)"));
+        QVERIFY(text.contains("mode = solid [solid, wave]"));
+        run({"device", "virtual:0", "ledCount=7", "enabled=false", "tint=#aAbBcC", "mode=wave"});
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+        QCOMPARE(parameter(result, "ledCount"), QJsonValue(7));
+        QCOMPARE(parameter(result, "enabled"), QJsonValue(false));
+        QCOMPARE(parameter(result, "tint"), QJsonValue("#aAbBcC"));
+        QCOMPARE(parameter(result, "mode"), QJsonValue("wave"));
+        for (const auto &bad : {"ledCount=0", "ledCount=33", "ledCount=1.5", "ledCount=nan",
+                                "ledCount=true", "enabled=yes", "mode=unknown", "tint=accent",
+                                "tint=invalid", "unknown=1", "=1"}) {
+            run({"device", "virtual:0", "ledCount=9", bad});
+            QVERIFY2(!failure.isEmpty(), bad);
+            run({"device", "virtual:0", "--json"});
+            QVERIFY(failure.isEmpty());
+            // The valid assignment must not be sent if any later assignment fails validation.
+            QCOMPARE(parameter(result, "ledCount"), QJsonValue(7));
+        }
+        run({"device", "absent"});
+        QVERIFY(failure.contains("unknown or ambiguous"));
+        // Use a second enumerator endpoint with a distinct ID to exercise ambiguous prefixes.
+        const auto endpoints = VirtualEnumerator(2).endpoints();
+        enumerator.addEndpoint(endpoints.last());
+        QTRY_COMPARE(client.devices().size(), 2);
+        run({"device", "virtual:"});
+        QVERIFY(failure.contains("unknown or ambiguous"));
+        run({"device", "virtual:0"});
+        QVERIFY(failure.isEmpty());
+        QCOMPARE(result.value("id").toString(), QString("virtual:0"));
+        enumerator.removeEndpoint("virtual:0");
+        QTRY_COMPARE(client.devices().size(), 1);
+        run({"device", "virtual:0"});
+        QVERIFY(!failure.isEmpty());
+    }
+
     void layoutGeometry()
     {
         const QJsonObject device{{"size", QJsonArray{4, 2}},

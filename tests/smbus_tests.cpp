@@ -106,7 +106,7 @@ struct Tree {
 
     Tree()
     {
-        QDir().mkpath(sys + "/class/i2c-adapter");
+        QDir().mkpath(sys + "/bus/i2c/devices");
         QDir().mkpath(dev);
     }
 
@@ -124,7 +124,7 @@ struct Tree {
         }
         const QString path = parent + "/i2c-" + QString::number(number);
         return put(path + "/name", name)
-            && QFile::link(path, sys + "/class/i2c-adapter/i2c-" + QString::number(number));
+            && QFile::link(path, sys + "/bus/i2c/devices/i2c-" + QString::number(number));
     }
 
     SmbusEnumerator::BusFactory factory()
@@ -268,7 +268,7 @@ private slots:
         QVERIFY(tree.adapter("0000:00:1f.4", 0, "Chipset SMBus", "0x0c0500", "0x8086"));
         QVERIFY(tree.adapter("0000:02:00.0", 12, "Broken PCI"));
         QVERIFY(QFile::remove(tree.sys + "/devices/0000:02:00.0/subsystem_vendor"));
-        QVERIFY(put(tree.sys + "/class/i2c-adapter/i2c-20/name", "Orphan"));
+        QVERIFY(put(tree.sys + "/bus/i2c/devices/i2c-20/name", "Orphan"));
         SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
         const auto endpoints = enumerator.endpoints();
         QCOMPARE(endpoints.size(), 4);
@@ -289,7 +289,7 @@ private slots:
         QSignalSpy changed(&enumerator, &DeviceEnumerator::changed);
         enumerator.rescan();
         QCOMPARE(changed.size(), 0);
-        const QString root = tree.sys + "/class/i2c-adapter/";
+        const QString root = tree.sys + "/bus/i2c/devices/";
         QVERIFY(QFile::remove(root + "i2c-4"));
         QVERIFY(QFile::remove(root + "i2c-7"));
         QVERIFY(QFile::link(tree.sys + "/devices/0000:01:00.0/i2c-4", root + "i2c-7"));
@@ -301,6 +301,56 @@ private slots:
             QCOMPARE(ep.id(), ids.value(ep.name));
         }
         QCOMPARE(tree.opens.load(), 0);
+    }
+
+    void readableAuditLog()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(put(tree.sys + "/devices/0000:01:00.0/subsystem_device", "0x8818"));
+        QVERIFY(!plugin(tree, source("return false;"), "a.js").isEmpty());
+        QVERIFY(!plugin(tree, source(), "b.js").isEmpty());
+        const auto identity = QString("adapter \"NVIDIA i2c adapter 0 at 1:00.0\" pci 10de:2504 "
+                                      "subsystem 1043:8818 class 030000 address 0x67 plugin ");
+        QTest::ignoreMessage(QtInfoMsg, qPrintable("SMBus probe: " + identity + "a.js -> no match"));
+        QTest::ignoreMessage(QtInfoMsg, qPrintable("SMBus probe: " + identity + "b.js -> match"));
+        QTest::ignoreMessage(QtInfoMsg, qPrintable("SMBus device created: " + identity + "b.js"));
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+        manager.shutdown();
+    }
+
+    void kernelBusSymlinkLayout()
+    {
+        Tree tree;
+        // Linux i2c-core exposes bus symlinks to adapters under their PCI function, beside clients.
+        const QString pci = "pci0000:00/0000:00:01.0/0000:01:00.0";
+        QVERIFY(tree.adapter(pci, 17, "NVIDIA i2c adapter 1 at 1:00.0"));
+        QVERIFY(tree.adapter(pci, 18, "NVIDIA i2c adapter 2 at 1:00.0"));
+        const QString root = tree.sys + "/bus/i2c/devices/";
+        const QString adapter = tree.sys + "/devices/" + pci + "/i2c-17";
+        QVERIFY(put(adapter + "/17-0050/name", "Client, not an adapter"));
+        QVERIFY(QFile::link(adapter + "/17-0050", root + "17-0050"));
+        QVERIFY(QFileInfo(root + "i2c-17").isSymLink());
+        QVERIFY(QFileInfo(root + "17-0050").isSymLink());
+        QVERIFY(!QFileInfo::exists(tree.sys + "/class/i2c-adapter"));
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        const auto endpoints = enumerator.endpoints();
+        QCOMPARE(endpoints.size(), 2);
+        QStringList names;
+        for (const auto &endpoint : endpoints) {
+            names.append(endpoint.name);
+            QVERIFY(endpoint.path.startsWith("0000:01:00.0:"));
+            QCOMPARE(endpoint.adapter.value("pciDevice").toUInt(), 0x2504u);
+        }
+        names.sort();
+        QCOMPARE(names, (QStringList{"NVIDIA i2c adapter 1 at 1:00.0",
+                                     "NVIDIA i2c adapter 2 at 1:00.0"}));
+        QCOMPARE(tree.opens.load(), 0);
+        QVERIFY(tree.bus->transactions().isEmpty());
     }
 
     void nearestPciAndAmbiguousNamesDenied()
@@ -326,7 +376,7 @@ private slots:
         QCOMPARE(enumerator.endpoints().size(), 1);
         QTest::qWait(300);
         QCOMPARE(changed.size(), 1);
-        QVERIFY(QFile::remove(tree.sys + "/class/i2c-adapter/i2c-4"));
+        QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
         QTRY_COMPARE(changed.size(), 2);
         QVERIFY(enumerator.endpoints().isEmpty());
         QCOMPARE(tree.opens.load(), 0);
@@ -515,7 +565,7 @@ private slots:
         host.attachTransport(transport.get());
         QVERIFY(host.probeSmbus());
         QVERIFY(host.initialize());
-        QVERIFY(QFile::remove(tree.sys + "/class/i2c-adapter/i2c-4"));
+        QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
         enumerator.rescan();
         QVERIFY(!host.renderFrame({qRgb(1,2,3)}));
         host.shutdown(false);

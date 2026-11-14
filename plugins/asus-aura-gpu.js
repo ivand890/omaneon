@@ -21,6 +21,7 @@ let stage = "probe";
 let failed = false;
 let takenOver = false;
 let pointer = null;
+let applyPending = false;
 let count = 1;
 let countValidated = false;
 let originalDirect = null;
@@ -77,27 +78,35 @@ function configAddress(address) {
 }
 
 function colorAddress(address) {
-    return countValidated && inRange(count, 1, 10)
-        && inRange(address, 0x8100, 0x8100 + 3 * count - 3) && (address - 0x8100) % 3 === 0;
+    return countValidated && inRange(count, 1, 32)
+        && inRange(address, 0x8100, 0x8100 + 3 * count - 3)
+        && address + 2 < 0x8160 && (address - 0x8100) % 3 === 0;
 }
 
 function busOperation(operation, value, probeBus) {
     // Every bus access passes this stage/range gate, including pointer selection and cleanup.
     let allowed = false;
     if (!failed && stage !== "released") {
-        if (operation === "signature") {
+        if (applyPending) {
+            // Only the next pointer/data pair may apply the just-written direct flag.
+            allowed = (stage === "takeover" || stage === "restore")
+                && ((operation === "pointer" && pointer === null && value === 0x80a0)
+                    || (operation === "byte" && pointer === 0x80a0 && value === 0x01
+                        && value !== 0xaa));
+        } else if (operation === "signature") {
             allowed = stage === "probe" && inRange(value, 0xa0, 0xaf);
         } else if (operation === "pointer") {
             allowed = (stage === "identity" && identityAddress(value))
                 || (stage === "config" && configAddress(value))
-                || (stage === "owned" && (value === 0x8020 || colorAddress(value)));
+                || ((stage === "takeover" || stage === "restore") && value === 0x8020)
+                || (stage === "owned" && colorAddress(value));
         } else if (operation === "read") {
             allowed = (stage === "identity" && identityAddress(pointer))
                 || (stage === "config" && configAddress(pointer));
         } else if (operation === "byte") {
-            allowed = pointer === 0x8020 && (originalDirect === 0 || originalDirect === 1)
-                && ((stage === "config" && countValidated && value === 1)
-                    || (stage === "owned" && value === originalDirect));
+            allowed = pointer === 0x8020 && value !== 0xaa && (originalDirect === 0 || originalDirect === 1)
+                && countValidated && ((stage === "takeover" && value === 1)
+                    || (stage === "restore" && value === originalDirect));
         } else if (operation === "block") {
             allowed = stage === "owned" && colorAddress(pointer) && Array.isArray(value)
                 && value.length === 3 && value.every(byte => inRange(byte, 0, 255));
@@ -118,16 +127,22 @@ function busOperation(operation, value, probeBus) {
             return;
         }
         // Consume each pointer once: a failed transfer must never leave a reusable data target.
+        const target = pointer;
         pointer = null;
         if (operation === "read") {
             return device.smbus.readByteData(0x81);
         }
         if (operation === "byte") {
-            return device.smbus.writeByteData(0x01, value);
+            // Consume permission before I/O; a failed apply cannot be retried.
+            applyPending = false;
+            device.smbus.writeByteData(0x01, value);
+            applyPending = target === 0x8020;
+            return;
         }
         return device.smbus.writeBlockData(0x03, value);
     } catch (error) {
         failed = true;
+        applyPending = false;
         pointer = null;
         lastFrame = null;
         throw error;
@@ -173,6 +188,12 @@ const variants = [
     {name: "AUMA0-E6K5-1113", countOffset: 3}
 ];
 
+function applyDirect() {
+    // Hardware requires this transient latch only on entry and exit, never per frame or to flash.
+    busOperation("pointer", 0x80a0);
+    busOperation("byte", 0x01);
+}
+
 export function Initialize() {
     if (stage !== "identity" || failed) {
         throw new Error("Aura GPU initialization requires the complete ENE signature");
@@ -190,8 +211,8 @@ export function Initialize() {
         stage = "config";
         const configuration = readRegisters(0x1c00, 64);
         const nextCount = configuration[variant.countOffset];
-        if (!inRange(nextCount, 1, 10)) {
-            throw new Error("Aura GPU LED count must be 1..10");
+        if (!inRange(nextCount, 1, 32)) {
+            throw new Error("Aura GPU LED count must be 1..32");
         }
         count = nextCount;
         countValidated = true;
@@ -205,8 +226,10 @@ export function Initialize() {
         device.setLeds([], []);
         device.setSize(Size());
         device.setLeds(LedNames(), LedPositions());
+        stage = "takeover";
         busOperation("pointer", 0x8020);
         busOperation("byte", 1);
+        applyDirect();
         takenOver = true;
         stage = "owned";
     } catch (error) {
@@ -251,21 +274,28 @@ export function Shutdown(systemSuspending) {
     if (stage === "released") {
         return;
     }
+    let restored = false;
     try {
         if (takenOver && !failed && stage === "owned") {
-            // Whether restoring this flag alone resumes the card's own effect is unverified on hardware.
+            stage = "restore";
             busOperation("pointer", 0x8020);
             busOperation("byte", originalDirect);
+            restored = true;
+            applyDirect();
             device.log("Aura GPU shutdown: original 0x8020 restoration written");
         } else {
             device.log("Aura GPU shutdown: restoration not written (failed or no takeover)");
         }
     } catch (error) {
         failed = true;
-        device.log("Aura GPU shutdown: restoration not written (bus error)");
+        device.log(restored
+            ? "Aura GPU shutdown: exit apply failed; the card may stay on its last colors"
+                + " until the next power cycle"
+            : "Aura GPU shutdown: restoration not written (bus error)");
         throw error;
     } finally {
         stage = "released";
+        applyPending = false;
         pointer = null;
         lastFrame = null;
     }

@@ -19,9 +19,8 @@ plugins that make new hardware easy to add.
 
 - Nollie 8 v2: solid colors verified on hardware (2026-11-14).
 - MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`): solid colors verified on hardware (2026-11-14), onboard LEDs and JRAINBOW headers.
-- ASUS Aura GPU (NVIDIA, ENE at 0x67): not yet verified on hardware. Normal shutdown
-  writes the original direct-enable flag (0x8020) back; whether this alone resumes
-  the card's own effect is unverified. Failed sessions issue no restoration writes.
+- ASUS Aura GPU (NVIDIA, ENE at 0x67): verified on hardware (2026-11-14): ASUS RTX 3060,
+  firmware AUMA0-E6K5-0107, 19 LEDs.
 - Omaneon Virtual Strip: hardware-free testing.
 
 ## Build
@@ -43,6 +42,9 @@ omaneon status               # Human-readable status
 omaneon status --json        # Machine-readable status
 omaneon devices              # Device names, states and LED counts
 omaneon devices --json       # Full layouts and parameter values
+omaneon device virtual:0     # Device details, parameter values and ranges
+omaneon device virtual:0 --json
+omaneon device virtual:0 ledCount=7 enabled=false # Set typed device parameters
 omaneon color '#ff0000'      # Set the shared fill color (also accepts --json)
 omaneon color               # Read the fill color
 omaneon                      # Open the device and color window
@@ -60,6 +62,12 @@ directory followed by `/usr/share/omaneon/plugins`.
 The installed user unit follows the graphical session. CLI requests exit 0 when
 running, 3 when absent, and 1 on protocol or timeout errors. Invalid command
 arguments exit 2. The daemon refuses to run as root.
+
+`device` accepts an exact device ID or an unambiguous prefix, as `layout` does.
+Unknown or ambiguous IDs and invalid parameter values exit 1. Parameter assignments
+use the declared type: numbers, `true`/`false`, `#RRGGBB` colors or a listed combobox
+choice. All assignments are validated before updates are sent. Both reads and
+updates accept `--json` and return the device with its current parameter values.
 
 ## Device permissions
 

@@ -202,6 +202,43 @@ int effectCommand(QCoreApplication &app, const Cli::Options &options)
     return app.exec();
 }
 
+int deviceCommand(QCoreApplication &app, const Cli::Options &options)
+{
+    DaemonClient client(daemonSocketPath());
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &app, [&] {
+        QTextStream(stderr) << QObject::tr("Daemon connection timed out.") << Qt::endl;
+        app.exit(1);
+    });
+    QObject::connect(&client, &DaemonClient::connectionFailed, &app,
+        [&](bool unavailable, const QString &message) {
+            QTextStream(stderr) << message << Qt::endl;
+            app.exit(unavailable ? 3 : 1);
+        });
+    bool requested = false;
+    QObject::connect(&client, &DaemonClient::changed, &app, [&] {
+        if (!client.connected() || requested) {
+            return;
+        }
+        requested = true;
+        Cli::requestDevice(&client, options, [&](const QJsonObject &device, const QString &error) {
+            if (!error.isEmpty()) {
+                QTextStream(stderr) << error << Qt::endl;
+                app.exit(1);
+                return;
+            }
+            QTextStream(stdout) << (options.json
+                ? QString::fromUtf8(QJsonDocument(device).toJson(QJsonDocument::Compact))
+                : Cli::humanDevice(device)) << Qt::endl;
+            app.exit(0);
+        });
+    });
+    deadline.start(6000);
+    QTimer::singleShot(0, &client, &DaemonClient::connectToDaemon);
+    return app.exec();
+}
+
 int layoutCommand(QCoreApplication &app, const Cli::Options &options)
 {
     DaemonClient client(daemonSocketPath());
@@ -431,6 +468,8 @@ int main(int argc, char *argv[])
         });
     case Cli::Command::Devices:
         return devicesCommand(app, options);
+    case Cli::Command::Device:
+        return deviceCommand(app, options);
     case Cli::Command::Effects:
     case Cli::Command::Effect:
         return effectCommand(app, options);
@@ -440,6 +479,7 @@ int main(int argc, char *argv[])
         return colorCommand(app, options);
     case Cli::Command::Help:
         QTextStream(stdout) << QObject::tr("Usage: omaneon [daemon | status [--json] | devices [--json] | "
+                                          "device <device-id> [name=value ...] [--json] | "
                                           "theme [--json] | color [#rrggbb] [--json] | effects [--json] | "
                                           "effect [id] [name=value ...] [--json] | "
                                           "layout [reset] [device-id] [field=value ...] [--json] | "

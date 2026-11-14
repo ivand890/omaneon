@@ -31,8 +31,8 @@ SmbusEnumerator::SmbusEnumerator(const QString &sysRoot, const QString &devRoot,
 
 void SmbusEnumerator::rescan()
 {
-    const QString root = m_sysRoot + "/class/i2c-adapter";
-    for (const auto &path : {m_sysRoot, m_sysRoot + "/class", root}) {
+    const QString root = m_sysRoot + "/bus/i2c/devices";
+    for (const auto &path : {m_sysRoot, m_sysRoot + "/bus/i2c", root}) {
         if (QFileInfo(path).isDir() && !m_watcher.directories().contains(path)) {
             m_watcher.addPath(path);
         }
