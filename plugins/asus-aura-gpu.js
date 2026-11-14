@@ -27,7 +27,7 @@ let countValidated = false;
 let originalDirect = null;
 let lastFrame = null;
 let callsSinceFull = 0;
-let callsSincePass = 0;
+let cadenceCredit = 1;
 let stableCalls = 0;
 const candidate = [];
 const block = [0, 0, 0];
@@ -264,11 +264,12 @@ export function Render() {
         // The API supplies no clock: the daemon's 30 Render calls/s make 60 calls a 2-second keepalive.
         // Parameter changes apply here immediately, including while a newer candidate is pending.
         ++callsSinceFull;
-        ++callsSincePass;
-        const interval = Math.round(30 / updatesPerSecond);
-        if (lastFrame !== null && callsSincePass < interval) {
+        // Cap credit so idle content cannot bank a burst; tolerate floating point roundoff.
+        cadenceCredit = Math.min(1, cadenceCredit) + (lastFrame !== null ? updatesPerSecond / 30 : 0);
+        if (lastFrame !== null && cadenceCredit < 1 - 1e-9) {
             return;
         }
+        cadenceCredit = Math.max(0, cadenceCredit - 1);
         const full = lastFrame === null || callsSinceFull >= 60;
         if (lastFrame === null) {
             lastFrame = new Array(colors.length);
@@ -294,7 +295,6 @@ export function Render() {
                 }
             }
         }
-        callsSincePass = 0;
         if (full) {
             callsSinceFull = 0;
         }

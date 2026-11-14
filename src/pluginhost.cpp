@@ -225,8 +225,8 @@ bool PluginHost::layout(QJSValue size, QJSValue names, QJSValue positions, Plugi
         || !integer(size.property(0), 1, 65536) || !integer(size.property(1), 1, 65536)) {
         return fail(tr("Size must be [width, height], positive integers up to 65536"));
     }
-    if (!names.isArray() || names.property("length").toUInt() > 65536) {
-        return fail(tr("LedNames must be an array of at most 65536 strings"));
+    if (!names.isArray() || names.property("length").toUInt() > 8192) {
+        return fail(tr("LedNames must be an array of at most 8192 strings"));
     }
     if (!positions.isArray() || positions.property("length").toUInt() != names.property("length").toUInt()) {
         return fail(tr("LedNames/LedPositions length mismatch or LedPositions is not an array"));
@@ -236,8 +236,9 @@ bool PluginHost::layout(QJSValue size, QJSValue names, QJSValue positions, Plugi
     candidate.ledNames.clear();
     candidate.ledPositions.clear();
     for (uint i = 0; i < names.property("length").toUInt(); ++i) {
-        if (!names.property(i).isString() || names.property(i).toString().isEmpty()) {
-            return fail(tr("LedNames[%1] must be a nonempty string").arg(i));
+        if (!names.property(i).isString() || names.property(i).toString().isEmpty()
+            || names.property(i).toString().toUtf8().size() > 64) {
+            return fail(tr("LedNames[%1] must be a nonempty string of at most 64 UTF-8 bytes").arg(i));
         }
         QJSValue p = positions.property(i);
         if (!p.isArray() || p.property("length").toUInt() != 2

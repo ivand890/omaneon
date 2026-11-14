@@ -38,6 +38,7 @@ public:
     void setSleepNotifier(SleepNotifier *notifier);
 
 private:
+    friend class ProductTests;
     struct Result {
         QJsonValue value = QJsonObject{};
         QString code;

@@ -1,4 +1,5 @@
 #include "cli.h"
+#include "pluginhost.h"
 #include "daemon.h"
 #include "daemonclient.h"
 #include "settings.h"
@@ -67,6 +68,253 @@ private slots:
     void cleanup()
     {
         qputenv("OMANEON_CONFIG_DIR", m_previousConfig);
+    }
+
+    void paletteFormats()
+    {
+        QTemporaryDir directory;
+        const auto path = directory.filePath("colors.toml");
+        write(path, "");
+        const auto defaults = Theme::readPalette(path);
+        QCOMPARE(defaults.value("orange").toString(), QString("#ffaa55"));
+        QByteArray numbered;
+        for (int i = 0; i < 16; ++i) {
+            numbered += "color" + QByteArray::number(i) + " = \"#"
+                + QByteArray::number(i * 0x101010, 16).rightJustified(6, '0') + "\"\n";
+        }
+        write(path, numbered);
+        const auto ansi = Theme::readPalette(path);
+        QCOMPARE(ansi.value("red").toString(), QString("#101010"));
+        QCOMPARE(ansi.value("green").toString(), QString("#202020"));
+        QCOMPARE(ansi.value("yellow").toString(), QString("#303030"));
+        QCOMPARE(ansi.value("blue").toString(), QString("#404040"));
+        QCOMPARE(ansi.value("magenta").toString(), QString("#505050"));
+        QCOMPARE(ansi.value("cyan").toString(), QString("#606060"));
+        QCOMPARE(ansi.value("orange").toString(), QString("#202020"));
+        QCOMPARE(ansi.value("accent"), ansi.value("blue"));
+        QCOMPARE(ansi.value("background").toString(), QString("#000000"));
+        QCOMPARE(ansi.value("foreground").toString(), QString("#707070"));
+        const QByteArray named = "accent = '#abcdef'\nbackground = '#123456'\n"
+            "foreground = '#fedcba'\nred = '#100000'\nyellow = '#300000'\n"
+            "orange = '#aa5500'\ngreen = '#003300'\ncyan = '#003333'\n"
+            "blue = '#000033'\nmagenta = '#330033'\nbright_red = '#ff0000'\n";
+        write(path, named);
+        const auto native = Theme::readPalette(path);
+        QCOMPARE(native.value("orange").toString(), QString("#aa5500"));
+        QCOMPARE(native.value("red").toString(), QString("#100000"));
+        write(path, numbered + named);
+        QCOMPARE(Theme::readPalette(path), native);
+        write(path, numbered + "background = '#112233'\nforeground = '#ddeeff'\naccent = '#abcdef'\n");
+        const auto explicitAnsi = Theme::readPalette(path);
+        QCOMPARE(explicitAnsi.value("accent").toString(), QString("#abcdef"));
+        QCOMPARE(explicitAnsi.value("background").toString(), QString("#112233"));
+        QCOMPARE(explicitAnsi.value("foreground").toString(), QString("#ddeeff"));
+    }
+
+    void layoutLimits_data()
+    {
+        QTest::addColumn<int>("count");
+        QTest::addColumn<int>("nameBytes");
+        QTest::addColumn<bool>("accepted");
+        QTest::newRow("maximum") << 8192 << 64 << true;
+        QTest::newRow("too many LEDs") << 8193 << 64 << false;
+        QTest::newRow("name too long") << 1 << 65 << false;
+        QTest::newRow("multibyte name too long") << 1 << 66 << false;
+    }
+
+    void layoutLimits()
+    {
+        QFETCH(int, count);
+        QFETCH(int, nameBytes);
+        QFETCH(bool, accepted);
+        QTemporaryDir directory;
+        const auto name = nameBytes == 66 ? QString(33, QChar(0x00e9)) : QString(nameBytes, 'x');
+        write(directory.filePath("layout.js"), QString(
+            "export function Name() { return 'Layout'; }\n"
+            "export function Type() { return 'virtual'; }\n"
+            "export function Size() { return [%1,1]; }\n"
+            "export function LedNames() { return Array(%1).fill('%2'); }\n"
+            "export function LedPositions() { return Array.from({length:%1}, (_,i) => [i,0]); }\n"
+            "export function Initialize() {}\nexport function Render() {}\n"
+            "export function Shutdown() {}\n")
+            .arg(count).arg(name).toUtf8());
+        PluginHost host;
+        const bool loaded = host.load(directory.filePath("layout.js"));
+        QVERIFY2(loaded == accepted, qPrintable(host.error()));
+        if (!accepted) {
+            QVERIFY(host.error().contains(count > 8192 ? "8192" : "64 UTF-8 bytes"));
+        }
+    }
+
+    void maximumDeviceReplies()
+    {
+        QTemporaryDir runtime("/tmp/oml.XXXXXX");
+        QTemporaryDir plugins;
+        write(plugins.filePath("large.js"),
+            "export function Name() { return 'Large'; }\n"
+            "export function Type() { return 'virtual'; }\n"
+            "export function Size() { return [8192, 1]; }\n"
+            "export function LedNames() { return Array(8192).fill('\\u0001'.repeat(64)); }\n"
+            "export function LedPositions() { return Array.from({length:8192}, (_,i) => [i,0]); }\n"
+            "export function Initialize() {}\nexport function Render() {}\n"
+            "export function Shutdown() {}\n");
+        VirtualEnumerator enumerator(64);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        daemon.setFrameSource([](const QJsonObject &) { return QList<QRgb>(); });
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.connectToDaemon();
+        QTRY_VERIFY(client.connected());
+        auto list = [&] {
+            QJsonArray result;
+            bool done = false;
+            client.requestValue("devices.list", {}, [&](const QJsonValue &value, const QString &failure) {
+                error = failure;
+                result = value.toArray();
+                done = true;
+            });
+            QElapsedTimer timer;
+            timer.start();
+            while (!done && timer.elapsed() < 10000) {
+                QTest::qWait(1);
+            }
+            return result;
+        };
+        QJsonArray summaries;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            summaries = list();
+            return summaries.size() == 64 && std::all_of(summaries.begin(), summaries.end(),
+                [](const QJsonValue &v) { return v.toObject().value("ledCount").toInt() == 8192; });
+        })(), 30000);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        for (const auto &summary : summaries) {
+            QVERIFY(!summary.toObject().contains("leds"));
+        }
+        bool done = false;
+        QJsonObject device;
+        client.request("devices.get", {{"id", "virtual:0"}},
+            [&](const QJsonObject &value, const QString &failure) {
+                device = value;
+                error = failure;
+                done = true;
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(device.value("leds").toArray().size(), 8192);
+        QCOMPARE(device.value("ledCount").toInt(), 8192);
+        QVERIFY(QJsonDocument(device).toJson(QJsonDocument::Compact).size() > 1024 * 1024);
+    }
+
+    void interruptedRestore_data()
+    {
+        QTest::addColumn<QString>("outcome");
+        QTest::newRow("unplug") << QString("unplug");
+        QTest::newRow("shutdown") << QString("shutdown");
+        QTest::newRow("invalid") << QString("invalid");
+    }
+
+    void interruptedRestore()
+    {
+        QFETCH(QString, outcome);
+        QTemporaryDir runtime("/tmp/omr.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        const QJsonObject saved{{"ledCount", outcome == "invalid" ? 100 : 7}, {"enabled", false}};
+        {
+            Settings settings;
+            settings.setState({{"version", 1}, {"activeEffect", "solid"},
+                {"effects", QJsonObject{}}, {"devices", QJsonObject{{"virtual:0", saved}}}});
+        }
+        VirtualEnumerator enumerator(1);
+        auto daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                                QStringList{plugins.path()});
+        QString error;
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+        auto *manager = daemon->m_devices.get();
+        // The restore slot was connected first: interrupt synchronously after it queues values,
+        // before queued worker acknowledgments can be delivered to the manager.
+        bool interrupted = false;
+        connect(manager, &DeviceManager::changed, this, [&] {
+            if (interrupted || manager->devices().isEmpty()
+                || manager->devices().first().toObject().value("state") != "running") {
+                return;
+            }
+            interrupted = true;
+            if (outcome == "unplug") {
+                enumerator.removeEndpoint("virtual:0");
+            } else if (outcome == "shutdown") {
+                manager->shutdown();
+            }
+        });
+        QTRY_VERIFY(interrupted);
+        QTest::qWait(100);
+        daemon.reset();
+        Settings restored;
+        const auto values = restored.state().value("devices").toObject().value("virtual:0").toObject();
+        if (outcome == "invalid") {
+            QVERIFY(!values.contains("ledCount"));
+            QCOMPARE(values.value("enabled"), QJsonValue(false));
+        } else {
+            QCOMPARE(values, saved);
+        }
+    }
+
+    void rejectedSolidStartup_data()
+    {
+        QTest::addColumn<QString>("saved");
+        QTest::addColumn<bool>("syntaxError");
+        QTest::newRow("healthy saved gradient") << QString("gradient") << true;
+        QTest::newRow("rejected override") << QString("solid") << true;
+        QTest::newRow("missing saved effect") << QString("missing") << true;
+        QTest::newRow("validation rejection") << QString("solid") << false;
+    }
+
+    void rejectedSolidStartup()
+    {
+        QFETCH(QString, saved);
+        QFETCH(bool, syntaxError);
+        QTemporaryDir runtime("/tmp/ome.XXXXXX");
+        QTemporaryDir effects;
+        const auto previous = qgetenv("OMANEON_EFFECT_PATH");
+        struct RestorePath {
+            QByteArray value;
+            ~RestorePath() { qputenv("OMANEON_EFFECT_PATH", value); }
+        } restore{previous};
+        write(effects.filePath("solid.qml"), syntaxError
+            ? "import QtQuick\nItem { broken syntax }"
+            : "import QtQuick\nItem { readonly property string name: 'Bad'; "
+              "readonly property var parameters: [{property:'missing',type:'number',default:1}] }");
+        qputenv("OMANEON_EFFECT_PATH", effects.path().toUtf8());
+        {
+            Settings settings;
+            settings.setState({{"version", 1}, {"activeEffect", saved},
+                {"effects", QJsonObject{}}, {"devices", QJsonObject{}}});
+        }
+        VirtualEnumerator enumerator;
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QCOMPARE(call(socket, "effect.get").value("result").toObject().value("id").toString(),
+                 saved == "gradient" ? saved : QString("solid"));
+        int healthy = 0;
+        int rejected = 0;
+        for (const auto &entry : call(socket, "effects.list").value("result").toArray()) {
+            const auto effect = entry.toObject();
+            if (effect.value("id") == "solid") {
+                if (effect.value("error").toString().isEmpty()) {
+                    ++healthy;
+                } else {
+                    ++rejected;
+                }
+            }
+        }
+        QCOMPARE(healthy, 1);
+        QCOMPARE(rejected, 1);
+        QVERIFY(call(socket, "ping").contains("result"));
     }
 
     void outputMath()

@@ -114,8 +114,37 @@ void DaemonClient::refresh()
     request("status", {}, [](const QJsonObject &, const QString &) {});
     requestValue("devices.list", {}, [this](const QJsonValue &value, const QString &error) {
         if (error.isEmpty() && value.isArray()) {
+            const auto previous = m_devices;
             m_devices = value.toArray().toVariantList();
+            for (auto &entry : m_devices) {
+                auto device = entry.toMap();
+                QVariantList leds;
+                for (const auto &old : previous) {
+                    if (old.toMap().value("id") == device.value("id")) {
+                        leds = old.toMap().value("leds").toList();
+                        break;
+                    }
+                }
+                device.insert("leds", leds);
+                entry = device;
+            }
             emit changed();
+            for (const auto &entry : value.toArray()) {
+                const auto id = entry.toObject().value("id").toString();
+                request("devices.get", {{"id", id}},
+                    [this, id](const QJsonObject &device, const QString &failure) {
+                        if (!failure.isEmpty()) {
+                            return;
+                        }
+                        for (auto &entry : m_devices) {
+                            if (entry.toMap().value("id").toString() == id) {
+                                entry = device.toVariantMap();
+                                emit changed();
+                                break;
+                            }
+                        }
+                    });
+            }
         }
     });
     request("color.get", {}, [this](const QJsonObject &value, const QString &error) {
@@ -181,11 +210,12 @@ void DaemonClient::failAll(const QString &message)
 
 void DaemonClient::readReplies()
 {
+    constexpr qsizetype MaxReplyLine = 4 * 1024 * 1024;
     m_buffer += m_socket.readAll();
     while (!m_buffer.isEmpty()) {
         const qsizetype newline = m_buffer.indexOf('\n');
-        if (newline > Daemon::MaxLine || (newline < 0 && m_buffer.size() > Daemon::MaxLine)) {
-            failAll(tr("Daemon response exceeds 1 MiB."));
+        if (newline > MaxReplyLine || (newline < 0 && m_buffer.size() > MaxReplyLine)) {
+            failAll(tr("Daemon response exceeds 4 MiB."));
             m_socket.abort();
             return;
         }

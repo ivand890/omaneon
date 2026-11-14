@@ -40,6 +40,7 @@ let hasSent = false;
 let offsets = [];
 let stableCalls = 0;
 let callsSinceSend = 0;
+let cadenceCredit = 1;
 
 export function Size() {
     return [Math.max(...counts), counts.filter(count => count > 0).length];
@@ -275,10 +276,12 @@ export function Render() {
         // The API supplies no clock: the daemon's 30 Render calls/s make 60 calls a 2-second keepalive.
         // Parameter changes apply here immediately, including while a newer candidate is pending.
         ++callsSinceSend;
-        const interval = Math.round(30 / updatesPerSecond);
-        if (hasSent && callsSinceSend < interval) {
+        // Cap credit so idle content cannot bank a burst; tolerate floating point roundoff.
+        cadenceCredit = Math.min(1, cadenceCredit) + (hasSent ? updatesPerSecond / 30 : 0);
+        if (hasSent && cadenceCredit < 1 - 1e-9) {
             return;
         }
+        cadenceCredit = Math.max(0, cadenceCredit - 1);
         let different = false;
         let perceptible = false;
         let black = true;
@@ -295,8 +298,7 @@ export function Render() {
             black = black && value === 0;
         }
         if (!hasSent || callsSinceSend >= 60
-            || (callsSinceSend >= interval
-                && (perceptible || (different && (black || stableCalls >= 15))))) {
+            || perceptible || (different && (black || stableCalls >= 15))) {
             sendFeature(candidate);
             lastFrame.set(candidate);
             hasSent = true;

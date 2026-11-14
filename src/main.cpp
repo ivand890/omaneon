@@ -108,7 +108,7 @@ int devicesCommand(QCoreApplication &app, const Cli::Options &options)
         for (const auto &item : value.toArray()) {
             const auto device = item.toObject();
             out << device.value("id").toString() << '\t' << device.value("name").toString() << '\t'
-                << device.value("state").toString() << '\t' << device.value("leds").toArray().size()
+                << device.value("state").toString() << '\t' << device.value("ledCount").toInt()
                 << '\t' << device.value("error").toString() << Qt::endl;
         }
     });

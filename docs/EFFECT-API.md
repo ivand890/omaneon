@@ -18,7 +18,11 @@ Declared host inputs are `time` (real seconds), `accent`, `background`, and
 `foreground` (colors), and `palette` (a var array of colors; on Qt 6.12 declare it as
 `override property var palette: []` to override Item’s UI palette). Palette order is
 **red, yellow, orange, green, cyan, blue, magenta**. Missing or malformed theme
-entries use per-key defaults. The host updates these inputs on the running root
+entries use per-key defaults. Both named and ANSI-numbered Omarchy theme files
+are supported. Named keys take precedence. Otherwise color1 maps to red, color2
+to green, color3 to yellow, color4 to blue, color5 to magenta and color6 to cyan.
+Absent orange is the RGB midpoint of red and yellow. Accent falls back to color4;
+background and foreground fall back to color0 and color7. Empty files keep defaults. The host updates these inputs on the running root
 when the theme changes, without reloading the effect. Derive all motion from
 `time`; do not use animations or timers. The same time, palette and parameters
 must produce the same image.
@@ -59,9 +63,11 @@ Item {
 
 Discovery uses `OMANEON_EFFECT_PATH` (colon-separated, including an empty override)
 when set; otherwise `~/.config/omaneon/effects`, then `/usr/share/omaneon/effects`.
-The first file with an ID wins, even if broken. Discovery reports broken files
+The first healthy file with an ID wins. Rejected overrides do not shadow bundled effects. Discovery reports broken files
 with their errors; they cannot be activated. The daemon also includes an embedded
-solid fallback so source builds can start without installing system effects.
+solid fallback so source builds can start without installing system effects. Startup
+restores a healthy saved selection independently; otherwise it uses bundled solid,
+then a minimal solid compiled separately into the binary if discovery has no usable solid.
 
 Each candidate has a separate QML engine without daemon or UI context properties.
 Local components are created synchronously when ready; incomplete asynchronous
