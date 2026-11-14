@@ -1,0 +1,24 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Build",
+      "command": "bin/build",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
+      "name": "Tests",
+      "command": "bin/test",
+      "icon": "test",
+      "runOnWorktreeCreate": false
+    },
+    {
+      "name": "Run",
+      "command": "bin/build && build/omaneon",
+      "icon": "play",
+      "runOnWorktreeCreate": false
+    }
+  ]
+}

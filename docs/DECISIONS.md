@@ -1,0 +1,33 @@
+# Decisions
+
+Settled with the owner on 2026-11-13. Change one only by asking the owner.
+
+| # | Topic | Decision |
+|---|---|---|
+| 1 | Kind of project | A new app for Omarchy. SignalRGB is the functional reference for feature parity; none of its code, plugins, effects or assets are copied. |
+| 2 | Stack | C++17 and Qt Quick, built with qmake6, following the Omarchy app conventions. |
+| 3 | Process model | A daemon (systemd user service) renders effects and drives devices; the Qt Quick window is only an interface and can be closed. |
+| 4 | Hardware access | Omaneon's own device plugins only. No OpenRGB dependency. |
+| 5 | Device plugins | JavaScript, with an API shaped like SignalRGB's (`Name()`, `VendorId()`, `ProductId()`, `Size()`, `ControllableParameters()`, ...). Omaneon loads only plugins written for it; it does not load plugins from a SignalRGB installation. |
+| 6 | Effects | Native QML/shader effects in the MVP. An HTML/canvas effect runtime comes in a second phase. |
+| 7 | MVP scope | Effects engine, layout editor, plugin system, Omarchy theme sync. Audio-reactive effects and screen ambilight come later. |
+| 8 | MVP devices | Nollie 8 v2 (USB, 8 channels), MSI Mystic Light motherboard (USB `1462:7d30`), ASUS Aura GPU (SMBus). Aula F75 (`258a:010c`), Logitech G502 HERO and G733 come later. |
+| 9 | License | MIT. |
+| 10 | Language | Interface, docs, code and commits in English. |
+| 11 | Repository | Private on GitHub until an MVP exists and the licensing review is done, then public. |
+| 12 | Name | `omaneon`: binary, package, `.desktop` file, icon and Wayland app id. |
+
+## Working assumptions
+
+Chosen by the architect, not yet confirmed by the owner. Raise them before
+building on them.
+
+- One binary. `omaneon daemon` runs the service, `omaneon` opens the window,
+  and other subcommands (`omaneon status`, `omaneon effect set ...`) drive the
+  daemon without a display, each with `--json`.
+- The window talks to the daemon over a local socket in `$XDG_RUNTIME_DIR`.
+- Plugins run in `QJSEngine`, one engine per device, off the render thread.
+- Device access is through `hidraw`, `libusb` and `i2c-dev`, granted by udev
+  rules shipped in the package. The daemon never runs as root.
+- SMBus writes go only to addresses a plugin has positively identified. A
+  wrong write on that bus can affect other components.

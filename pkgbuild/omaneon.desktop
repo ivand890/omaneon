@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Omaneon
+Comment=RGB lighting engine for Omarchy
+Exec=omaneon
+Icon=omaneon
+Terminal=false
+Categories=Utility;
+StartupWMClass=omaneon
