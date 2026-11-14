@@ -46,6 +46,10 @@ public:
     void setPreviewEnabled(bool enabled);
     Q_INVOKABLE void setPlacement(const QString &id, const QVariantMap &placement, bool commit = true);
     Q_INVOKABLE void resetPlacement(const QString &id = {});
+    Q_INVOKABLE void undoLayout();
+    Q_INVOKABLE void redoLayout();
+    bool canUndoLayout() const { return !m_undo.isEmpty(); }
+    bool canRedoLayout() const { return !m_redo.isEmpty(); }
     Q_INVOKABLE void beginLayoutDrag();
     Q_INVOKABLE void endLayoutDrag();
     Q_INVOKABLE void cancelLayoutDrag();
@@ -75,6 +79,11 @@ private:
     void readReplies();
     void applyQueued();
     void sendPlacements();
+    struct LayoutEdit { QVariantMap before; QVariantMap after; };
+    void rememberLayout(const QVariantMap &before);
+    void restoreLayout(const QVariantMap &state);
+    QList<LayoutEdit> m_undo, m_redo;
+    bool m_replaying = false;
     QString m_startError;
     QProcess m_startProcess;
     QString m_startBinary = "systemctl";

@@ -334,16 +334,26 @@ void DaemonClient::setPlacement(const QString &id, const QVariantMap &placement,
     QString error;
     auto object = QJsonObject::fromVariantMap(placement);
     object.remove("automatic");
+    object.remove("name");
+    object.remove("connected");
     if (!Layout::fromJson({{id, object}}, &candidate, &error)) {
         m_error = error;
         emit changed();
         return;
     }
     object = Layout::json(candidate.placements.value(id));
-    auto local = object.toVariantMap();
+    const auto before = m_layout;
+    auto local = m_layout.value(id).toMap();
+    const auto fields = object.toVariantMap();
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        local.insert(it.key(), it.value());
+    }
     local.insert("automatic", false);
     m_layout.insert(id, local);
     m_layoutEdits.insert(id, object);
+    if (!m_dragging && !m_replaying) {
+        rememberLayout(before);
+    }
     ++m_layoutRevision;
     emit changed();
     if (commit) {
@@ -397,14 +407,93 @@ void DaemonClient::cancelLayoutDrag()
 
 void DaemonClient::endLayoutDrag()
 {
+    if (!m_dragging) {
+        return;
+    }
+    rememberLayout(m_dragOrigin);
     sendPlacements();
     m_dragging = false;
     m_dragOrigin.clear();
 }
 
+void DaemonClient::rememberLayout(const QVariantMap &before)
+{
+    LayoutEdit edit;
+    // Store only edited devices so undo cannot revert unrelated hotplug or polling state.
+    for (auto it = before.begin(); it != before.end(); ++it) {
+        if (it.value() != m_layout.value(it.key())) {
+            edit.before.insert(it.key(), it.value());
+            edit.after.insert(it.key(), m_layout.value(it.key()));
+        }
+    }
+    if (edit.before.isEmpty()) {
+        return;
+    }
+    m_undo.append(edit);
+    if (m_undo.size() > 100) {
+        m_undo.removeFirst();
+    }
+    m_redo.clear();
+}
+
+void DaemonClient::restoreLayout(const QVariantMap &state)
+{
+    m_replaying = true;
+    for (auto it = state.begin(); it != state.end(); ++it) {
+        if (it.value().toMap().value("automatic").toBool()) {
+            resetPlacement(it.key());
+        } else {
+            setPlacement(it.key(), it.value().toMap());
+        }
+    }
+    m_replaying = false;
+}
+
+void DaemonClient::undoLayout()
+{
+    if (m_dragging || m_undo.isEmpty()) {
+        return;
+    }
+    const auto edit = m_undo.takeLast();
+    restoreLayout(edit.before);
+    m_redo.append(edit);
+}
+
+void DaemonClient::redoLayout()
+{
+    if (m_dragging || m_redo.isEmpty()) {
+        return;
+    }
+    const auto edit = m_redo.takeLast();
+    restoreLayout(edit.after);
+    m_undo.append(edit);
+}
+
 void DaemonClient::resetPlacement(const QString &id)
 {
+    if (m_dragging) {
+        cancelLayoutDrag();
+    }
     sendPlacements();
+    const auto before = m_layout;
+    Layout automatic;
+    const auto devices = QJsonArray::fromVariantList(m_devices);
+    for (auto it = m_layout.begin(); it != m_layout.end(); ++it) {
+        if (!id.isEmpty() && it.key() != id) {
+            continue;
+        }
+        auto entry = it.value().toMap();
+        const auto fields = Layout::json(entry.value("connected", true).toBool()
+            ? automatic.placement(it.key(), devices) : Placement{}).toVariantMap();
+        for (auto field = fields.begin(); field != fields.end(); ++field) {
+            entry.insert(field.key(), field.value());
+        }
+        entry.insert("automatic", entry.value("connected", true).toBool());
+        it.value() = entry;
+    }
+    if (!m_replaying) {
+        rememberLayout(before);
+    }
     ++m_layoutRevision;
     ++m_layoutPending;
     request("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}},
@@ -414,6 +503,7 @@ void DaemonClient::resetPlacement(const QString &id)
             refresh();
             emit changed();
         });
+    emit changed();
 }
 
 void DaemonClient::setStartCommand(const QString &binary, const QStringList &arguments)

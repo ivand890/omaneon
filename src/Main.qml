@@ -52,6 +52,14 @@ ApplicationWindow {
         sequence: "Q"
         onActivated: Qt.quit()
     }
+    Shortcut {
+        sequence: "Ctrl+Z"
+        onActivated: daemonClient.undoLayout()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+Z"
+        onActivated: daemonClient.redoLayout()
+    }
     Item {
         anchors.fill: parent
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
@@ -212,6 +220,12 @@ ApplicationWindow {
                                     const control = (event.modifiers & Qt.ControlModifier) !== 0
                                     if (control && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
                                         editor.nextItemInFocusChain(!shift).forceActiveFocus(Qt.TabFocusReason)
+                                        event.accepted = true
+                                        return
+                                    }
+                                    if (control && event.key === Qt.Key_Z) {
+                                        if (shift) daemonClient.redoLayout()
+                                        else daemonClient.undoLayout()
                                         event.accepted = true
                                         return
                                     }
@@ -449,7 +463,7 @@ ApplicationWindow {
         Rectangle {
             anchors.centerIn: parent
             width: Math.min(510, parent.width - 24)
-            height: 370
+            height: 400
             radius: theme.radius
             color: "#242428"
             border.color: theme.accent
@@ -462,6 +476,7 @@ ApplicationWindow {
                     + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
                     + "W / H — Shrink width / height (Shift: grow)\n"
                     + "0 — Reset; Escape — Deselect\n"
+                    + "Ctrl+Z — Undo; Ctrl+Shift+Z — Redo\n"
                     + "Drag handles — Resize / rotate\n"
                     + "Alt — Disable snapping; Shift — Lock aspect ratio\n"
                     + "? — Show shortcuts; Q — Quit")
