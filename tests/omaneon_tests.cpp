@@ -271,6 +271,8 @@ int runPluginTests(int argc, char **argv);
 int runDeviceTests(int argc, char **argv);
 int runHidrawTests(int argc, char **argv);
 
+int runNollieTests(int argc, char **argv);
+
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
@@ -278,6 +280,7 @@ int main(int argc, char **argv)
     int result = QTest::qExec(&tests, argc, argv);
     result |= runPluginTests(argc, argv);
     result |= runDeviceTests(argc, argv);
-    return result | runHidrawTests(argc, argv);
+    result |= runHidrawTests(argc, argv);
+    return result | runNollieTests(argc, argv);
 }
 #include "omaneon_tests.moc"

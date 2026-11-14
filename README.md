@@ -4,8 +4,8 @@ RGB lighting engine for [Omarchy](https://omarchy.org): one effect painted
 across every device you own, a layout editor to place them, and device
 plugins that make new hardware easy to add.
 
-> Status: daemon, plugin workers and Linux hidraw access implemented. Real device plugins come next. See
-> [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: daemon, plugin workers, Linux hidraw access and the Nollie 8 v2 plugin
+> implemented; hardware check pending. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What it will do
 
@@ -14,6 +14,11 @@ plugins that make new hardware easy to add.
 - Drive hardware through device plugins written in JavaScript.
 - Follow the Omarchy theme live.
 - Keep the lights running from a user service, with the window closed.
+
+## Supported devices
+
+- Nollie 8 v2: solid colors verified on hardware (2026-11-14).
+- Omaneon Virtual Strip: hardware-free testing.
 
 ## Build
 
@@ -40,7 +45,8 @@ omaneon                      # Open the device and color window
 systemctl --user enable --now omaneon.service
 ```
 
-For a hardware-free demo from the source tree, start the daemon with
+To add two virtual devices alongside matching attached hardware from the source tree,
+start the daemon with
 `OMANEON_VIRTUAL_DEVICES=2 OMANEON_PLUGIN_PATH=$PWD/plugins build/omaneon daemon`.
 The frame loop fills virtual LEDs at 30 fps. It starts with the Omarchy accent
 (or white when unavailable); color changes last until the daemon restarts.
@@ -62,8 +68,7 @@ sudo install -Dm644 pkgbuild/60-omaneon.rules /usr/lib/udev/rules.d/60-omaneon.r
 ```
 
 Reboot, then reconnect the device so the rules take effect. Currently the file
-covers Nollie 8 v2 in preparation for its plugin; no real HID plugin is bundled
-and the daemon opens only endpoints accepted by a matching plugin.
+covers Nollie 8 v2; the daemon opens only endpoints accepted by a matching plugin.
 
 ## Shortcuts
 

@@ -7,8 +7,9 @@
 2. **Plugin host (done).** JS API and host, virtual transport/plugin, discovery,
    per-device workers, control methods, Linux hidraw with hotplug and udev rules.
    Libusb and i2c-dev transports are added by the first milestone needing them;
-   i2c-dev arrives with the ASUS Aura GPU plugin. No real HID plugin is bundled yet.
-3. **Nollie 8 v2 plugin.** First real hardware.
+   i2c-dev arrives with the ASUS Aura GPU plugin.
+3. **Nollie 8 v2 plugin (done).** First real device plugin; solid colors verified on the
+   owner's controller.
 4. **Effect engine.** Offscreen canvas, sampler, three native effects (solid,
    gradient, rainbow wave).
 5. **Layout editor.** Place, move, rotate and resize devices in the window.

@@ -302,7 +302,14 @@ export function Validate(e) {
         QJsonArray devices;
         QTRY_VERIFY((devices = request(socket, "devices.list").value("result").toArray()).size() == 1
                     && devices.first().toObject().value("state") == "running");
-        QCOMPARE(request(socket, "plugins.list").value("result").toArray().size(), 1);
+        const auto plugins = request(socket, "plugins.list").value("result").toArray();
+        QCOMPARE(plugins.size(), 2);
+        QSet<QString> pluginFiles;
+        for (const auto &plugin : plugins) {
+            QCOMPARE(plugin.toObject().value("state").toString(), QString("loaded"));
+            pluginFiles.insert(plugin.toObject().value("path").toString().section('/', -1));
+        }
+        QCOMPARE(pluginFiles, QSet<QString>({"nollie8.js", "virtual.js"}));
         const auto initial = request(socket, "color.get").value("result").toObject().value("color");
         QVERIFY(QRegularExpression("^#[0-9a-f]{6}$").match(initial.toString()).hasMatch());
         QCOMPARE(request(socket, "color.set", QJsonObject{{"color", "#FF0000"}})
