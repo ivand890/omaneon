@@ -345,6 +345,7 @@ export function Validate(e) {
         const auto status = request(socket, "status").value("result").toObject();
         QCOMPARE(status.value("devices").toInt(), 1);
         QCOMPARE(status.value("fps").toInt(), 30);
+        QVERIFY(status.value("measuredFps").isDouble());
         DaemonClient client(dir.filePath("daemon.sock"));
         client.startMonitoring(25);
         QTRY_COMPARE(client.devices().size(), 1);

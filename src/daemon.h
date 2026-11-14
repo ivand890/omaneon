@@ -6,6 +6,7 @@
 #include "settings.h"
 #include "outputcorrection.h"
 #include "theme.h"
+#include "framerate.h"
 #include "sleepnotifier.h"
 #include "conflictdetector.h"
 #include <QSet>
@@ -25,7 +26,6 @@ class Daemon : public QObject
     Q_OBJECT
 public:
     static constexpr qsizetype MaxLine = 1024 * 1024;
-    static constexpr int FramesPerSecond = 30;
     using FrameSource = std::function<QList<QRgb>(const QJsonObject &device)>;
     explicit Daemon(const QString &socketPath, QObject *parent = nullptr);
     // Injected enumerators must outlive the daemon. Tests never need device nodes.
@@ -73,6 +73,8 @@ private:
     std::unique_ptr<DeviceManager> m_devices;
     QHash<QString, Handler> m_methods;
     QTimer m_frames;
+    int m_targetFps = 30;
+    FrameRate m_frameRate;
     QColor m_color;
     EffectRenderer m_renderer;
     double m_renderMs = 0;

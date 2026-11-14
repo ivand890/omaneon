@@ -120,3 +120,10 @@ effect and reading back the canvas, excluding sampling and device I/O. It uses a
 30-frame exponentially weighted average after startup. The CLI and canvas info
 line show this cost; process CPU remains the budget measurement because rendering
 can also involve worker threads.
+
+The host targets 30 fps by default. Set integer `fps` (1–60) in `config.json`
+and restart the daemon to change it. `status.fps` reports the target and
+`status.measuredFps` reports completed frames per second over a two-second
+monotonic sliding window. Frame-rate measurement does not affect effect time.
+LED colors average pixel centers in a rotated, placed device grid-cell footprint;
+clipped or tiny footprints always sample at least one canvas pixel.

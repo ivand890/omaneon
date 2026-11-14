@@ -40,6 +40,7 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
                QObject *parent)
     : QObject(parent), m_path(socketPath)
 {
+    m_targetFps = HostConfig::framesPerSecond(HostConfig::directory());
     if (!enumerator) {
         bool valid = false;
         const int count = qEnvironmentVariableIntValue("OMANEON_VIRTUAL_DEVICES", &valid);
@@ -196,8 +197,9 @@ bool Daemon::start(QString *error)
     }
     m_canvas = m_renderer.render(0);
     m_uptime.start();
+    m_frameRate.reset(0);
     m_devices->start();
-    m_frames.start(1000 / FramesPerSecond);
+    m_frames.start((1000 + m_targetFps - 1) / m_targetFps);
     return true;
 }
 
@@ -211,8 +213,6 @@ void Daemon::renderFrame()
     if (m_sleeping) {
         return;
     }
-    QElapsedTimer elapsed;
-    elapsed.start();
     const auto devices = m_devices->devices();
     QElapsedTimer renderTimer;
     renderTimer.start();
@@ -242,8 +242,12 @@ void Daemon::renderFrame()
         }
     }
     // Schedule the next future deadline; missed frames never accumulate in the event queue.
-    const int interval = 1000 / FramesPerSecond;
-    m_frames.start(interval - int(elapsed.elapsed() % interval));
+    if (!image.isNull() || m_frameSource) {
+        m_frameRate.record(m_uptime.elapsed());
+    }
+    const qint64 now = m_uptime.nsecsElapsed();
+    const qint64 next = (now * m_targetFps / 1000000000 + 1) * 1000000000 / m_targetFps;
+    m_frames.start(int((next - now + 999999) / 1000000));
 }
 
 void Daemon::registerMethods()
@@ -384,7 +388,8 @@ void Daemon::registerMethods()
         reply({QJsonObject{{"conflicts", m_conflicts.conflicts()}, {"version", Cli::Version}, {"protocol", 1},
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
-                           {"devices", m_devices->devices().size()}, {"fps", FramesPerSecond},
+                           {"devices", m_devices->devices().size()}, {"fps", m_targetFps},
+                           {"measuredFps", m_frameRate.measured(m_uptime.elapsed())},
                            {"theme", m_theme.name()}, {"effect", m_renderer.id()},
                            {"renderBackend", m_renderer.backend()}, {"renderMs", m_renderMs}}, {}, {}});
     });

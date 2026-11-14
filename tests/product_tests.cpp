@@ -5,6 +5,7 @@
 #include "settings.h"
 #include "layouteditor.h"
 #include "sampler.h"
+#include "samplingreference.h"
 #include <random>
 #include <cmath>
 #include "theme.h"
@@ -916,9 +917,7 @@ private slots:
             const auto colors = Sampler::sample(image, device, random);
             int index = 0;
             for (const auto &led : device.value("leds").toArray()) {
-                const auto point = Layout::ledPoint(device, led.toObject(), random);
-                QCOMPARE(colors[index++], image.pixel(qMin(319, int(point.x() * 320)),
-                                                      qMin(199, int(point.y() * 200))));
+                QCOMPARE(colors[index++], referenceSample(image, device, led.toObject(), random));
             }
         }
     }

@@ -27,7 +27,7 @@ workers, Linux hidraw access and the effect engine core are implemented
 
 1. The effect renderer draws the active effect to an offscreen RGBA canvas at
    a fixed rate.
-2. The sampler reads the canvas at each LED's position, taken from the layout.
+2. The sampler averages canvas pixels in each LED's footprint, taken from the layout.
 3. OutputCorrection transforms sampled colors with global or per-device settings.
 4. The device manager hands each device its corrected colors.
 5. The plugin for that device turns colors into packets and writes them.
@@ -38,7 +38,9 @@ operation. The isolated effect engine receives explicit time and declared theme
 inputs, without daemon objects. Candidate loads are transactional. See
 [EFFECT-API.md](EFFECT-API.md) for discovery and parameter contracts.
 
-At 30 fps, the main thread renders one canvas, then samples every running device.
+At the configured frame rate (default 30 fps, `config.json` key `fps`, integer 1–60),
+the main thread renders one canvas, then samples every running device. Changes apply
+on daemon restart; invalid values log a warning and fall back to 30.
 A single-shot timer schedules the next future deadline after rendering: overrun
 frames are skipped. Device workers independently replace pending frames in their
 existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
@@ -80,10 +82,13 @@ Layout is a value class with validated JSON serialization and independent layout
 ID maps to normalized x, y, width, height and a rotation in degrees about its
 center. Unplaced devices receive full-width horizontal bands in sorted device-ID
 order. Sampler maps each LED cell center into its placement, rotates in normalized
-canvas coordinates, clamps, and reads the nearest pixel. Its single-point kernel
-can later support area averaging. The window uses the same Layout geometry for polygons, hit tests, LED points,
+canvas coordinates, and clamps the center. Each footprint is one device grid cell,
+scaled and rotated by the placement. Pixel centers inside that rectangle contribute
+equally to the RGB average (integer division); row prefix sums keep sampling cheap.
+Footprints clip to the canvas, with the nearest pixel as a fallback when no pixel
+center is covered. The window uses the same Layout geometry for polygons, hit tests, LED points,
 movement, anchored resizing and rotation. Polygons rotate in normalized canvas
-coordinates; LED points clamp to the canvas before nearest-pixel sampling.
+coordinates; LED points clamp to the canvas before footprint sampling.
 Devices are drawn and hit-tested in sorted ID order, with the last ID topmost.
 The canvas itself is never mirrored in right-to-left locales.
 
@@ -318,7 +323,7 @@ Missing IDs and unparseable requests use a null response ID.
 | `output.get` / `output.set` | Global output values and partial device overrides (see Output correction) |
 | `theme.get` | `{mode, accent, background, foreground, palette: {red, yellow, orange, green, cyan, blue, magenta}}` |
 | `ping` | `{}` |
-| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
+| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"measuredFps":29.9,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
 | `devices.list` | Array of compact device summaries (below) |
 | `devices.get` | One device snapshot with LEDs; requires `id` |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
@@ -340,7 +345,9 @@ A device snapshot is `{"id":"virtual:0","name":"Omaneon Virtual Strip",
 "default":4,"min":1,"max":16,"step":1,"value":4},…]}`. Parameter entries contain
 the plugin's validated spec plus the current `value`. Error text is empty for
 healthy devices. Status counts all visible devices, including failed/starting
-ones; `fps` is the configured frame-loop target, not measured throughput.
+ones; `fps` is the configured frame-loop target. `measuredFps` counts completed
+frames over the last two seconds using a monotonic clock (or elapsed time since
+startup during the first two seconds). It decays to zero when rendering stops.
 
 `devices.list` returns compact device summaries: id, name, plugin, type, state,
 error, size, ledCount and parameters, without per-LED metadata. `devices.get {"id":"…"}`

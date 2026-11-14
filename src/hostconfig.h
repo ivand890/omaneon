@@ -12,6 +12,7 @@ class HostConfig
 public:
     static bool smbusEnabled(const QString &directory);
     static QString directory();
+    static int framesPerSecond(const QString &directory);
     static void addSmbus(QList<DeviceEnumerator *> *children, const QString &directory,
                          const std::function<DeviceEnumerator *()> &factory);
 };
