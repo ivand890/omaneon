@@ -8,8 +8,8 @@
    per-device workers, control methods, Linux hidraw with hotplug and udev rules.
    Libusb and i2c-dev transports are added by the first milestone needing them;
    i2c-dev arrives with the ASUS Aura GPU plugin.
-3. **Nollie 8 v2 plugin (implemented; hardware check pending).** First real device plugin,
-   verified with virtual transport only.
+3. **Nollie 8 v2 plugin (done).** First real device plugin; solid colors verified on the
+   owner's controller.
 4. **Effect engine.** Offscreen canvas, sampler, three native effects (solid,
    gradient, rainbow wave).
 5. **Layout editor.** Place, move, rotate and resize devices in the window.

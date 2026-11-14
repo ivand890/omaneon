@@ -96,14 +96,15 @@ export function Initialize() {
     sendCommand([0xfc, 0x01]);
     const firmware = device.read(64, 100);
     if (firmware.length > 2) {
-        device.log("Nollie firmware version: " + firmware[2]);
+        // Which byte is the version is not established; log both.
+        device.log("Nollie firmware reply: " + firmware[1] + " " + firmware[2]);
     }
     sendCommand([0xfc, 0x03]);
     const reply = device.read(64, 100);
     const discovered = [];
     let valid = reply.length >= 16;
     for (let c = 0; c < 8 && valid; ++c) {
-        discovered[c] = reply[2 * c] * 256 + reply[2 * c + 1];
+        discovered[c] = reply[2 * c] + reply[2 * c + 1] * 256;
         valid = discovered[c] <= 126;
     }
     // Reject the entire reply when its unverified format looks implausible.

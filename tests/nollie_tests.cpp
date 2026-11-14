@@ -22,8 +22,8 @@ QByteArray countReply(const QList<int> &counts)
 {
     QByteArray reply;
     for (int count : counts) {
-        reply.append(char(count >> 8));
         reply.append(char(count & 255));
+        reply.append(char(count >> 8));
     }
     return reply;
 }
@@ -121,7 +121,7 @@ private slots:
         QTest::newRow("timeout") << QByteArray();
         QTest::newRow("truncated") << countReply({30, 0, 126});
         QTest::newRow("above maximum") << countReply({30, 0, 126, 127, 1, 2, 3, 4});
-        QTest::newRow("big endian") << countReply({30, 0, 126, 256, 1, 2, 3, 4});
+        QTest::newRow("count above 126") << countReply({30, 0, 126, 256, 1, 2, 3, 4});
     }
 
     void fallback()

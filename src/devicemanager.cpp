@@ -82,6 +82,10 @@ protected:
         // Locals are destroyed in reverse order, all on this thread.
         std::unique_ptr<Transport> transport;
         PluginHost device;
+        // Plugin log lines go to the journal, tagged with the device they came from.
+        connect(&device, &PluginHost::messageLogged, &device, [this](const QString &message) {
+            qInfo().noquote() << m_endpoint.id() + ":" << message;
+        });
         bool accepted = true;
         bool ok = device.load(m_plugin.path);
         if (stopping()) {

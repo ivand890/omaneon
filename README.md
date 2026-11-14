@@ -17,7 +17,7 @@ plugins that make new hardware easy to add.
 
 ## Supported devices
 
-- Nollie 8 v2: not yet verified on hardware.
+- Nollie 8 v2: solid colors verified on hardware (2026-11-14).
 - Omaneon Virtual Strip: hardware-free testing.
 
 ## Build
