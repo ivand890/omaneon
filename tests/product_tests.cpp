@@ -171,7 +171,7 @@ private slots:
         QVERIFY(Cli::typedValues({"enabled=false", "color=#123456"}, extra, &values, &error));
         QCOMPARE(values.value("enabled"), QJsonValue(false));
         QVERIFY(!Cli::typedValues({"enabled=yes"}, extra, &values, &error));
-        QVERIFY(!Cli::typedValues({"color=red"}, extra, &values, &error));
+        QVERIFY(!Cli::typedValues({"color=unknown"}, extra, &values, &error));
         for (const auto &args : QList<QStringList>{{"effects", "extra"}, {"effect", "--bogus"},
                  {"effect", "rainbow", "extra"}, {"effects", "--json", "--json"}}) {
             QCOMPARE(Cli::parse(args).command, Cli::Command::Error);
@@ -195,7 +195,7 @@ private slots:
             socket.connectToServer(runtime.filePath("daemon.sock"));
             QVERIFY(socket.waitForConnected());
             const auto entries = call(socket, "effects.list").value("result").toArray();
-            QCOMPARE(entries.size(), 4);
+            QCOMPARE(entries.size(), 6);
             QVERIFY(!entries.first().toObject().value("error").toString().isEmpty());
             QTRY_COMPARE(call(socket, "devices.list").value("result").toArray().first()
                              .toObject().value("state").toString(), QString("running"));
@@ -482,10 +482,37 @@ private slots:
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(window);
-        QTRY_COMPARE(client.effects().size(), 3);
+        QTRY_COMPARE(client.effects().size(), 5);
         QTRY_VERIFY(!client.preview().isEmpty());
         QTRY_COMPARE(client.devices().size(), 2);
         QTest::qWait(200);
+        window->setHeight(1100);
+        QTest::qWait(150);
+        std::function<QQuickItem *(QQuickItem *)> findToggle = [&](QQuickItem *item) -> QQuickItem * {
+            if (item->objectName() == "themeToggle") {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = findToggle(child)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        auto *toggle = findToggle(window->contentItem());
+        QVERIFY(toggle);
+        QVERIFY(toggle->property("checked").toBool());
+        const auto togglePoint = toggle->mapToScene(QPointF(toggle->width() / 2, toggle->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, togglePoint.toPoint());
+        QTRY_VERIFY(!client.effect().value("parameters").toList().first().toMap().contains("linked"));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, togglePoint.toPoint());
+        QTRY_COMPARE(client.effect().value("parameters").toList().first().toMap().value("linked").toString(),
+                     QString("accent"));
+        QTest::qWait(150);
+        QCOMPARE(window->grabWindow().pixelColor(35, 12), QColor("#0e0e10"));
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-theme.png"));
+        window->setHeight(800);
+
         client.selectEffect("rainbow");
         QTRY_COMPARE(client.effect().value("id").toString(), QString("rainbow"));
         client.setParameter({}, "speed", 2);
@@ -494,12 +521,13 @@ private slots:
         socket.connectToServer(runtime.filePath("daemon.sock"));
         QVERIFY(socket.waitForConnected());
         QCOMPARE(parameter(call(socket, "effect.get").value("result").toObject(), "speed"), QJsonValue(2));
-        const auto image = window->grabWindow();
-        QVERIFY(!image.isNull());
-        QVERIFY(image.save(QFINDTESTDATA("../build/tests") + "/window.png"));
         auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
         QVERIFY(editor);
         editor->setSelected("virtual:0");
+        QTest::qWait(150);
+        const auto image = window->grabWindow();
+        QVERIFY(!image.isNull());
+        QVERIFY(image.save(QFINDTESTDATA("../build/tests") + "/window.png"));
         editor->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_Right);
         QTRY_COMPARE(editor->placement().value("x").toDouble(), 0.025);
@@ -540,6 +568,12 @@ private slots:
                      && enumerator.packets("virtual:0").last().bytes == packet);
         QTest::qWait(150);
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-layout.png"));
+        window->resize(640, 460);
+        editor->forceActiveFocus();
+        QTest::qWait(150);
+        QCOMPARE(window->size(), QSize(640, 460));
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-small.png"));
+        window->resize(1160, 800);
         daemon.reset();
         QTRY_VERIFY(!client.connected());
         QTest::qWait(150);

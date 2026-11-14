@@ -80,6 +80,9 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
             out << QObject::tr("Daemon is running. Version: %1, PID: %2, uptime: %3 seconds")
                 .arg(status.value("version").toString()).arg(status.value("pid").toInteger())
                 .arg(status.value("uptimeSeconds").toInteger()) << Qt::endl;
+            out << QObject::tr("Render: %1 ms").arg(status.value("renderMs").toDouble(), 0, 'f', 2)
+                << Qt::endl;
+            out << QObject::tr("Theme: %1").arg(status.value("theme").toString()) << Qt::endl;
             out << QObject::tr("Effect: %1, render backend: %2")
                 .arg(status.value("effect").toString(), status.value("renderBackend").toString()) << Qt::endl;
         }
@@ -410,6 +413,22 @@ int main(int argc, char *argv[])
         return daemonCommand(app);
     case Cli::Command::Status:
         return statusCommand(app, options);
+    case Cli::Command::Theme:
+        return sendOneRequest(app, "theme.get", {}, options.json,
+                              [&](const QJsonValue &value, QTextStream &out) {
+            if (options.json) {
+                out << QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact) << Qt::endl;
+            } else {
+                auto colors = value.toObject();
+                const auto palette = colors.take("palette").toObject();
+                for (auto it = palette.begin(); it != palette.end(); ++it) {
+                    colors.insert(it.key(), it.value());
+                }
+                for (auto it = colors.begin(); it != colors.end(); ++it) {
+                    out << it.key() << " = " << it.value().toString() << Qt::endl;
+                }
+            }
+        });
     case Cli::Command::Devices:
         return devicesCommand(app, options);
     case Cli::Command::Effects:
@@ -421,7 +440,7 @@ int main(int argc, char *argv[])
         return colorCommand(app, options);
     case Cli::Command::Help:
         QTextStream(stdout) << QObject::tr("Usage: omaneon [daemon | status [--json] | devices [--json] | "
-                                          "color [#rrggbb] [--json] | effects [--json] | "
+                                          "theme [--json] | color [#rrggbb] [--json] | effects [--json] | "
                                           "effect [id] [name=value ...] [--json] | "
                                           "layout [reset] [device-id] [field=value ...] [--json] | "
                                           "--help | --version]") << Qt::endl;

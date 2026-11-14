@@ -10,6 +10,7 @@
 #include <QOpenGLFramebufferObject>
 #include <QQmlComponent>
 #include <QQmlEngine>
+#include <QQmlProperty>
 #include <QQuickGraphicsDevice>
 #include <QQuickItem>
 #include <QQuickRenderControl>
@@ -83,6 +84,7 @@ struct Effect
     std::unique_ptr<QQuickItem> root;
     QList<QVariantMap> specs;
     QStringList warnings;
+    QMap<QString, QString> links;
 
     Effect()
     {
@@ -101,7 +103,29 @@ struct Effect
         root.reset();
     }
 
-    bool create(const QString &path, const QJsonObject &values, QString *error)
+    void applyTheme(const QJsonObject &palette)
+    {
+        QVariantList colors;
+        for (const auto &key : Theme::colorKeys()) {
+            colors.append(QColor(palette.value(key).toString()));
+        }
+        QVariantMap inputs{{"palette", colors}};
+        for (const auto &key : {"accent", "background", "foreground"}) {
+            inputs.insert(key, QColor(palette.value(key).toString()));
+        }
+        for (auto it = links.begin(); it != links.end(); ++it) {
+            inputs.insert(it.key(), QColor(palette.value(it.value()).toString()));
+        }
+        for (auto it = inputs.begin(); it != inputs.end(); ++it) {
+            const int index = root->metaObject()->indexOfProperty(it.key().toUtf8());
+            if (index >= 0 && (it.key() != "palette"
+                || root->metaObject()->property(index).metaType().id() == QMetaType::QVariant)) {
+                QQmlProperty(root.get(), it.key(), &engine).write(it.value());
+            }
+        }
+    }
+
+    bool create(const QString &path, const QJsonObject &values, const QJsonObject &palette, QString *error)
     {
         Budget::Guard guard(budget);
         const QUrl url = path.startsWith(':') ? QUrl("qrc" + path) : QUrl::fromLocalFile(path);
@@ -118,16 +142,11 @@ struct Effect
         root.reset(item);
         object.release();
         root->setSize(QSizeF(EffectRenderer::Width, EffectRenderer::Height));
-        // Theme inputs form the seam for live theme updates in milestone 6.
-        QColor accent(Theme::readAccent(QDir::homePath()
-                                       + "/.local/state/omarchy/current/theme/colors.toml", "#ffffff"));
-        const QVariantMap inputs{{"time", 0.0}, {"accent", accent},
-                                 {"background", QColor(Qt::black)}, {"foreground", QColor(Qt::white)}};
-        for (auto it = inputs.begin(); it != inputs.end(); ++it) {
-            if (root->metaObject()->indexOfProperty(it.key().toUtf8()) >= 0) {
-                root->setProperty(it.key().toUtf8(), it.value());
-            }
-        }
+        const QVariantMap inputs{{"time", 0.0}, {"accent", QColor(palette.value("accent").toString())},
+                                 {"background", QColor(palette.value("background").toString())},
+                                 {"foreground", QColor(palette.value("foreground").toString())},
+                                 {"palette", QVariantList{}}};
+        applyTheme(palette);
         const int nameIndex = root->metaObject()->indexOfProperty("name");
         const int parametersIndex = root->metaObject()->indexOfProperty("parameters");
         if (nameIndex < 0 || root->metaObject()->property(nameIndex).isWritable()
@@ -149,7 +168,7 @@ struct Effect
             const auto spec = entry.toVariant().toMap();
             const auto key = spec.value("property").toString();
             const int index = root->metaObject()->indexOfProperty(key.toUtf8());
-            if (!Parameters::spec(entry, &engine) || seen.contains(key) || index < 0
+            if (!Parameters::spec(entry, &engine, true) || seen.contains(key) || index < 0
                 || !root->metaObject()->property(index).isWritable()
                 || inputs.contains(key) || key == "name" || key == "parameters") {
                 *error = QObject::tr("Invalid or duplicate parameter: %1").arg(key);
@@ -166,8 +185,17 @@ struct Effect
         }
         for (const auto &spec : specs) {
             const auto key = spec.value("property").toString();
-            const QVariant value = values.contains(key) ? values.value(key).toVariant() : spec.value("default");
-            if (!Parameters::value(spec, value) || !root->setProperty(key.toUtf8(), value)) {
+            QVariant value = values.contains(key) ? values.value(key).toVariant() : spec.value("default");
+            if (!Parameters::effectValue(spec, value)) {
+                *error = QObject::tr("Invalid parameter value: %1").arg(key);
+                return false;
+            }
+            if (spec.value("type") == "color" && Parameters::themeKey(value)) {
+                links.insert(key, value.toString());
+                value = palette.value(value.toString()).toString();
+            }
+            // Remove QML default bindings so an explicit value cannot be overwritten by a theme input.
+            if (!QQmlProperty(root.get(), key, &engine).write(value)) {
                 *error = QObject::tr("Invalid parameter value: %1").arg(key);
                 return false;
             }
@@ -187,6 +215,8 @@ struct Effect
 
 struct EffectRenderer::Private
 {
+    QJsonObject palette = Theme::readPalette({});
+    QJsonArray entries;
     QString backend;
     QString id;
     QImage lastFrame;
@@ -336,7 +366,7 @@ QJsonArray EffectRenderer::discover(const QStringList &paths)
             d->files.insert(id, file.absoluteFilePath());
             Effect candidate;
             QString error;
-            candidate.create(file.absoluteFilePath(), {}, &error);
+            candidate.create(file.absoluteFilePath(), {}, d->palette, &error);
             QJsonObject entry{{"id", id}, {"path", file.absoluteFilePath()}, {"error", error},
                               {"name", id}, {"description", ""}, {"parameters", QJsonArray{}}};
             if (error.isEmpty()) {
@@ -353,7 +383,8 @@ QJsonArray EffectRenderer::discover(const QStringList &paths)
             entries.append(entry);
         }
     }
-    return entries;
+    d->entries = entries;
+    return catalog();
 }
 
 bool EffectRenderer::load(const QString &id, const QJsonObject &parameters, QString *error)
@@ -363,7 +394,7 @@ bool EffectRenderer::load(const QString &id, const QJsonObject &parameters, QStr
         return false;
     }
     auto candidate = std::make_unique<Effect>();
-    if (!candidate->create(d->files.value(id), parameters, error)) {
+    if (!candidate->create(d->files.value(id), parameters, d->palette, error)) {
         return false;
     }
     candidate->root->setParentItem(d->window->contentItem());
@@ -422,9 +453,51 @@ QJsonObject EffectRenderer::state() const
             if (value.canConvert<QColor>() && spec.value("type") == "color") {
                 value = value.value<QColor>().name();
             }
+            const auto key = spec.value("property").toString();
+            if (d->active->links.contains(key)) {
+                entry.insert("linked", d->active->links.value(key));
+            }
             entry.insert("value", QJsonValue::fromVariant(value));
             parameters.append(entry);
         }
     }
     return {{"id", d->id}, {"parameters", parameters}};
+}
+
+void EffectRenderer::setTheme(const QJsonObject &palette)
+{
+    d->palette = palette;
+    if (d->active) {
+        Budget::Guard guard(d->active->budget);
+        d->active->applyTheme(palette);
+    }
+}
+
+QJsonArray EffectRenderer::catalog(const QJsonObject &remembered) const
+{
+    auto entries = d->entries;
+    for (qsizetype i = 0; i < entries.size(); ++i) {
+        auto entry = entries[i].toObject();
+        if (entry.value("id").toString() == d->id) {
+            entry.insert("parameters", state().value("parameters"));
+        } else {
+            auto specs = entry.value("parameters").toArray();
+            for (qsizetype j = 0; j < specs.size(); ++j) {
+                auto spec = specs[j].toObject();
+                const auto values = remembered.value(entry.value("id").toString()).toObject();
+                const auto key = spec.value("property").toString();
+                const auto value = values.contains(key) ? values.value(key) : spec.value("default");
+                if (spec.value("type") == "color" && Parameters::themeKey(value.toVariant())) {
+                    spec.insert("linked", value);
+                    spec.insert("value", d->palette.value(value.toString()));
+                } else {
+                    spec.insert("value", value);
+                }
+                specs[j] = spec;
+            }
+            entry.insert("parameters", specs);
+        }
+        entries[i] = entry;
+    }
+    return entries;
 }

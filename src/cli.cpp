@@ -15,7 +15,7 @@ Cli::Options Cli::parse(const QStringList &arguments)
     const QHash<QString, Command> commands{{"daemon", Command::Daemon}, {"status", Command::Status},
                                           {"devices", Command::Devices}, {"color", Command::Color},
                                           {"layout", Command::Layout}, {"effects", Command::Effects},
-                                          {"effect", Command::Effect},
+                                          {"theme", Command::Theme}, {"effect", Command::Effect},
                                           {"--help", Command::Help}, {"--version", Command::Version}};
     result.command = commands.value(command, Command::Error);
     if (result.command == Command::Error) {
@@ -26,7 +26,7 @@ Cli::Options Cli::parse(const QStringList &arguments)
         const auto &argument = arguments[i];
         const bool jsonCommand = result.command == Command::Status || result.command == Command::Devices
             || result.command == Command::Color || result.command == Command::Effects
-            || result.command == Command::Effect || result.command == Command::Layout;
+            || result.command == Command::Theme || result.command == Command::Effect || result.command == Command::Layout;
         if (jsonCommand && argument == "--json" && !result.json) {
             result.json = true;
         } else if (result.command == Command::Layout && argument == "reset"
@@ -81,7 +81,7 @@ bool Cli::typedValues(const QStringList &assignments, const QJsonArray &specs,
             value = text == "true" ? QJsonValue(true)
                 : text == "false" ? QJsonValue(false) : QJsonValue();
         }
-        if (split <= 0 || spec.isEmpty() || !Parameters::value(spec.toVariantMap(), value.toVariant())) {
+        if (split <= 0 || spec.isEmpty() || !Parameters::effectValue(spec.toVariantMap(), value.toVariant())) {
             *error = QCoreApplication::translate("Cli", "Invalid value for parameter: %1").arg(name);
             return false;
         }

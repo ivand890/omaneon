@@ -162,6 +162,7 @@ void LayoutEditor::paint(QPainter *painter)
                 const QColor color = m_image.isNull() ? QColor(Qt::black)
                     : m_image.pixelColor(qBound(0, int(point.x() * m_image.width()), m_image.width() - 1),
                                          qBound(0, int(point.y() * m_image.height()), m_image.height() - 1));
+                painter->setPen(QPen(color.lightnessF() > 0.5 ? Qt::black : Qt::white, 1));
                 painter->setBrush(color);
                 painter->drawEllipse(pixel(point), 4, 4);
             }

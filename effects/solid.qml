@@ -8,7 +8,7 @@ Item {
     property color accent: "#ffffff"
     property color color: accent
     readonly property var parameters: [
-        {property: "color", label: qsTr("Color"), type: "color", default: accent.toString()}
+        {property: "color", label: qsTr("Color"), type: "color", default: "accent"}
     ]
     Rectangle {
         anchors.fill: parent

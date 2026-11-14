@@ -155,9 +155,20 @@ including i2c-dev for the ASUS Aura GPU plugin.
 
 ## Theme
 
-Effects receive the Omarchy theme colors as inputs and re-render when the
-theme changes. The window follows the accent and Hyprland's rounding through
-`src/theme.cpp`.
+Theme owns one tolerant flat TOML parser shared by the window and daemon.
+It reads colors and mode from `theme/colors.toml` beneath
+`OMANEON_THEME_DIR` (default `~/.local/state/omarchy/current`), and the name from
+`theme.name`. Files, theme directory and parents are watched and re-armed after
+an 80 ms debounce, including directory replacement and symlink switches.
+The daemon disables Hyprland rounding processes; only the window polls hyprctl.
+
+`EffectRenderer::setTheme` updates declared inputs and linked parameter properties
+on the active root without replacing its engine or resetting time.
+`EffectRenderer::catalog` reports resolved parameter defaults and active values.
+The next frame samples the updated canvas for device workers. Palette array order
+and link rules are documented in EFFECT-API.md. Default links are omitted from
+saved effect values, explicit colors are retained, and non-default link choices
+are stored as key names so they also survive restarts.
 
 ## Control socket
 
@@ -176,8 +187,9 @@ Missing IDs and unparseable requests use a null response ID.
 
 | Method | Result |
 |---|---|
+| `theme.get` | `{mode, accent, background, foreground, palette: {red, yellow, orange, green, cyan, blue, magenta}}` |
 | `ping` | `{}` |
-| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30}` |
+| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
 | `devices.list` | Array of device snapshots (below) |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
 | `plugins.list` | Array of `{"name":"…","path":"…","state":"loaded" or "rejected","error":"…"}` |
@@ -205,7 +217,7 @@ whose type and bounds follow the plugin spec. Invalid updates never fail a
 healthy device. A successful reply confirms the parameter value; plugin-driven
 layout changes become visible after the next render. Replies can arrive out of
 request order; clients correlate them by ID. Effect selection, each effect’s parameter values and validated device parameter updates persist across restarts. `color.set` selects
-the solid effect. Status also reports `effect` and `renderBackend`.
+the solid effect. Status also reports `effect`, `renderBackend` and `theme` (theme.name, or empty).
 
 Uptime is monotonic whole seconds since listening started.
 

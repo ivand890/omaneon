@@ -92,7 +92,7 @@ WhirlwindFX (SignalRGB), OpenRGB, Hypercolor or any hardware vendor.
 The daemon renders QML effects offscreen with OpenGL, or software when headless.
 Bundled effects are Solid, Gradient and Rainbow wave. See [EFFECT-API.md](docs/EFFECT-API.md)
 for effect authoring and the minimal effect socket API. `omaneon status --json`
-reports the selected effect and render backend. Effect UI, CLI and persistence
+reports the selected effect, render backend and recent render/readback average `renderMs`. Effect UI, CLI and persistence
 are planned for a later task.
 
 ### Choosing effects
@@ -138,3 +138,12 @@ omaneon layout reset
 Device IDs accept unique prefixes. Assignments merge into the current effective
 placement. Layout persists in layout.json alongside state.json and takes effect
 on the next rendered frame.
+
+
+Effects follow the Omarchy theme live, including directory and symlink switches.
+Solid defaults to the accent; gradient and Theme breathe blend linked theme
+colors, and Aurora uses the named palette. Untouched color parameters follow the
+theme. Choose a color to keep it fixed, or use the window's Theme toggle or
+`omaneon effect color=accent` to link it again. `omaneon theme [--json]` prints
+the palette and `omaneon status` shows the theme name. `OMANEON_THEME_DIR` can
+point at an alternate current-theme directory for isolated testing.
