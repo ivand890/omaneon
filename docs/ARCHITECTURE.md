@@ -47,7 +47,7 @@ ID maps to normalized x, y, width, height and a rotation in degrees about its
 center. Unplaced devices receive full-width horizontal bands in sorted device-ID
 order. Sampler maps each LED cell center into its placement, rotates in normalized
 canvas coordinates, clamps, and reads the nearest pixel. Its single-point kernel
-can later support area averaging. Persistence and the layout editor are deferred.
+can later support area averaging. The layout editor and placement persistence are deferred.
 
 ## Device plugins
 
@@ -170,8 +170,11 @@ Missing IDs and unparseable requests use a null response ID.
 | `devices.list` | Array of device snapshots (below) |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
 | `plugins.list` | Array of `{"name":"…","path":"…","state":"loaded" or "rejected","error":"…"}` |
+| `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
+| `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
+| `layout.get` | Object keyed by device ID containing effective `{x, y, width, height, rotation}`, including automatic placements |
 | `effect.get` | Active effect ID and parameter specs with values |
-| `effect.set` | Params: `{"id":"rainbow","parameters":{"speed":0.5}}`; returns active state |
+| `effect.set` | Params: `{"id":"rainbow","parameters":{"speed":0.5}}`; either field may be omitted, but not both; updates merge into remembered values and return active state |
 | `color.get` | `{"color":"#rrggbb"}` |
 | `color.set` | Params: `{"color":"#rrggbb"}` (exactly six hex digits, case insensitive); returns the normalized lowercase color |
 
@@ -188,7 +191,7 @@ ones; `fps` is the configured frame-loop target, not measured throughput.
 whose type and bounds follow the plugin spec. Invalid updates never fail a
 healthy device. A successful reply confirms the parameter value; plugin-driven
 layout changes become visible after the next render. Replies can arrive out of
-request order; clients correlate them by ID. Color and effect state are in memory and reset on restart. `color.set` selects
+request order; clients correlate them by ID. Effect selection, each effect’s parameter values and validated device parameter updates persist across restarts. `color.set` selects
 the solid effect. Status also reports `effect` and `renderBackend`.
 
 Uptime is monotonic whole seconds since listening started.
@@ -206,5 +209,30 @@ Uptime is monotonic whole seconds since listening started.
 
 Other request errors keep the connection open. The shared async client has
 per-request timeouts and supports array results; the window retries connections
-and refreshes status, devices and color about once per second. CLI status emits a single object containing `running: true`
+and refreshes status, devices, effects, layout and color about once per second.
+The window requests a canvas at most every 100 ms while visible, with one request
+in flight. Parameter controls coalesce edits every 60 ms on the C++ client. CLI status emits a single object containing `running: true`
 and the status fields, or `{"running":false}` when no daemon is listening.
+
+## State
+
+`Settings` stores version 1 JSON in `state.json` under `OMANEON_CONFIG_DIR` when
+set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
+fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
+and `devices` (device ID → plugin parameter values). Layout remains in memory.
+Changes are debounced for 500 ms, committed with QSaveFile, and flushed on clean
+shutdown. Corrupt or unsupported state is renamed to `state.json.bad`; defaults
+are used. Storage failures warn once and leave the daemon running in memory.
+
+When a device reaches running state, stored parameters are applied once through
+the normal validated asynchronous setProperty path, including on replug.
+Rejected stored device values are removed with a warning. A failed effect restore
+warns and selects solid. Effect switching merges explicit changes into that
+effect's last successful values; failed changes preserve active state and memory.
+
+OpenGL startup probes context creation, offscreen surface validity, makeCurrent,
+RHI initialization, an offscreen frame and framebuffer allocation before creating
+any QQuickWindow. The retained RHI is imported by Qt Quick to avoid probing one
+context but rendering on another. Automatic failure warns and selects software;
+forced `OMANEON_RENDER_BACKEND=opengl` fails startup. This uses Qt's version-bound
+RHI headers, so builds must use a matching Qt GUI development package.

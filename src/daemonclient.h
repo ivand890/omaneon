@@ -14,6 +14,11 @@ class DaemonClient : public QObject
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(QString fillColor READ fillColor NOTIFY changed)
+    Q_PROPERTY(QVariantList effects READ effects NOTIFY effectsChanged)
+    Q_PROPERTY(QVariantMap effect READ effect NOTIFY changed)
+    Q_PROPERTY(QVariantMap layout READ layout NOTIFY changed)
+    Q_PROPERTY(QString preview READ preview NOTIFY previewChanged)
+    Q_PROPERTY(bool previewEnabled READ previewEnabled WRITE setPreviewEnabled)
     Q_PROPERTY(QString error READ error NOTIFY changed)
 public:
     using Reply = std::function<void(const QJsonObject &, const QString &)>;
@@ -25,6 +30,14 @@ public:
     QVariantList devices() const { return m_devices; }
     QString fillColor() const { return m_color; }
     QString error() const { return m_error; }
+    QVariantList effects() const { return m_effects; }
+    QVariantMap effect() const { return m_effect; }
+    QVariantMap layout() const { return m_layout; }
+    QString preview() const { return m_preview; }
+    bool previewEnabled() const { return m_previewTimer.isActive(); }
+    void setPreviewEnabled(bool enabled);
+    Q_INVOKABLE void selectEffect(const QString &id);
+    Q_INVOKABLE void setParameter(const QString &device, const QString &property, const QVariant &value);
     void connectToDaemon();
     void startMonitoring(int intervalMs = 1000);
     void request(const QString &method, const QJsonObject &params, Reply reply, int timeoutMs = 2000);
@@ -33,6 +46,8 @@ public:
 
 signals:
     void changed();
+    void previewChanged();
+    void effectsChanged();
     void connectionFailed(bool unavailable, const QString &message);
 
 private:
@@ -44,6 +59,15 @@ private:
     void refresh();
     void failAll(const QString &message);
     void readReplies();
+    void applyQueued();
+    QTimer m_previewTimer;
+    QTimer m_editTimer;
+    bool m_previewPending = false;
+    QVariantList m_effects;
+    QVariantMap m_effect;
+    QVariantMap m_layout;
+    QString m_preview;
+    QMap<QString, QJsonObject> m_edits;
     QString m_path;
     QLocalSocket m_socket;
     QTimer m_retry;

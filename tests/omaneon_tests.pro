@@ -31,3 +31,9 @@ SOURCES += ../src/parameters.cpp ../src/effectrenderer.cpp ../src/layout.cpp ../
 RESOURCES += ../src/resources.qrc
 
 SOURCES += effect_tests.cpp
+
+QT += gui-private
+HEADERS += ../src/settings.h
+SOURCES += ../src/settings.cpp
+
+SOURCES += product_tests.cpp

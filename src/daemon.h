@@ -3,6 +3,8 @@
 #include "devicemanager.h"
 #include "effectrenderer.h"
 #include "layout.h"
+#include "settings.h"
+#include <QSet>
 #include <QColor>
 #include <QElapsedTimer>
 #include <QJsonObject>
@@ -40,6 +42,15 @@ private:
     void registerMethods();
     void dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply);
     void renderFrame();
+    void saveState();
+    bool selectEffect(const QString &id, const QJsonObject &updates, QString *error);
+    void restoreDevices();
+    Settings m_settings;
+    QJsonObject m_effectValues;
+    QJsonObject m_deviceValues;
+    QSet<QString> m_restoredDevices;
+    QJsonArray m_effects;
+    QImage m_canvas;
     QString m_path;
     QLocalServer m_server;
     QElapsedTimer m_uptime;

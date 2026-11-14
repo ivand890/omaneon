@@ -94,3 +94,20 @@ Bundled effects are Solid, Gradient and Rainbow wave. See [EFFECT-API.md](docs/E
 for effect authoring and the minimal effect socket API. `omaneon status --json`
 reports the selected effect and render backend. Effect UI, CLI and persistence
 are planned for a later task.
+
+### Choosing effects
+
+```sh
+omaneon effects
+omaneon effect rainbow speed=2
+omaneon effect
+omaneon effect brightness=0.5
+omaneon effect --json
+omaneon color '#ff8800'
+```
+
+Effect selection, each effect's last parameter values and device plugin parameters
+survive restarts. State is atomically stored at `$XDG_CONFIG_HOME/omaneon/state.json`
+(or `~/.config/omaneon/state.json`); `OMANEON_CONFIG_DIR` overrides that directory.
+The window shows effects, live canvas and device placement outlines, and controls
+for effect and plugin parameters. Press `?` for keyboard shortcuts.

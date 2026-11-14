@@ -68,11 +68,19 @@ expect backend restrictions. Bundled effects need only `QtQuick`.
 Minimum control socket methods:
 
 - `effect.set {"id":"rainbow","parameters":{"speed":0.5}}` selects an effect,
-  applying defaults to omitted parameters, and returns its state.
+  restoring its last-used values (defaults on first selection), and returns its state.
+  With only `parameters`, updates the active effect. Updates merge; omitted values stay unchanged.
 - `effect.get` returns `{"id":"…","parameters":[spec with current value,…]}`.
 - Invalid IDs, parameters or QML return `invalid_params` and preserve active state.
 - `color.set` selects solid with the given color; `color.get` returns the last solid
   color. `status` includes `effect` and `renderBackend`.
 
-Effect state and layout are in memory. Persistence, effect CLI and effect UI
-belong to part B and later milestones.
+`effects.list` returns all discovered effects, including rejected entries with their
+error, name, description and validated parameter specs. `canvas.get` returns an
+on-demand PNG snapshot; `layout.get` returns effective device placements.
+Effect selection and parameter values persist in state.json (see ARCHITECTURE.md).
+The CLI supports `effects [--json]`, `effect [--json]`, and
+`effect [id] [name=value ...] [--json]`. Values follow each parameter's declared
+type; booleans use `true` or `false`, colors use `#rrggbb`.
+The window previews the daemon canvas and edits effects and device parameters.
+Layout editing remains a later milestone.

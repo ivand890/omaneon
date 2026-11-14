@@ -16,6 +16,7 @@
 #include <QQuickRenderTarget>
 #include <QQuickWindow>
 #include <QSet>
+#include <rhi/qrhi_platform.h>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -192,6 +193,7 @@ struct EffectRenderer::Private
     QMap<QString, QString> files;
     QOffscreenSurface surface;
     QOpenGLContext context;
+    std::unique_ptr<QRhi> rhi;
     std::unique_ptr<QOpenGLFramebufferObject> fbo;
     std::unique_ptr<QQuickRenderControl> control;
     std::unique_ptr<QQuickWindow> window;
@@ -215,29 +217,74 @@ EffectRenderer::~EffectRenderer()
     d->fbo.reset();
 }
 
+QString EffectRenderer::chooseBackend(const QString &forced, bool headless,
+                                      const std::function<bool()> &probe, QString *error)
+{
+    if (forced == "software" || (forced.isEmpty() && headless)) {
+        return "software";
+    }
+    if (!forced.isEmpty() && forced != "opengl") {
+        *error = QObject::tr("OMANEON_RENDER_BACKEND must be software or opengl.");
+        return {};
+    }
+    if (probe()) {
+        return "opengl";
+    }
+    if (forced == "opengl") {
+        *error = QObject::tr("Cannot initialize offscreen OpenGL.");
+        return {};
+    }
+    qWarning().noquote() << QObject::tr("OpenGL unavailable; using software rendering.");
+    return "software";
+}
+
 bool EffectRenderer::initialize(QString *error)
 {
     if (d->window) {
         return true;
     }
-    const QString forced = qEnvironmentVariable("OMANEON_RENDER_BACKEND");
-    if (!forced.isEmpty() && forced != "software" && forced != "opengl") {
-        *error = QObject::tr("OMANEON_RENDER_BACKEND must be software or opengl.");
-        return false;
-    }
-    bool gpu = false;
-    if (forced == "opengl" || (forced.isEmpty() && QGuiApplication::platformName() != "offscreen")) {
-        if (d->context.create()) {
+    d->backend = chooseBackend(qEnvironmentVariable("OMANEON_RENDER_BACKEND"),
+        QGuiApplication::platformName() == "offscreen", [this] {
+            // A missing session socket can silently choose xcb; do not commit Qt Quick to that fallback.
+            const auto wayland = qEnvironmentVariable("WAYLAND_DISPLAY");
+            const auto socket = QDir::isAbsolutePath(wayland) ? wayland
+                : qEnvironmentVariable("XDG_RUNTIME_DIR") + '/' + wayland;
+            if (QGuiApplication::platformName() == "xcb" && !wayland.isEmpty()
+                && !QFileInfo::exists(socket)) {
+                return false;
+            }
+            if (!d->context.create()) {
+                return false;
+            }
             d->surface.setFormat(d->context.format());
             d->surface.create();
-            gpu = d->surface.isValid() && d->context.makeCurrent(&d->surface);
-        }
-        if (!gpu && forced == "opengl") {
-            *error = QObject::tr("Cannot create or make current the offscreen OpenGL context.");
-            return false;
-        }
+            if (!d->surface.isValid() || !d->context.makeCurrent(&d->surface)) {
+                return false;
+            }
+            // Import and retain the probed RHI; Qt Quick must not create a different context later.
+            QRhiGles2InitParams params;
+            params.fallbackSurface = &d->surface;
+            QRhiGles2NativeHandles handles;
+            handles.context = &d->context;
+            d->rhi.reset(QRhi::create(QRhi::OpenGLES2, &params, {}, &handles));
+            if (!d->rhi) {
+                return false;
+            }
+            QRhiCommandBuffer *buffer = nullptr;
+            if (d->rhi->beginOffscreenFrame(&buffer) != QRhi::FrameOpSuccess) {
+                return false;
+            }
+            if (d->rhi->endOffscreenFrame() != QRhi::FrameOpSuccess) {
+                return false;
+            }
+            d->fbo = std::make_unique<QOpenGLFramebufferObject>(QSize(Width, Height),
+                QOpenGLFramebufferObject::CombinedDepthStencil);
+            return d->fbo->isValid();
+        }, error);
+    if (d->backend.isEmpty()) {
+        return false;
     }
-    d->backend = gpu ? "opengl" : "software";
+    const bool gpu = d->backend == "opengl";
     // Qt Quick fixes its scenegraph adaptation process-wide after the first window.
     static QString selectedBackend;
     if (selectedBackend.isEmpty()) {
@@ -252,18 +299,12 @@ bool EffectRenderer::initialize(QString *error)
     d->window->setGeometry(0, 0, Width, Height);
     d->window->setColor(Qt::black);
     if (gpu) {
-        d->window->setGraphicsDevice(QQuickGraphicsDevice::fromOpenGLContext(&d->context));
+        d->window->setGraphicsDevice(QQuickGraphicsDevice::fromRhi(d->rhi.get()));
         d->context.makeCurrent(&d->surface);
         if (!d->control->initialize()) {
             *error = QObject::tr("QQuickRenderControl OpenGL initialization failed "
                                  "(requested API %1, actual %2).")
                 .arg(int(QQuickWindow::graphicsApi())).arg(int(d->window->rendererInterface()->graphicsApi()));
-            return false;
-        }
-        d->fbo = std::make_unique<QOpenGLFramebufferObject>(QSize(Width, Height),
-                                                         QOpenGLFramebufferObject::CombinedDepthStencil);
-        if (!d->fbo->isValid()) {
-            *error = QObject::tr("Cannot allocate the effect framebuffer.");
             return false;
         }
         d->window->setRenderTarget(QQuickRenderTarget::fromOpenGLTexture(d->fbo->texture(),
@@ -296,7 +337,20 @@ QJsonArray EffectRenderer::discover(const QStringList &paths)
             Effect candidate;
             QString error;
             candidate.create(file.absoluteFilePath(), {}, &error);
-            entries.append(QJsonObject{{"id", id}, {"path", file.absoluteFilePath()}, {"error", error}});
+            QJsonObject entry{{"id", id}, {"path", file.absoluteFilePath()}, {"error", error},
+                              {"name", id}, {"description", ""}, {"parameters", QJsonArray{}}};
+            if (error.isEmpty()) {
+                entry.insert("name", candidate.root->property("name").toString());
+                entry.insert("description", candidate.root->property("description").toString());
+                entry.insert("parameters", QJsonArray::fromVariantList([&candidate] {
+                    QVariantList list;
+                    for (const auto &spec : candidate.specs) {
+                        list.append(spec);
+                    }
+                    return list;
+                }()));
+            }
+            entries.append(entry);
         }
     }
     return entries;

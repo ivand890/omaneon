@@ -45,7 +45,14 @@ bool near(QRgb actual, QRgb expected, int tolerance = 5)
 class EffectTests : public QObject
 {
     Q_OBJECT
+    QTemporaryDir m_stateDirectory;
 private slots:
+    void init()
+    {
+        const auto path = m_stateDirectory.filePath(QUuid::createUuid().toString());
+        qputenv("OMANEON_CONFIG_DIR", path.toUtf8());
+    }
+
     void solid()
     {
         EffectRenderer renderer;

@@ -1,0 +1,115 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+ColumnLayout {
+    id: control
+    required property var spec
+    property string deviceId: ""
+    Layout.fillWidth: true
+    spacing: 4
+
+    function apply(value) {
+        daemonClient.setParameter(deviceId, spec.property, value)
+    }
+
+    Label {
+        text: control.spec.label
+        Layout.fillWidth: true
+        elide: Text.ElideRight
+    }
+    RowLayout {
+        visible: control.spec.type === "number"
+        Layout.fillWidth: true
+        Slider {
+            id: slider
+            Layout.fillWidth: true
+            from: control.spec.min ?? 0
+            to: control.spec.max ?? 100
+            stepSize: control.spec.step ?? 0
+            value: control.spec.value ?? control.spec.default
+            Accessible.name: control.spec.label
+            onMoved: control.apply(value)
+        }
+        Label { text: Number(slider.value).toLocaleString(Qt.locale(), 'f', 2) }
+    }
+    Switch {
+        visible: control.spec.type === "boolean"
+        checked: control.spec.value ?? control.spec.default
+        Accessible.name: control.spec.label
+        onToggled: control.apply(checked)
+    }
+    ComboBox {
+        visible: control.spec.type === "combobox"
+        Layout.fillWidth: true
+        model: control.spec.values ?? []
+        currentIndex: model.indexOf(control.spec.value ?? control.spec.default)
+        Accessible.name: control.spec.label
+        onActivated: control.apply(currentText)
+    }
+    Button {
+        visible: control.spec.type === "color"
+        Layout.fillWidth: true
+        text: control.spec.value ?? control.spec.default
+        Accessible.name: qsTr("Choose color")
+        icon.color: text
+        onClicked: picker.open()
+        Rectangle {
+            width: 20
+            height: 20
+            radius: theme.radius
+            color: control.spec.value ?? control.spec.default
+            anchors.left: parent.left
+            anchors.leftMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+        }
+    }
+    Popup {
+        id: picker
+        padding: 16
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        ColumnLayout {
+            GridLayout {
+                columns: 4
+                Repeater {
+                    model: ["#ff4040", "#ff9900", "#ffff00", "#40ff80",
+                            "#40cfff", "#4040ff", "#cf40ff", "#ffffff"]
+                    Button {
+                        required property string modelData
+                        Layout.preferredWidth: 48
+                        Accessible.name: qsTr("Set color %1").arg(modelData)
+                        background: Rectangle {
+                            color: parent.modelData
+                            radius: theme.radius
+                            border.width: parent.activeFocus ? 3 : 0
+                            border.color: "white"
+                        }
+                        onClicked: {
+                            control.apply(modelData)
+                            picker.close()
+                        }
+                    }
+                }
+            }
+            TextField {
+                id: hex
+                text: control.spec.value ?? control.spec.default
+                Accessible.name: qsTr("Hex color")
+                placeholderText: qsTr("#rrggbb")
+                onAccepted: {
+                    control.apply(text)
+                    picker.close()
+                }
+            }
+            Button {
+                text: qsTr("Apply")
+                onClicked: {
+                    control.apply(hex.text)
+                    picker.close()
+                }
+            }
+        }
+    }
+}

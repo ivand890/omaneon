@@ -85,7 +85,14 @@ QJsonObject request(QLocalSocket &socket, const QString &method, const QJsonValu
 class DeviceTests : public QObject
 {
     Q_OBJECT
+    QTemporaryDir m_stateDirectory;
 private slots:
+    void init()
+    {
+        const auto path = m_stateDirectory.filePath(QUuid::createUuid().toString());
+        qputenv("OMANEON_CONFIG_DIR", path.toUtf8());
+    }
+
     void discoveryAndFillPacket()
     {
         VirtualEnumerator enumerator(1);

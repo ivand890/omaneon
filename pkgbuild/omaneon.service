@@ -12,6 +12,9 @@ UMask=0077
 # own the socket directory under $XDG_RUNTIME_DIR.
 RuntimeDirectory=omaneon
 RuntimeDirectoryMode=0700
+# ProtectHome=read-only would block saving state; this makes only
+# ~/.config/omaneon writable.
+ConfigurationDirectory=omaneon
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

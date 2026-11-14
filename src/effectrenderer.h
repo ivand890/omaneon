@@ -4,6 +4,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <memory>
+#include <functional>
 
 class EffectRenderer
 {
@@ -12,6 +13,8 @@ public:
     static constexpr int Height = 200;
     EffectRenderer();
     ~EffectRenderer();
+    static QString chooseBackend(const QString &forced, bool headless,
+                                 const std::function<bool()> &probe, QString *error);
     bool initialize(QString *error);
     static QStringList effectPaths();
     QJsonArray discover(const QStringList &paths);

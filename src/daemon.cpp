@@ -6,6 +6,7 @@
 #include "hidrawenumerator.h"
 #include "compositeenumerator.h"
 #include <QCoreApplication>
+#include <QBuffer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -45,6 +46,9 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
         enumerator = m_ownedEnumerator.get();
     }
     m_devices = std::make_unique<DeviceManager>(enumerator, pluginPaths);
+    m_effectValues = m_settings.state().value("effects").toObject();
+    m_deviceValues = m_settings.state().value("devices").toObject();
+    connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::restoreDevices);
     m_color = QColor(Theme::readAccent(QDir::homePath()
                                      + "/.local/state/omarchy/current/theme/colors.toml", {}));
     if (!m_color.isValid()) {
@@ -94,6 +98,7 @@ Daemon::~Daemon()
     m_frames.stop();
     m_server.close();
     m_devices->shutdown();
+    m_settings.flush();
 }
 
 bool Daemon::start(QString *error)
@@ -149,11 +154,17 @@ bool Daemon::start(QString *error)
     }
     auto paths = EffectRenderer::effectPaths();
     paths.append(":/effects");
-    m_renderer.discover(paths);
+    m_effects = m_renderer.discover(paths);
     if (!m_renderer.load("solid", {{"color", m_color.name()}}, error)) {
         m_server.close();
         return false;
     }
+    const auto savedId = m_settings.state().value("activeEffect").toString("solid");
+    if (!selectEffect(savedId, {}, error)) {
+        qWarning().noquote() << tr("Cannot restore effect: %1").arg(*error);
+        selectEffect("solid", {}, error);
+    }
+    m_canvas = m_renderer.render(0);
     m_uptime.start();
     m_devices->start();
     m_frames.start(1000 / FramesPerSecond);
@@ -171,6 +182,9 @@ void Daemon::renderFrame()
     elapsed.start();
     const auto devices = m_devices->devices();
     const auto image = m_frameSource ? QImage() : m_renderer.render(m_uptime.elapsed() / 1000.0);
+    if (!image.isNull()) {
+        m_canvas = image;
+    }
     for (const auto &value : devices) {
         const auto device = value.toObject();
         if (device.value("state") == "running") {
@@ -187,6 +201,29 @@ void Daemon::renderFrame()
 
 void Daemon::registerMethods()
 {
+    m_methods.insert("effects.list", [this](const QJsonObject &, Reply reply) {
+        reply({m_effects, {}, {}});
+    });
+    m_methods.insert("canvas.get", [this](const QJsonObject &, Reply reply) {
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::WriteOnly);
+        if (!m_canvas.save(&buffer, "PNG")) {
+            reply({{}, "canvas_unavailable", tr("Canvas is not available.")});
+            return;
+        }
+        reply({QJsonObject{{"width", m_canvas.width()}, {"height", m_canvas.height()},
+                           {"format", "png"}, {"data", QString::fromLatin1(bytes.toBase64())}}, {}, {}});
+    });
+    m_methods.insert("layout.get", [this](const QJsonObject &, Reply reply) {
+        Layout effective;
+        const auto devices = m_devices->devices();
+        for (const auto &value : devices) {
+            const auto id = value.toObject().value("id").toString();
+            effective.placements.insert(id, m_layout.placement(id, devices));
+        }
+        reply({effective.toJson(), {}, {}});
+    });
     m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });
     m_methods.insert("status", [this](const QJsonObject &, Reply reply) {
         reply({QJsonObject{{"version", Cli::Version}, {"protocol", 1},
@@ -212,7 +249,7 @@ void Daemon::registerMethods()
             return;
         }
         QString error;
-        if (!m_renderer.load("solid", {{"color", color}}, &error)) {
+        if (!selectEffect("solid", {{"color", color}}, &error)) {
             reply({{}, "invalid_params", error});
             return;
         }
@@ -223,13 +260,16 @@ void Daemon::registerMethods()
         reply({m_renderer.state(), {}, {}});
     });
     m_methods.insert("effect.set", [this](const QJsonObject &params, Reply reply) {
-        if (!params.value("id").isString() || params.value("id").toString().isEmpty()
+        if ((!params.contains("id") && !params.contains("parameters"))
+            || (params.contains("id") && (!params.value("id").isString()
+                || params.value("id").toString().isEmpty()))
             || (params.contains("parameters") && !params.value("parameters").isObject())) {
             reply({{}, "invalid_params", tr("Expected effect id and optional parameters object.")});
             return;
         }
         QString error;
-        if (!m_renderer.load(params.value("id").toString(), params.value("parameters").toObject(), &error)) {
+        if (!selectEffect(params.value("id").toString(m_renderer.id()),
+                          params.value("parameters").toObject(), &error)) {
             reply({{}, "invalid_params", error});
             return;
         }
@@ -248,7 +288,14 @@ void Daemon::registerMethods()
             return;
         }
         m_devices->setProperty(id.toString(), property.toString(), params.value("value").toVariant(),
-                              [reply](const QString &code, const QString &message) {
+                              [this, reply, params](const QString &code, const QString &message) {
+            if (code.isEmpty()) {
+                const auto id = params.value("id").toString();
+                auto values = m_deviceValues.value(id).toObject();
+                values.insert(params.value("property").toString(), params.value("value"));
+                m_deviceValues.insert(id, values);
+                saveState();
+            }
             reply({QJsonObject{}, code, message});
         });
     });
@@ -289,4 +336,61 @@ void Daemon::dispatch(const QByteArray &line, std::function<void(const QJsonObje
             reply({{"id", id}, {"result", result.value}});
         }
     });
+}
+
+void Daemon::saveState()
+{
+    m_settings.setState({{"version", 1}, {"activeEffect", m_renderer.id()},
+                         {"effects", m_effectValues}, {"devices", m_deviceValues}});
+}
+
+bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString *error)
+{
+    auto values = m_effectValues.value(id).toObject();
+    for (auto it = updates.begin(); it != updates.end(); ++it) {
+        values.insert(it.key(), it.value());
+    }
+    if (!m_renderer.load(id, values, error)) {
+        return false;
+    }
+    values = {};
+    for (const auto &value : m_renderer.state().value("parameters").toArray()) {
+        const auto spec = value.toObject();
+        values.insert(spec.value("property").toString(), spec.value("value"));
+    }
+    if (id == "solid") {
+        m_color = QColor(values.value("color").toString());
+    }
+    m_effectValues.insert(id, values);
+    saveState();
+    return true;
+}
+
+void Daemon::restoreDevices()
+{
+    QSet<QString> present;
+    for (const auto &value : m_devices->devices()) {
+        const auto device = value.toObject();
+        const auto id = device.value("id").toString();
+        present.insert(id);
+        if (device.value("state") != "running" || m_restoredDevices.contains(id)) {
+            continue;
+        }
+        m_restoredDevices.insert(id);
+        const auto values = m_deviceValues.value(id).toObject();
+        for (auto it = values.begin(); it != values.end(); ++it) {
+            const auto property = it.key();
+            m_devices->setProperty(id, property, it.value().toVariant(),
+                [this, id, property](const QString &code, const QString &message) {
+                    if (!code.isEmpty()) {
+                        qWarning().noquote() << tr("Discarding saved device parameter: %1").arg(message);
+                        auto values = m_deviceValues.value(id).toObject();
+                        values.remove(property);
+                        m_deviceValues.insert(id, values);
+                        saveState();
+                    }
+                });
+        }
+    }
+    m_restoredDevices.intersect(present);
 }

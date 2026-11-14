@@ -2,6 +2,7 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <QQuickStyle>
 
 #include "cli.h"
 #include "daemon.h"
@@ -21,7 +22,14 @@ class OmaneonTests : public QObject {
     Q_OBJECT
     VirtualEnumerator m_enumerator;
 
+    QTemporaryDir m_stateDirectory;
 private slots:
+    void init()
+    {
+        const auto path = m_stateDirectory.filePath(QUuid::createUuid().toString());
+        qputenv("OMANEON_CONFIG_DIR", path.toUtf8());
+    }
+
     void cliParsing()
     {
         using C = Cli::Command;
@@ -275,8 +283,13 @@ int runNollieTests(int argc, char **argv);
 
 int runEffectTests(int argc, char **argv);
 
+int runProductTests(int argc, char **argv);
+
 int main(int argc, char **argv)
 {
+    QTemporaryDir config;
+    qputenv("OMANEON_CONFIG_DIR", config.path().toUtf8());
+    QQuickStyle::setStyle("Material");
     QGuiApplication app(argc, argv);
     OmaneonTests tests;
     int result = QTest::qExec(&tests, argc, argv);
@@ -284,6 +297,7 @@ int main(int argc, char **argv)
     result |= runDeviceTests(argc, argv);
     result |= runHidrawTests(argc, argv);
     result |= runNollieTests(argc, argv);
-    return result | runEffectTests(argc, argv);
+    result |= runEffectTests(argc, argv);
+    return result | runProductTests(argc, argv);
 }
 #include "omaneon_tests.moc"
