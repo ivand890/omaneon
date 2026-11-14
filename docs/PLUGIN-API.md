@@ -90,6 +90,15 @@ do not gain a zero prefix. sendFeatureReport maps to HIDIOCSFEATURE, and
 getFeatureReport to HIDIOCGFEATURE: the host seeds byte zero with reportId, and
 the returned array includes that byte. Feature lengths include the report-ID
 byte, must be nonzero, and must fit Linux ioctl encoding (less than 16384 bytes).
+Feature transfers are not split into 64-byte packets: 185- and 725-byte reports
+are passed intact. `sendFeatureReport` returns the transport's actual count,
+including a short nonnegative result; plugins requiring an exact transfer must
+compare it with the requested length. `getFeatureReport` returns the actual
+bytes up to the requested capacity, without padding short results or removing
+the report ID. To distinguish an expected 185-byte response from an unexplained
+186-byte variant, request capacity 186 and require exactly 185 returned bytes.
+Hidraw issues HIDIOCSFEATURE/HIDIOCGFEATURE with the full requested length and
+propagates the ioctl count (or throws on error).
 Writes and feature operations time out after 250 ms; read uses timeoutMs.
 All transport failures and invalid device arguments throw JavaScript Errors.
 
@@ -152,6 +161,8 @@ blocks. Its public packet log records every operation, including attempted
 failures, in order with kind, payload, requested length, timeout, and report ID.
 Separate FIFO queues script normal and feature replies; empty queues simulate
 timeout. nextError fails exactly the next operation. No hardware is accessed.
+`featureResults` scripts exact return counts for feature writes; an empty queue
+returns the full packet length.
 
 QJSEngine is an in-process runtime, not an operating-system security sandbox.
 Plugins are trusted installed code. In particular, ECMAScript module imports

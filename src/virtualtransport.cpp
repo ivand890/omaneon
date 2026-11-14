@@ -38,7 +38,10 @@ QByteArray VirtualTransport::read(int length, int timeoutMs, QString *error)
 qint64 VirtualTransport::sendFeatureReport(const QByteArray &bytes, QString *error)
 {
     record({Packet::SendFeature, bytes, int(bytes.size()), 0, 0});
-    return fail(error) ? -1 : bytes.size();
+    if (fail(error)) {
+        return -1;
+    }
+    return featureResults.isEmpty() ? bytes.size() : featureResults.dequeue();
 }
 
 QByteArray VirtualTransport::getFeatureReport(int reportId, int length, QString *error)

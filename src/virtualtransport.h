@@ -26,6 +26,8 @@ public:
     QList<Packet> packets;
     QQueue<QByteArray> replies;
     QQueue<QByteArray> featureReplies;
+    // Script exact transfer counts, including short writes, without touching hardware.
+    QQueue<qint64> featureResults;
     QString nextError;
 
     qint64 write(const QByteArray &bytes, QString *error) override;

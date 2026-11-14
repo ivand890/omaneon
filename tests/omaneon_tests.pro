@@ -23,6 +23,7 @@ SOURCES += ../src/hidrawenumerator.cpp ../src/hidrawtransport.cpp ../src/composi
 SOURCES += hidraw_tests.cpp
 
 SOURCES += nollie_tests.cpp
+SOURCES += msi_tests.cpp
 
 QT += opengl
 HEADERS += ../src/parameters.h ../src/effectrenderer.h ../src/layout.h ../src/sampler.h

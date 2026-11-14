@@ -18,6 +18,7 @@ plugins that make new hardware easy to add.
 ## Supported devices
 
 - Nollie 8 v2: solid colors verified on hardware (2026-11-14).
+- MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`): not yet verified on hardware.
 - Omaneon Virtual Strip: hardware-free testing.
 
 ## Build
@@ -68,7 +69,8 @@ sudo install -Dm644 pkgbuild/60-omaneon.rules /usr/lib/udev/rules.d/60-omaneon.r
 ```
 
 Reboot, then reconnect the device so the rules take effect. Currently the file
-covers Nollie 8 v2; the daemon opens only endpoints accepted by a matching plugin.
+covers Nollie 8 v2 and MSI MPG Z690 CARBON WIFI; the daemon opens only endpoints
+accepted by a matching plugin.
 
 ## Shortcuts
 

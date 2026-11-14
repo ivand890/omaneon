@@ -1,0 +1,691 @@
+#include "pluginhost.h"
+#include "virtualtransport.h"
+#include <QJSEngine>
+#include <QRandomGenerator>
+#include <QSignalSpy>
+#include <QtTest>
+
+namespace {
+QString pluginPath()
+{
+    return QFINDTESTDATA("../plugins/msi-mystic-light.js");
+}
+
+QByteArray stateImage(int seed = 17)
+{
+    QByteArray image(185, '\0');
+    for (int i = 1; i < 184; ++i) {
+        image[i] = char((i * 7 + seed) % 256);
+    }
+    image[0] = char(0x52);
+    image[184] = 1;
+    return image;
+}
+
+QByteArray query(int command)
+{
+    QByteArray packet(64, char(0xcc));
+    packet[0] = 1;
+    packet[1] = char(command);
+    return packet;
+}
+
+QByteArray versionReply(int version)
+{
+    QByteArray reply(64, '\0');
+    reply[2] = char(version);
+    return reply;
+}
+
+void script(VirtualTransport &io, const QByteArray &state = stateImage())
+{
+    io.featureReplies.enqueue(state);
+    io.replies.enqueue(versionReply(0x12));
+    io.replies.enqueue(versionReply(0x34));
+}
+
+QByteArray expectedEntry()
+{
+    // Independently transcribed from notes 5.2 as complete standard/ARGB/Corsair blocks.
+    QByteArray image(185, '\0');
+    image[0] = char(0x52);
+    const QList<int> standardStarts{1, 11, 21, 64, 74, 84, 94, 104, 114, 124,
+                                   134, 144, 154, 164, 174};
+    for (int base : standardStarts) {
+        QByteArray block = QByteArray::fromHex("01000000280000008000");
+        if (base == 1) {
+            block[4] = char(0x08);
+        } else if (base == 11 || base == 21 || base == 174) {
+            block[4] = char(0x2a);
+        } else if (base == 74) {
+            block = QByteArray::fromHex("25000000a9000000bf00");
+        }
+        image.replace(base, block.size(), block);
+    }
+    const auto argb = QByteArray::fromHex("0100000029000000800028");
+    image.replace(31, argb.size(), argb);
+    image.replace(42, argb.size(), argb);
+    const auto corsair = QByteArray::fromHex("0100000029000000820078");
+    image.replace(53, corsair.size(), corsair);
+    return image;
+}
+
+QList<QRgb> pattern(int count)
+{
+    QList<QRgb> colors;
+    for (int i = 0; i < count; ++i) {
+        colors.append(qRgb((i * 3 + 1) % 256, (i * 5 + 2) % 256, (i * 7 + 3) % 256));
+    }
+    return colors;
+}
+
+QByteArray expectedFrame(const QList<QRgb> &colors, int rainbow1, int rainbow2, int corsair)
+{
+    QByteArray image(725, '\0');
+    image.replace(0, 5, QByteArray::fromHex("5325060000"));
+    // Notes 5.4 byte starts, deliberately independent of the plugin's slot table.
+    const QList<int> starts{5, 23, 41, 47, 167, 287};
+    const QList<int> counts{6, 6, 1, rainbow1, rainbow2, corsair};
+    int source = 0;
+    for (int zone = 0; zone < counts.size(); ++zone) {
+        for (int led = 0; led < counts[zone]; ++led) {
+            const auto rgb = colors[source++];
+            image[starts[zone] + led * 3] = char(qRed(rgb));
+            image[starts[zone] + led * 3 + 1] = char(qGreen(rgb));
+            image[starts[zone] + led * 3 + 2] = char(qBlue(rgb));
+        }
+    }
+    return image;
+}
+
+QVariantMap endpoint()
+{
+    return {{"vendorId", 0x1462}, {"productId", 0x7d30}, {"usagePage", 1},
+            {"usage", 0}, {"collection", 0}, {"interface", 0}};
+}
+
+QJSValue module(PluginHost &host)
+{
+    // Bypass host lifecycle suppression to exercise the plugin's own poison/stopped guards too.
+    return host.findChild<QJSEngine *>()->importModule(pluginPath());
+}
+
+class ScriptedTransport final : public Transport
+{
+public:
+    VirtualTransport io;
+    QQueue<qint64> writeResults;
+    int failAt = -1;
+    int operations = 0;
+
+    qint64 write(const QByteArray &bytes, QString *error) override
+    {
+        arm();
+        const auto result = io.write(bytes, error);
+        return result < 0 || writeResults.isEmpty() ? result : writeResults.dequeue();
+    }
+
+    QByteArray read(int length, int timeout, QString *error) override
+    {
+        arm();
+        return io.read(length, timeout, error);
+    }
+
+    qint64 sendFeatureReport(const QByteArray &bytes, QString *error) override
+    {
+        arm();
+        return io.sendFeatureReport(bytes, error);
+    }
+
+    QByteArray getFeatureReport(int id, int length, QString *error) override
+    {
+        arm();
+        return io.getFeatureReport(id, length, error);
+    }
+
+private:
+    void arm()
+    {
+        if (operations++ == failAt) {
+            io.nextError = "Scripted transport error";
+        }
+    }
+};
+}
+
+class MsiTests : public QObject
+{
+    Q_OBJECT
+private slots:
+    void metadataAndValidate()
+    {
+        PluginMetadata metadata;
+        QString error;
+        bool accepted = false;
+        QVERIFY2(PluginHost::probe(pluginPath(), &metadata, &error, endpoint(), &accepted),
+                 qPrintable(error));
+        QVERIFY(accepted);
+        QCOMPARE(metadata.name, QString("MSI MPG Z690 CARBON WIFI (Mystic Light)"));
+        QCOMPARE(metadata.publisher, QString("Omaneon"));
+        QCOMPARE(metadata.type, QString("hid"));
+        QCOMPARE(metadata.vendorId, 0x1462);
+        QCOMPARE(metadata.productId, 0x7d30);
+        QCOMPARE(metadata.size, QSize(6, 3));
+        QCOMPARE(metadata.ledNames.size(), 13);
+        QCOMPARE(metadata.ledNames.first(), QString("Onboard 1"));
+        QCOMPARE(metadata.ledNames[11], QString("PIPE1 6"));
+        QCOMPARE(metadata.ledNames.last(), QString("JRGB1"));
+        QCOMPARE(metadata.ledPositions.last(), QPoint(0, 2));
+        QCOMPARE(metadata.parameters.size(), 3);
+        const QStringList properties{"jrainbow1Leds", "jrainbow2Leds", "jcorsairLeds"};
+        const QStringList labels{"JRAINBOW1 LEDs", "JRAINBOW2 LEDs", "JCORSAIR LEDs"};
+        for (int i = 0; i < 3; ++i) {
+            const auto spec = metadata.parameters[i];
+            QCOMPARE(spec.value("property").toString(), properties[i]);
+            QCOMPARE(spec.value("label").toString(), labels[i]);
+            QCOMPARE(spec.value("type").toString(), QString("number"));
+            QCOMPARE(spec.value("default").toInt(), 0);
+            QCOMPARE(spec.value("min").toInt(), 0);
+            QCOMPARE(spec.value("max").toInt(), i == 2 ? 120 : 40);
+            QCOMPARE(spec.value("step").toInt(), 1);
+        }
+        const QList<QVariantMap> rejected{
+            {{"usagePage", 0xff00}, {"usage", 1}, {"interface", 1}},
+            {{"usagePage", 1}, {"usage", 1}, {"interface", 2}},
+            {{"usagePage", 0}}, {{"collection", 1}}, {{"vendorId", 0x1463}},
+            {{"productId", 0x7d31}}
+        };
+        for (const auto &overrides : rejected) {
+            auto candidate = endpoint();
+            for (auto it = overrides.cbegin(); it != overrides.cend(); ++it) {
+                candidate.insert(it.key(), it.value());
+            }
+            QVERIFY(PluginHost::probe(pluginPath(), &metadata, &error, candidate, &accepted));
+            QVERIFY(!accepted);
+        }
+        QVERIFY(PluginHost::probe(pluginPath(), &metadata, &error, {}, &accepted));
+        QVERIFY(!accepted);
+        auto otherInterface = endpoint();
+        otherInterface["interface"] = 3;
+        QVERIFY(PluginHost::probe(pluginPath(), &metadata, &error, otherInterface, &accepted));
+        QVERIFY(accepted); // No guessed interface restriction; first collection is the documented selector.
+    }
+
+    void initialReadRefusal_data()
+    {
+        QTest::addColumn<QByteArray>("reply");
+        QTest::addColumn<bool>("transportError");
+        QTest::newRow("184 bytes") << stateImage().left(184) << false;
+        QTest::newRow("186 bytes") << (stateImage() + '\0') << false;
+        auto duplicate = stateImage();
+        duplicate.prepend(char(0x52));
+        QTest::newRow("duplicated ID") << duplicate << false;
+        auto wrong = stateImage();
+        wrong[0] = char(0x53);
+        QTest::newRow("wrong ID") << wrong << false;
+        QTest::newRow("timeout") << QByteArray() << false;
+        QTest::newRow("transport error") << stateImage() << true;
+    }
+
+    void initialReadRefusal()
+    {
+        QFETCH(QByteArray, reply);
+        QFETCH(bool, transportError);
+        VirtualTransport io;
+        io.featureReplies.enqueue(reply);
+        if (transportError) {
+            io.nextError = "Scripted read error";
+        }
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(!host.initialize());
+        QVERIFY(host.failed());
+        QCOMPARE(io.packets.size(), 1);
+        QCOMPARE(io.packets[0].kind, VirtualTransport::Packet::GetFeature);
+        QCOMPARE(io.packets[0].length, 186);
+        QCOMPARE(io.packets[0].reportId, 0x52);
+        QVERIFY(!host.shutdown(false));
+        QVERIFY(!host.renderFrame(pattern(13)));
+        QVERIFY(!module(host).property("Shutdown").call({false}).isError());
+        QVERIFY(!module(host).property("Render").call().isError());
+        QCOMPARE(io.packets.size(), 1);
+    }
+
+    void initializeQueriesAndTemplate_data()
+    {
+        QTest::addColumn<bool>("timeout");
+        QTest::newRow("firmware replies") << false;
+        QTest::newRow("firmware timeouts") << true;
+    }
+
+    void initializeQueriesAndTemplate()
+    {
+        QFETCH(bool, timeout);
+        VirtualTransport io;
+        script(io);
+        if (timeout) {
+            io.replies.clear();
+        }
+        PluginHost host(&io);
+        QSignalSpy messages(&host, &PluginHost::messageLogged);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY2(host.initialize(), qPrintable(host.error()));
+        QCOMPARE(messages.size(), 2);
+        QVERIFY(messages[0][0].toString().contains(timeout ? "timed out" : "1.2"));
+        QVERIFY(messages[1][0].toString().contains(timeout ? "timed out" : "3.4"));
+        QCOMPARE(io.packets.size(), 6);
+        QCOMPARE(io.packets[0].kind, VirtualTransport::Packet::GetFeature);
+        QCOMPARE(io.packets[0].reportId, 0x52);
+        QCOMPARE(io.packets[0].length, 186);
+        for (int i : {1, 3}) {
+            QCOMPARE(io.packets[i].kind, VirtualTransport::Packet::Write);
+            QCOMPARE(io.packets[i].length, 64);
+            QCOMPARE(io.packets[i].bytes, query(i == 1 ? 0xb0 : 0xb6));
+            QCOMPARE(io.packets[i + 1].kind, VirtualTransport::Packet::Read);
+            QCOMPARE(io.packets[i + 1].length, 64);
+            QCOMPARE(io.packets[i + 1].timeoutMs, 100);
+        }
+        QCOMPARE(io.packets[5].kind, VirtualTransport::Packet::SendFeature);
+        QCOMPARE(io.packets[5].length, 185);
+        QCOMPARE(io.packets[5].bytes, expectedEntry());
+        QCOMPARE(uchar(io.packets[5].bytes[184]), 0);
+        QVERIFY(io.featureReplies.isEmpty());
+    }
+
+    void initializeTransferErrors_data()
+    {
+        QTest::addColumn<int>("operation");
+        for (int i = 0; i < 6; ++i) {
+            QTest::newRow(qPrintable(QString("operation %1").arg(i))) << i;
+        }
+    }
+
+    void initializeTransferErrors()
+    {
+        QFETCH(int, operation);
+        ScriptedTransport transport;
+        script(transport.io);
+        transport.failAt = operation;
+        PluginHost host(&transport);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(!host.initialize());
+        QVERIFY(host.error().contains("Scripted transport error"));
+        QCOMPARE(transport.io.packets.size(), operation + 1);
+        QVERIFY(!host.shutdown(true));
+        QVERIFY(!module(host).property("Shutdown").call({true}).isError());
+        QVERIFY(!module(host).property("Render").call().isError());
+        QCOMPARE(transport.io.packets.size(), operation + 1);
+    }
+
+    void initializeShortTransfers_data()
+    {
+        QTest::addColumn<int>("operation");
+        QTest::newRow("application query write") << 1;
+        QTest::newRow("application reply") << 2;
+        QTest::newRow("loader query write") << 3;
+        QTest::newRow("loader reply") << 4;
+        QTest::newRow("direct entry") << 5;
+    }
+
+    void initializeShortTransfers()
+    {
+        QFETCH(int, operation);
+        ScriptedTransport transport;
+        auto &io = transport.io;
+        script(io);
+        if (operation == 1 || operation == 3) {
+            if (operation == 3) {
+                transport.writeResults.enqueue(64);
+            }
+            transport.writeResults.enqueue(63);
+        } else if (operation == 2 || operation == 4) {
+            io.replies[operation == 2 ? 0 : 1] = QByteArray(63, '\0');
+        } else {
+            io.featureResults.enqueue(184);
+        }
+        PluginHost host(&transport);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(!host.initialize());
+        QVERIFY(host.failed());
+        QCOMPARE(io.packets.size(), operation + 1);
+        QVERIFY(!module(host).property("Shutdown").call({false}).isError());
+        QCOMPARE(io.packets.size(), operation + 1);
+    }
+
+    void exactFrame_data()
+    {
+        QTest::addColumn<int>("rainbow1");
+        QTest::addColumn<int>("rainbow2");
+        QTest::addColumn<int>("corsair");
+        QTest::newRow("zero headers") << 0 << 0 << 0;
+        QTest::newRow("partial headers") << 3 << 2 << 5;
+        QTest::newRow("all capacities") << 40 << 40 << 120;
+    }
+
+    void exactFrame()
+    {
+        QFETCH(int, rainbow1);
+        QFETCH(int, rainbow2);
+        QFETCH(int, corsair);
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.setProperty("jrainbow1Leds", rainbow1));
+        QVERIFY(host.setProperty("jrainbow2Leds", rainbow2));
+        QVERIFY(host.setProperty("jcorsairLeds", corsair));
+        QVERIFY(host.initialize());
+        const auto colors = pattern(13 + rainbow1 + rainbow2 + corsair);
+        io.packets.clear();
+        QVERIFY2(host.renderFrame(colors), qPrintable(host.error()));
+        QCOMPARE(io.packets.size(), 1);
+        QCOMPARE(io.packets[0].kind, VirtualTransport::Packet::SendFeature);
+        QCOMPARE(io.packets[0].length, 725);
+        QCOMPARE(io.packets[0].bytes, expectedFrame(colors, rainbow1, rainbow2, corsair));
+        QCOMPARE(io.packets[0].bytes.mid(44, 3), QByteArray(3, '\0'));
+        QCOMPARE(io.packets[0].bytes.mid(647), QByteArray(78, '\0'));
+        QVERIFY(host.renderFrame(QList<QRgb>(colors.size(), qRgb(0, 0, 0))));
+        QCOMPARE(io.packets.size(), 2);
+        QCOMPARE(io.packets.last().bytes,
+                 expectedFrame(QList<QRgb>(colors.size(), qRgb(0, 0, 0)), rainbow1, rainbow2, corsair));
+    }
+
+    void deduplicationAndKeepalive()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.initialize());
+        io.packets.clear();
+        const auto colors = pattern(13);
+        QVERIFY(host.renderFrame(colors));
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            const auto sent = io.packets.size();
+            for (int frame = 1; frame < 60; ++frame) {
+                QVERIFY(host.renderFrame(colors));
+                QCOMPARE(io.packets.size(), sent);
+            }
+            QVERIFY(host.renderFrame(colors));
+            QCOMPARE(io.packets.size(), sent + 1);
+            QCOMPARE(io.packets.last().bytes, io.packets.first().bytes);
+        }
+        auto changed = colors;
+        changed[0] = qRgb(255, 0, 128);
+        QVERIFY(host.renderFrame(changed));
+        QCOMPARE(io.packets.size(), 5);
+        QCOMPARE(io.packets.last().bytes, expectedFrame(changed, 0, 0, 0));
+        for (int frame = 1; frame < 60; ++frame) {
+            QVERIFY(host.renderFrame(changed));
+        }
+        QCOMPARE(io.packets.size(), 5);
+        QVERIFY(host.renderFrame(changed));
+        QCOMPARE(io.packets.size(), 6);
+    }
+
+    void parameterChangesRebuildLayout()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        for (const auto &name : {"jrainbow1Leds", "jrainbow2Leds", "jcorsairLeds"}) {
+            const int max = QString(name) == "jcorsairLeds" ? 120 : 40;
+            for (const QVariant &bad : {QVariant(-1), QVariant(max + 1), QVariant(1.5),
+                                        QVariant("2"), QVariant(true)}) {
+                QVERIFY(!host.setProperty(name, bad));
+            }
+        }
+        QVERIFY(!host.setProperty("saveToFlash", true));
+        QVERIFY(host.initialize());
+        QVERIFY(host.renderFrame(pattern(13)));
+        QVERIFY(host.setProperty("jrainbow1Leds", 2));
+        QVERIFY(host.setProperty("jcorsairLeds", 3));
+        QVERIFY(host.renderFrame(pattern(13)));
+        QCOMPARE(host.metadata().size, QSize(6, 5));
+        QCOMPARE(host.metadata().ledNames.size(), 18);
+        QCOMPARE(host.metadata().ledNames[14], QString("JRAINBOW1 2"));
+        QCOMPARE(host.metadata().ledPositions[14], QPoint(1, 3));
+        QCOMPARE(host.metadata().ledNames[15], QString("JCORSAIR 1"));
+        QCOMPARE(host.metadata().ledPositions[15], QPoint(0, 4));
+        // Layout changes clear stale colors before the caller submits a matching new frame.
+        QCOMPARE(io.packets.last().bytes, expectedFrame(QList<QRgb>(18, qRgb(0, 0, 0)), 2, 0, 3));
+        QVERIFY(host.renderFrame(pattern(18)));
+        QCOMPARE(io.packets.last().bytes, expectedFrame(pattern(18), 2, 0, 3));
+        QVERIFY(host.setProperty("jrainbow1Leds", 0));
+        QVERIFY(host.setProperty("jrainbow2Leds", 40));
+        QVERIFY(host.setProperty("jcorsairLeds", 0));
+        QVERIFY(host.renderFrame(pattern(18)));
+        QCOMPARE(host.metadata().size, QSize(40, 4));
+        QCOMPARE(host.metadata().ledNames.size(), 53);
+        QCOMPARE(host.metadata().ledNames.last(), QString("JRAINBOW2 40"));
+        QCOMPARE(host.metadata().ledPositions.last(), QPoint(39, 3));
+        QVERIFY(host.renderFrame(pattern(53)));
+        QCOMPARE(io.packets.last().bytes, expectedFrame(pattern(53), 0, 40, 0));
+    }
+
+    void shutdownRestore_data()
+    {
+        QTest::addColumn<bool>("suspending");
+        QTest::addColumn<bool>("alreadyDirect");
+        QTest::newRow("normal") << false << false;
+        QTest::newRow("suspending") << true << false;
+        QTest::newRow("originally direct") << false << true;
+    }
+
+    void shutdownRestore()
+    {
+        QFETCH(bool, suspending);
+        QFETCH(bool, alreadyDirect);
+        auto original = stateImage();
+        if (alreadyDirect) {
+            original[74] = char(0x25);
+        }
+        VirtualTransport io;
+        script(io, original);
+        PluginHost host(&io);
+        QSignalSpy messages(&host, &PluginHost::messageLogged);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.initialize());
+        if (alreadyDirect) {
+            QVERIFY(messages[0][0].toString().contains("original pixel colors cannot be restored"));
+        }
+        QVERIFY(host.setProperty("jcorsairLeds", 120));
+        QVERIFY(host.renderFrame(pattern(13)));
+        QVERIFY(host.renderFrame(pattern(133)));
+        auto current = stateImage(91);
+        io.featureReplies.enqueue(current);
+        io.packets.clear();
+        QVERIFY2(host.shutdown(suspending), qPrintable(host.error()));
+        QCOMPARE(io.packets.size(), 3);
+        QCOMPARE(io.packets[0].kind, VirtualTransport::Packet::GetFeature);
+        QCOMPARE(io.packets[0].reportId, 0x52);
+        QCOMPARE(io.packets[0].length, 186);
+        current[184] = 0;
+        original[184] = 0;
+        QCOMPARE(io.packets[1].kind, VirtualTransport::Packet::SendFeature);
+        QCOMPARE(io.packets[1].bytes, current);
+        QCOMPARE(io.packets[2].kind, VirtualTransport::Packet::SendFeature);
+        QCOMPARE(io.packets[2].bytes, original);
+        QVERIFY(!host.renderFrame(pattern(133)));
+        QVERIFY(!module(host).property("Render").call().isError());
+        QVERIFY(!module(host).property("Shutdown").call({suspending}).isError());
+        QCOMPARE(io.packets.size(), 3);
+    }
+
+    void shutdownFailure_data()
+    {
+        QTest::addColumn<QString>("failure");
+        for (const auto &name : {"short read", "extra byte", "wrong ID", "read error",
+                                  "first short write", "second short write", "first error", "second error"}) {
+            QTest::newRow(name) << QString(name);
+        }
+    }
+
+    void shutdownFailure()
+    {
+        QFETCH(QString, failure);
+        ScriptedTransport transport;
+        auto &io = transport.io;
+        script(io);
+        PluginHost host(&transport);
+        QSignalSpy messages(&host, &PluginHost::messageLogged);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.initialize());
+        auto reply = stateImage(91);
+        if (failure == "short read") {
+            reply.chop(1);
+        } else if (failure == "extra byte") {
+            reply.append('\0');
+        } else if (failure == "wrong ID") {
+            reply[0] = char(0x53);
+        } else if (failure == "read error") {
+            transport.failAt = 6;
+        } else if (failure == "first error") {
+            transport.failAt = 7;
+        } else if (failure == "second error") {
+            transport.failAt = 8;
+        } else {
+            if (failure == "second short write") {
+                io.featureResults.enqueue(185);
+            }
+            io.featureResults.enqueue(184);
+        }
+        io.featureReplies.enqueue(reply);
+        io.packets.clear();
+        QVERIFY(!host.shutdown(false));
+        QVERIFY(host.failed());
+        const int attempts = failure.startsWith("second") ? 3 : failure.startsWith("first") ? 2 : 1;
+        QCOMPARE(io.packets.size(), attempts);
+        if (attempts == 1) {
+            QVERIFY(messages.last()[0].toString().contains("restoration was not possible"));
+        }
+        QVERIFY(!module(host).property("Shutdown").call({false}).isError());
+        QVERIFY(!module(host).property("Render").call().isError());
+        QCOMPARE(io.packets.size(), attempts);
+    }
+
+    void frameFailurePoisonsSession_data()
+    {
+        QTest::addColumn<bool>("transportError");
+        QTest::newRow("short frame") << false;
+        QTest::newRow("transport error") << true;
+    }
+
+    void frameFailurePoisonsSession()
+    {
+        QFETCH(bool, transportError);
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.initialize());
+        if (transportError) {
+            io.nextError = "Scripted feature error";
+        } else {
+            io.featureResults.enqueue(724);
+        }
+        io.packets.clear();
+        QVERIFY(!host.renderFrame(pattern(13)));
+        QCOMPARE(io.packets.size(), 1);
+        QCOMPARE(io.packets[0].length, 725);
+        QVERIFY(host.failed());
+        QVERIFY(!host.shutdown(false));
+        QVERIFY(!host.renderFrame(pattern(13)));
+        QVERIFY(!module(host).property("Shutdown").call({false}).isError());
+        QVERIFY(!module(host).property("Render").call().isError());
+        QCOMPARE(io.packets.size(), 1);
+    }
+
+    void randomizedSessionReportAllowlist()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.initialize());
+        QRandomGenerator random(0x7d301462);
+        for (int frame = 0; frame < 2000; ++frame) {
+            if (frame % 7 == 0) {
+                QVERIFY(host.setProperty("jrainbow1Leds", int(random.bounded(41))));
+                QVERIFY(host.setProperty("jrainbow2Leds", int(random.bounded(41))));
+                QVERIFY(host.setProperty("jcorsairLeds", int(random.bounded(121))));
+            }
+            QList<QRgb> colors;
+            for (int led = 0; led < host.metadata().ledNames.size(); ++led) {
+                colors.append(qRgb(random.bounded(256), random.bounded(256), random.bounded(256)));
+            }
+            QVERIFY2(host.renderFrame(colors), qPrintable(host.error()));
+        }
+        io.featureReplies.enqueue(stateImage(63));
+        QVERIFY(host.shutdown(false));
+        int outputs = 0;
+        int settings = 0;
+        int frames = 0;
+        for (const auto &packet : io.packets) {
+            if (packet.kind == VirtualTransport::Packet::SendFeature) {
+                QCOMPARE(packet.length, packet.bytes.size());
+                if (packet.bytes.size() == 185) {
+                    QCOMPARE(uchar(packet.bytes[0]), 0x52);
+                    QCOMPARE(uchar(packet.bytes[184]), 0);
+                    ++settings;
+                } else {
+                    QCOMPARE(packet.bytes.size(), 725);
+                    QCOMPARE(packet.bytes.first(5), QByteArray::fromHex("5325060000"));
+                    QCOMPARE(packet.bytes.mid(44, 3), QByteArray(3, '\0'));
+                    QCOMPARE(packet.bytes.mid(647), QByteArray(78, '\0'));
+                    ++frames;
+                }
+            } else if (packet.kind == VirtualTransport::Packet::Write) {
+                QCOMPARE(packet.length, 64);
+                QVERIFY(packet.bytes == query(0xb0) || packet.bytes == query(0xb6));
+                ++outputs;
+            } else if (packet.kind == VirtualTransport::Packet::GetFeature) {
+                QCOMPARE(packet.reportId, 0x52);
+                QCOMPARE(packet.length, 186);
+            } else {
+                QCOMPARE(packet.kind, VirtualTransport::Packet::Read);
+                QCOMPARE(packet.length, 64);
+            }
+        }
+        QCOMPARE(outputs, 2);
+        QCOMPARE(settings, 3);
+        QVERIFY(frames > 1900);
+    }
+
+    void featureLengthSemantics()
+    {
+        VirtualTransport io;
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        auto *engine = host.findChild<QJSEngine *>();
+        for (int size : {185, 725}) {
+            QByteArray bytes(size, char(0xa5));
+            bytes[0] = char(size == 185 ? 0x52 : 0x53);
+            auto array = engine->newArray(uint(size));
+            for (int i = 0; i < size; ++i) {
+                array.setProperty(uint(i), QJSValue(uchar(bytes[i])));
+            }
+            QCOMPARE(host.sendFeatureReport(array, size).toInt(), size);
+            QCOMPARE(io.packets.last().bytes, bytes);
+            io.featureResults.enqueue(size - 1);
+            QCOMPARE(host.sendFeatureReport(array, size).toInt(), size - 1);
+            for (int received : {size - 1, size}) {
+                io.featureReplies.enqueue(bytes.left(received));
+                auto reply = host.getFeatureReport(uchar(bytes[0]), size);
+                QCOMPARE(reply.property("length").toInt(), received);
+                for (int i = 0; i < received; ++i) {
+                    QCOMPARE(reply.property(uint(i)).toInt(), uchar(bytes[i]));
+                }
+            }
+        }
+    }
+};
+
+int runMsiTests(int argc, char **argv)
+{
+    MsiTests tests;
+    return QTest::qExec(&tests, argc, argv);
+}
+
+#include "msi_tests.moc"
