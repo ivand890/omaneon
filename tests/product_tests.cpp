@@ -1058,16 +1058,26 @@ private slots:
         QTemporaryDir runtime("/tmp/omp.XXXXXX");
         QTemporaryDir plugins;
         QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        QFile plugin(plugins.filePath("virtual.js"));
+        QVERIFY(plugin.open(QIODevice::ReadOnly));
+        auto source = plugin.readAll();
+        plugin.close();
+        source.replace("export function Render() {", "export function Render() {\n"
+            "if (!enabled) throw new Error(\"Mystic Light short feature write\");");
+        write(plugins.filePath("virtual.js"), source);
         VirtualEnumerator enumerator(2);
         auto daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
                                                QStringList{plugins.path()});
         QString error;
         QVERIFY2(daemon->start(&error), qPrintable(error));
         Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
         Translator translator(runtime.filePath("language"), runtime.path());
+        qApp->installTranslator(&translator);
         DaemonClient client(runtime.filePath("daemon.sock"));
         client.startMonitoring(100);
         QQmlApplicationEngine engine;
+        connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("daemonClient", &client);
@@ -1165,6 +1175,45 @@ private slots:
         QVERIFY(editor);
         editor->setSelected("virtual:0");
         QTest::qWait(150);
+        auto *xField = findItem(window->contentItem(), "placement-x");
+        QVERIFY(xField);
+        xField->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto key : QByteArray("0.1234")) {
+            QTest::keyClick(window, key);
+        }
+        QTest::qWait(350);
+        QCOMPARE(xField->property("text").toString(), QString("0.1234"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(editor->placement()["x"].toDouble(), .1234);
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto key : QByteArray("0.9")) {
+            QTest::keyClick(window, key);
+        }
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(xField->property("text").toString(), QString("0.1234"));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Backspace);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(xField->property("text").toString(), QString("0.1234"));
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto key : QByteArray("0.2")) {
+            QTest::keyClick(window, key);
+        }
+        editor->forceActiveFocus();
+        QTRY_COMPARE(editor->placement()["x"].toDouble(), .2);
+        auto *widthField = findItem(window->contentItem(), "placement-width");
+        QVERIFY(widthField);
+        const auto width = editor->placement()["width"];
+        widthField->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Minus);
+        QTest::keyClick(window, Qt::Key_1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(editor->placement()["width"], width);
+        QCOMPARE(widthField->property("text").toString(), QString::number(width.toDouble(), 'f', 4));
+        client.resetPlacement("virtual:0");
+        QTRY_VERIFY(editor->placement()["automatic"].toBool());
         const auto image = window->grabWindow();
         QVERIFY(!image.isNull());
         QVERIFY(image.save(QFINDTESTDATA("../build/tests") + "/window.png"));
@@ -1214,10 +1263,84 @@ private slots:
         QCOMPARE(window->size(), QSize(640, 460));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-small.png"));
         window->resize(1160, 800);
+        // A temporary catalog is deliberately never shipped with the application.
+        write(runtime.filePath("fr.json"), R"({"LED count":"Nombre de LED",
+            "Mystic Light short feature write":"Ecriture incomplete",
+            "Device error: %1":"Erreur appareil : %1",
+            "Omaneon Virtual Strip":"Bande virtuelle",
+            "Rainbow wave":"Vague arc-en-ciel"})");
+        write(runtime.filePath("language"), "fr\n");
+        QTRY_COMPARE(translator.language(), QString("fr"));
+        auto *parameterLabel = findItem(window->contentItem(), "parameterLabel-virtual:0-ledCount");
+        QVERIFY(parameterLabel);
+        QTRY_COMPARE(parameterLabel->property("text").toString(), QString("Nombre de LED"));
+        auto *effectName = findItem(window->contentItem(), "effectName-rainbow");
+        QVERIFY(effectName);
+        QTRY_COMPARE(effectName->property("text").toString(), QString("Vague arc-en-ciel"));
+        auto *deviceName = findItem(window->contentItem(), "deviceName-virtual:0");
+        QVERIFY(deviceName);
+        QTRY_VERIFY(deviceName->property("text").toString().startsWith("Bande virtuelle"));
+        client.setParameter("virtual:0", "enabled", false);
+        auto *deviceError = findItem(window->contentItem(), "deviceError-virtual:0");
+        QVERIFY(deviceError);
+        QTRY_VERIFY2(deviceError->property("text").toString()
+                         .startsWith("Erreur appareil : Ecriture incomplete"),
+                     qPrintable(deviceError->property("text").toString()));
+        window->setHeight(2000);
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-i18n.png"));
+        write(runtime.filePath("language"), "en\n");
+        QTRY_COMPARE(parameterLabel->property("text").toString(), QString("LED count"));
+        QTRY_COMPARE(effectName->property("text").toString(), QString("Rainbow wave"));
+        QTRY_VERIFY(deviceError->property("text").toString().contains("Mystic Light short feature write"));
+
+        const auto original = editor->placement();
+        for (int cancellation = 0; cancellation < 3; ++cancellation) {
+            const auto center = editor->mapToScene(QPointF(editor->width() / 2, editor->height() / 2));
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+            editor->setSelected("virtual:0");
+            client.beginLayoutDrag();
+            auto preview = original;
+            preview["rotation"] = 75;
+            client.setPlacement("virtual:0", preview, false);
+            QTest::qWait(100);
+            QCOMPARE(call(socket, "layout.get").value("result").toObject()["virtual:0"]
+                         .toObject()["rotation"].toDouble(), original["rotation"].toDouble());
+            if (cancellation == 0) {
+                editor->ungrabMouse();
+            } else if (cancellation == 1) {
+                editor->setVisible(false);
+            } else {
+                editor->setEnabled(false);
+            }
+            QTRY_COMPARE(editor->placement()["rotation"], original["rotation"]);
+            editor->setVisible(true);
+            editor->setEnabled(true);
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+        }
+        client.beginLayoutDrag();
+        auto preview = original;
+        preview["rotation"] = 90;
+        client.setPlacement("virtual:0", preview, false);
         daemon.reset();
         QTRY_VERIFY(!client.connected());
         QTest::qWait(150);
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-offline.png"));
+        daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                          QStringList{plugins.path()});
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+        QTRY_VERIFY(client.connected());
+        QTRY_VERIFY(!client.layout().isEmpty());
+        QTRY_COMPARE(editor->placement()["rotation"], original["rotation"]);
+        QLocalSocket reconnected;
+        reconnected.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(reconnected.waitForConnected());
+        auto external = QJsonObject::fromVariantMap(original);
+        external.remove("automatic");
+        external["rotation"] = 105;
+        QVERIFY(!call(reconnected, "layout.set", {{"id", "virtual:0"}, {"placement", external}})
+                     .contains("error"));
+        QTRY_COMPARE(editor->placement()["rotation"].toDouble(), 105.0);
         for (const auto &warning : warnings) {
             qDebug().noquote() << warning.toString();
         }
@@ -1225,9 +1348,12 @@ private slots:
     }
 };
 
+int runI18nTests(int argc, char **argv);
+
 int runProductTests(int argc, char **argv)
 {
     ProductTests tests;
-    return QTest::qExec(&tests, argc, argv);
+    const int result = QTest::qExec(&tests, argc, argv);
+    return result | runI18nTests(argc, argv);
 }
 #include "product_tests.moc"

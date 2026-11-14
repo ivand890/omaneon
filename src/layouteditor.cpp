@@ -14,6 +14,13 @@ Q_COREAPP_STARTUP_FUNCTION(registerLayoutEditor)
 
 LayoutEditor::LayoutEditor(QQuickItem *parent) : QQuickPaintedItem(parent)
 {
+    const auto cancel = [this] {
+        if (m_client && (!isVisible() || !isEnabled())) {
+            m_client->cancelLayoutDrag();
+        }
+    };
+    connect(this, &QQuickItem::visibleChanged, this, cancel);
+    connect(this, &QQuickItem::enabledChanged, this, cancel);
     setAcceptedMouseButtons(Qt::LeftButton);
     setAcceptHoverEvents(true);
     setAntialiasing(true);
@@ -110,9 +117,11 @@ void LayoutEditor::edit(const QString &field, double value)
         return;
     }
     object.insert(field, value);
-    Placement p{object["x"].toDouble(), object["y"].toDouble(), object["width"].toDouble(),
-                object["height"].toDouble(), object["rotation"].toDouble()};
-    apply(Layout::constrained(p), true);
+    Layout validated;
+    QString error;
+    if (Layout::fromJson({{m_selected, object}}, &validated, &error)) {
+        apply(validated.placements.value(m_selected), true);
+    }
 }
 
 void LayoutEditor::manipulate(const QString &operation, double x, double y, bool snap)
@@ -156,7 +165,8 @@ void LayoutEditor::paint(QPainter *painter)
             if (device.value("id") != it.key()) {
                 continue;
             }
-            name = device.value("name").toString();
+            const auto source = device.value("name").toString();
+            name = m_translator ? m_translator->dynamic(source) : source;
             for (const auto &led : device.value("leds").toArray()) {
                 const auto point = Layout::ledPoint(device, led.toObject(), it.value());
                 const QColor color = m_image.isNull() ? QColor(Qt::black)
@@ -260,4 +270,23 @@ void LayoutEditor::wheelEvent(QWheelEvent *event)
     } else {
         event->ignore();
     }
+}
+
+void LayoutEditor::mouseUngrabEvent()
+{
+    if (m_client) {
+        m_client->cancelLayoutDrag();
+    }
+}
+
+void LayoutEditor::setTextTranslator(Translator *translator)
+{
+    if (m_translator) {
+        disconnect(m_translator, nullptr, this, nullptr);
+    }
+    m_translator = translator;
+    if (translator) {
+        connect(translator, &Translator::changed, this, &LayoutEditor::changed);
+    }
+    emit changed();
 }

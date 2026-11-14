@@ -9,12 +9,18 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 4
 
+    function dynamicText(source) {
+        const language = translator.language
+        return translator.dynamic(source || "")
+    }
+
     function apply(value) {
         daemonClient.setParameter(deviceId, spec.property, value)
     }
 
     Label {
-        text: control.spec.label
+        objectName: "parameterLabel-" + control.deviceId + "-" + control.spec.property
+        text: control.dynamicText(control.spec.label)
         Layout.fillWidth: true
         elide: Text.ElideRight
     }
@@ -28,7 +34,7 @@ ColumnLayout {
             to: control.spec.max ?? 100
             stepSize: control.spec.step ?? 0
             value: control.spec.value ?? control.spec.default
-            Accessible.name: control.spec.label
+            Accessible.name: control.dynamicText(control.spec.label)
             onMoved: control.apply(value)
         }
         Label { text: Number(slider.value).toLocaleString(Qt.locale(), 'f', 2) }
@@ -36,7 +42,7 @@ ColumnLayout {
     Switch {
         visible: control.spec.type === "boolean"
         checked: control.spec.value ?? control.spec.default
-        Accessible.name: control.spec.label
+        Accessible.name: control.dynamicText(control.spec.label)
         onToggled: control.apply(checked)
     }
     ComboBox {
@@ -44,8 +50,14 @@ ColumnLayout {
         Layout.fillWidth: true
         model: control.spec.values ?? []
         currentIndex: model.indexOf(control.spec.value ?? control.spec.default)
-        Accessible.name: control.spec.label
-        onActivated: control.apply(currentText)
+        Accessible.name: control.dynamicText(control.spec.label)
+        displayText: control.dynamicText(model[currentIndex])
+        delegate: ItemDelegate {
+            required property string modelData
+            width: parent ? parent.width : implicitWidth
+            text: control.dynamicText(modelData)
+        }
+        onActivated: control.apply(model[currentIndex])
     }
     RowLayout {
         visible: control.spec.type === "color"
@@ -120,13 +132,14 @@ ColumnLayout {
                     }
                 }
             }
-            TextField {
+            ModelTextField {
                 id: hex
-                text: control.spec.value ?? control.spec.default
+                modelText: control.spec.value ?? control.spec.default
+                validator: RegularExpressionValidator { regularExpression: /#[0-9a-fA-F]{6}/ }
                 Accessible.name: qsTr("Hex color")
                 placeholderText: qsTr("#rrggbb")
-                onAccepted: {
-                    control.apply(text)
+                onCommitted: value => {
+                    control.apply(value)
                     picker.close()
                 }
             }
@@ -134,7 +147,7 @@ ColumnLayout {
                 flat: true
                 text: qsTr("Apply")
                 onClicked: {
-                    control.apply(hex.text)
+                    hex.commit()
                     picker.close()
                 }
             }

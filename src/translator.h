@@ -6,6 +6,7 @@
 #include <QLocale>
 #include <QTimer>
 #include <QTranslator>
+#include <QVariantMap>
 
 // Follows the language picked under Omarchy's Setup > Language. Catalogs are
 // flat JSON objects from English source text to translation, one per Omarchy
@@ -20,6 +21,11 @@ class Translator : public QTranslator {
 public:
     explicit Translator(const QString &languageFile = {}, const QString &catalogDirectory = ":/i18n",
                         QObject *parent = nullptr);
+
+    // Exact English source lookup for daemon metadata; QML bindings must read
+    // language as well so a language change re-evaluates the invokable call.
+    Q_INVOKABLE QString dynamic(const QString &source) const;
+    Q_INVOKABLE QVariantMap displayError(const QString &source) const;
 
     QString language() const { return m_language; }
     bool isEmpty() const override { return m_strings.isEmpty(); }

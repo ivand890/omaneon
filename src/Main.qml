@@ -16,6 +16,15 @@ ApplicationWindow {
     Material.theme: Material.Dark
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
+    function dynamicText(source) {
+        const language = translator.language
+        return translator.dynamic(source || "")
+    }
+    function errorText(source) {
+        const parts = translator.displayError(source || "")
+        const message = dynamicText(parts.message)
+        return parts.file ? qsTr("%1 (%2:%3)").arg(message).arg(parts.file).arg(parts.line) : message
+    }
     property bool conflictsDismissed: false
     property bool helpVisible: false
     Binding {
@@ -92,7 +101,7 @@ ApplicationWindow {
                         onClicked: daemonClient.startDaemon()
                     }
                     Label {
-                        text: daemonClient.error
+                        text: win.errorText(daemonClient.error)
                         visible: text.length > 0
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
@@ -162,9 +171,11 @@ ApplicationWindow {
                                 }
                                 enabled: !modelData.error
                                 contentItem: ColumnLayout {
-                                    Label { text: modelData.name; font.bold: true; Layout.fillWidth: true }
+                                    Label { objectName: "effectName-" + modelData.id
+                                        text: win.dynamicText(modelData.name); font.bold: true; Layout.fillWidth: true }
                                     Label {
-                                        text: modelData.error || modelData.description
+                                        text: modelData.error ? qsTr("Effect error: %1").arg(win.errorText(modelData.error))
+                                            : win.dynamicText(modelData.description)
                                         elide: Text.ElideRight
                                         maximumLineCount: 1
                                         Layout.fillWidth: true
@@ -190,6 +201,7 @@ ApplicationWindow {
                                 objectName: "layoutEditor"
                                 anchors.fill: parent
                                 client: daemonClient
+                                textTranslator: translator
                                 accent: theme.accent
                                 activeFocusOnTab: true
                                 LayoutMirroring.enabled: false
@@ -264,12 +276,13 @@ ApplicationWindow {
                                     required property var modelData
                                     Layout.fillWidth: true
                                     Label { text: modelData.label; Layout.preferredWidth: 85 }
-                                    TextField {
+                                    ModelTextField {
                                         Layout.fillWidth: true
                                         enabled: editor.selected.length > 0
-                                        text: Number(editor.placement[modelData.field] ?? 0).toFixed(4)
+                                        objectName: "placement-" + modelData.field
+                                        modelText: Number(editor.placement[modelData.field] ?? 0).toFixed(4)
                                         validator: DoubleValidator { locale: "C" }
-                                        onEditingFinished: editor.edit(modelData.field, Number(text))
+                                        onCommitted: value => editor.edit(modelData.field, Number(value))
                                         Accessible.name: modelData.label
                                     }
                                 }
@@ -352,7 +365,8 @@ ApplicationWindow {
                                 ColumnLayout {
                                     anchors.fill: parent
                                     Label {
-                                        text: qsTr("%1 · %2 · %3 LEDs").arg(modelData.name)
+                                        objectName: "deviceName-" + deviceFrame.modelData.id
+                                        text: qsTr("%1 · %2 · %3 LEDs").arg(win.dynamicText(modelData.name))
                                             .arg(modelData.state === "running" ? qsTr("Running")
                                                 : modelData.state === "starting" ? qsTr("Starting") : qsTr("Failed"))
                                             .arg(modelData.leds.length)
@@ -362,8 +376,11 @@ ApplicationWindow {
                                     }
                                     Label {
                                         visible: modelData.error.length > 0
-                                        text: modelData.error
+                                        objectName: "deviceError-" + deviceFrame.modelData.id
+                                        text: qsTr("Device error: %1").arg(win.errorText(modelData.error))
                                         color: "#ff9999"
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
                                     }
                                     ColumnLayout {
                                         Repeater {
@@ -422,7 +439,7 @@ ApplicationWindow {
                 }
                 Label {
                     visible: daemonClient.error.length > 0
-                    text: daemonClient.error
+                    text: win.errorText(daemonClient.error)
                     color: "#ff9999"
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
