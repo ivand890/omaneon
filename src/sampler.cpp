@@ -4,15 +4,7 @@
 
 QPointF Sampler::point(const QJsonObject &device, const QJsonObject &led, const Placement &p)
 {
-    const auto size = device.value("size").toArray();
-    if (size.size() != 2 || size[0].toDouble() <= 0 || size[1].toDouble() <= 0) {
-        return {p.x, p.y};
-    }
-    const double x = ((led.value("x").toDouble() + 0.5) / size[0].toDouble() - 0.5) * p.width;
-    const double y = ((led.value("y").toDouble() + 0.5) / size[1].toDouble() - 0.5) * p.height;
-    const double angle = qDegreesToRadians(p.rotation);
-    return {qBound(0.0, p.x + p.width / 2 + x * std::cos(angle) - y * std::sin(angle), 1.0),
-            qBound(0.0, p.y + p.height / 2 + x * std::sin(angle) + y * std::cos(angle), 1.0)};
+    return Layout::ledPoint(device, led, p);
 }
 
 QList<QRgb> Sampler::sample(const QImage &image, const QJsonObject &device, const Placement &placement)

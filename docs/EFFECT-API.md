@@ -83,4 +83,4 @@ The CLI supports `effects [--json]`, `effect [--json]`, and
 `effect [id] [name=value ...] [--json]`. Values follow each parameter's declared
 type; booleans use `true` or `false`, colors use `#rrggbb`.
 The window previews the daemon canvas and edits effects and device parameters.
-Layout editing remains a later milestone.
+The canvas editor edits persistent placements through layout.set and layout.reset.

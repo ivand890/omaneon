@@ -45,6 +45,8 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
             new VirtualEnumerator(valid ? qMax(0, count) : 0), new HidrawEnumerator});
         enumerator = m_ownedEnumerator.get();
     }
+    QString layoutError;
+    Layout::fromJson(m_layoutSettings.state().value("placements").toObject(), &m_layout, &layoutError);
     m_devices = std::make_unique<DeviceManager>(enumerator, pluginPaths);
     m_effectValues = m_settings.state().value("effects").toObject();
     m_deviceValues = m_settings.state().value("devices").toObject();
@@ -222,7 +224,50 @@ void Daemon::registerMethods()
             const auto id = value.toObject().value("id").toString();
             effective.placements.insert(id, m_layout.placement(id, devices));
         }
-        reply({effective.toJson(), {}, {}});
+        auto result = effective.toJson();
+        for (auto it = result.begin(); it != result.end(); ++it) {
+            auto entry = it.value().toObject();
+            entry.insert("automatic", !m_layout.placements.contains(it.key()));
+            it.value() = entry;
+        }
+        reply({result, {}, {}});
+    });
+    m_methods.insert("layout.set", [this](const QJsonObject &params, Reply reply) {
+        const auto id = params.value("id").toString();
+        if (id.isEmpty() || !params.value("placement").isObject()) {
+            reply({{}, "invalid_params", tr("Expected device id and placement.")});
+            return;
+        }
+        bool found = false;
+        for (const auto &device : m_devices->devices()) {
+            found |= device.toObject().value("id") == id;
+        }
+        if (!found) {
+            reply({{}, "device_not_found", tr("Unknown device.")});
+            return;
+        }
+        Layout candidate;
+        QString error;
+        if (!Layout::fromJson({{id, params.value("placement")}}, &candidate, &error)) {
+            reply({{}, "invalid_params", error});
+            return;
+        }
+        m_layout.placements.insert(id, candidate.placements.value(id));
+        m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()}});
+        reply({Layout::json(m_layout.placements.value(id)), {}, {}});
+    });
+    m_methods.insert("layout.reset", [this](const QJsonObject &params, Reply reply) {
+        if (params.contains("id")) {
+            if (!params.value("id").isString() || params.value("id").toString().isEmpty()) {
+                reply({{}, "invalid_params", tr("Expected device id.")});
+                return;
+            }
+            m_layout.placements.remove(params.value("id").toString());
+        } else {
+            m_layout.placements.clear();
+        }
+        m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()}});
+        reply({});
     });
     m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });
     m_methods.insert("status", [this](const QJsonObject &, Reply reply) {

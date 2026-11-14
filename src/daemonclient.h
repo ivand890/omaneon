@@ -36,6 +36,10 @@ public:
     QString preview() const { return m_preview; }
     bool previewEnabled() const { return m_previewTimer.isActive(); }
     void setPreviewEnabled(bool enabled);
+    Q_INVOKABLE void setPlacement(const QString &id, const QVariantMap &placement, bool commit = true);
+    Q_INVOKABLE void resetPlacement(const QString &id = {});
+    Q_INVOKABLE void beginLayoutDrag() { m_dragging = true; }
+    Q_INVOKABLE void endLayoutDrag();
     Q_INVOKABLE void selectEffect(const QString &id);
     Q_INVOKABLE void setParameter(const QString &device, const QString &property, const QVariant &value);
     void connectToDaemon();
@@ -60,6 +64,12 @@ private:
     void failAll(const QString &message);
     void readReplies();
     void applyQueued();
+    void sendPlacements();
+    QTimer m_layoutTimer;
+    QMap<QString, QJsonObject> m_layoutEdits;
+    quint64 m_layoutRevision = 0;
+    int m_layoutPending = 0;
+    bool m_dragging = false;
     QTimer m_previewTimer;
     QTimer m_editTimer;
     bool m_previewPending = false;

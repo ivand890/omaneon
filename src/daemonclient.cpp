@@ -6,6 +6,9 @@
 DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     : QObject(parent), m_path(socketPath)
 {
+    m_layoutTimer.setInterval(60);
+    m_layoutTimer.setSingleShot(true);
+    connect(&m_layoutTimer, &QTimer::timeout, this, &DaemonClient::sendPlacements);
     m_previewTimer.setInterval(100);
     m_editTimer.setSingleShot(true);
     m_editTimer.setInterval(60);
@@ -91,8 +94,10 @@ void DaemonClient::refresh()
             emit changed();
         }
     });
-    request("layout.get", {}, [this](const QJsonObject &result, const QString &error) {
-        if (error.isEmpty()) {
+    const auto revision = m_layoutRevision;
+    request("layout.get", {}, [this, revision](const QJsonObject &result, const QString &error) {
+        if (error.isEmpty() && revision == m_layoutRevision && !m_dragging
+            && m_layoutPending == 0 && m_layoutEdits.isEmpty()) {
             m_layout = result.toVariantMap();
             emit changed();
         }
@@ -277,4 +282,65 @@ void DaemonClient::applyQueued()
                 emit changed();
             });
     }
+}
+
+void DaemonClient::setPlacement(const QString &id, const QVariantMap &placement, bool commit)
+{
+    Layout candidate;
+    QString error;
+    auto object = QJsonObject::fromVariantMap(placement);
+    object.remove("automatic");
+    if (!Layout::fromJson({{id, object}}, &candidate, &error)) {
+        m_error = error;
+        emit changed();
+        return;
+    }
+    object = Layout::json(candidate.placements.value(id));
+    auto local = object.toVariantMap();
+    local.insert("automatic", false);
+    m_layout.insert(id, local);
+    m_layoutEdits.insert(id, object);
+    ++m_layoutRevision;
+    emit changed();
+    if (commit) {
+        sendPlacements();
+    } else if (!m_layoutTimer.isActive()) {
+        m_layoutTimer.start();
+    }
+}
+
+void DaemonClient::sendPlacements()
+{
+    m_layoutTimer.stop();
+    const auto edits = m_layoutEdits;
+    m_layoutEdits.clear();
+    for (auto it = edits.begin(); it != edits.end(); ++it) {
+        ++m_layoutPending;
+        request("layout.set", {{"id", it.key()}, {"placement", it.value()}},
+            [this](const QJsonObject &, const QString &error) {
+                --m_layoutPending;
+                m_error = error;
+                emit changed();
+            });
+    }
+}
+
+void DaemonClient::endLayoutDrag()
+{
+    sendPlacements();
+    m_dragging = false;
+}
+
+void DaemonClient::resetPlacement(const QString &id)
+{
+    sendPlacements();
+    ++m_layoutRevision;
+    ++m_layoutPending;
+    request("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}},
+        [this](const QJsonObject &, const QString &error) {
+            --m_layoutPending;
+            m_error = error;
+            refresh();
+            emit changed();
+        });
 }

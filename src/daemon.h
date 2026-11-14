@@ -46,6 +46,7 @@ private:
     bool selectEffect(const QString &id, const QJsonObject &updates, QString *error);
     void restoreDevices();
     Settings m_settings;
+    Settings m_layoutSettings{nullptr, "layout.json"};
     QJsonObject m_effectValues;
     QJsonObject m_deviceValues;
     QSet<QString> m_restoredDevices;

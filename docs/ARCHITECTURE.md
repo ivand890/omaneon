@@ -42,12 +42,23 @@ existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
 
 ## Layout
 
-Layout is an in-memory value class with validated JSON serialization. Each device
+Layout is a value class with validated JSON serialization and independent layout.json persistence. Each device
 ID maps to normalized x, y, width, height and a rotation in degrees about its
 center. Unplaced devices receive full-width horizontal bands in sorted device-ID
 order. Sampler maps each LED cell center into its placement, rotates in normalized
 canvas coordinates, clamps, and reads the nearest pixel. Its single-point kernel
-can later support area averaging. The layout editor and placement persistence are deferred.
+can later support area averaging. The window uses the same Layout geometry for polygons, hit tests, LED points,
+movement, anchored resizing and rotation. Polygons rotate in normalized canvas
+coordinates; LED points clamp to the canvas before nearest-pixel sampling.
+Devices are drawn and hit-tested in sorted ID order, with the last ID topmost.
+The canvas itself is never mirrored in right-to-left locales.
+
+The window paints the preview, outlines, labels, handles and LED dots in one
+LayoutEditor QQuickPaintedItem. QML owns shortcuts and numeric controls; C++
+owns geometry and edits. Drag edits update locally immediately, coalesce every
+60 ms, and flush on release. Layout polls carry a revision and are ignored
+during a drag, while edits are queued/in flight, or after a newer local edit.
+The next successful poll reflects changes from other clients.
 
 ## Device plugins
 
@@ -172,7 +183,9 @@ Missing IDs and unparseable requests use a null response ID.
 | `plugins.list` | Array of `{"name":"…","path":"…","state":"loaded" or "rejected","error":"…"}` |
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
-| `layout.get` | Object keyed by device ID containing effective `{x, y, width, height, rotation}`, including automatic placements |
+| `layout.get` | Object keyed by connected device ID containing effective `{x, y, width, height, rotation, automatic}` |
+| `layout.set` | Params: `{id, placement: {x, y, width, height, rotation}}`; returns the normalized placement |
+| `layout.reset` | Params: `{id?}`; removes one stored placement, or all (including absent devices); returns `{}` |
 | `effect.get` | Active effect ID and parameter specs with values |
 | `effect.set` | Params: `{"id":"rainbow","parameters":{"speed":0.5}}`; either field may be omitted, but not both; updates merge into remembered values and return active state |
 | `color.get` | `{"color":"#rrggbb"}` |
@@ -214,12 +227,22 @@ The window requests a canvas at most every 100 ms while visible, with one reques
 in flight. Parameter controls coalesce edits every 60 ms on the C++ client. CLI status emits a single object containing `running: true`
 and the status fields, or `{"running":false}` when no daemon is listening.
 
+Layout set requires a connected exact device ID and all five finite numeric
+fields. Width and height are in [0.02, 4]; the unrotated rectangle center
+(x + width/2, y + height/2) must lie in [0, 1] on both axes. Rotation normalizes
+to [0, 360). Invalid edits return invalid_params; unknown set IDs return
+device_not_found. Reset also accepts an absent ID to forget its placement.
+Set/reset change the layout used by the very next rendered frame.
+
 ## State
 
 `Settings` stores version 1 JSON in `state.json` under `OMANEON_CONFIG_DIR` when
 set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
 fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
-and `devices` (device ID → plugin parameter values). Layout remains in memory.
+and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
+`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}}`.
+Disconnected device placements are retained. Invalid layout files are renamed
+to `layout.json.bad`; automatic bands are then used.
 Changes are debounced for 500 ms, committed with QSaveFile, and flushed on clean
 shutdown. Corrupt or unsupported state is renamed to `state.json.bad`; defaults
 are used. Storage failures warn once and leave the daemon running in memory.

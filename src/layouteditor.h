@@ -1,0 +1,47 @@
+#pragma once
+#include "daemonclient.h"
+#include "layout.h"
+#include <QQuickPaintedItem>
+#include <QImage>
+
+class LayoutEditor : public QQuickPaintedItem
+{
+    Q_OBJECT
+    Q_PROPERTY(DaemonClient *client READ client WRITE setClient NOTIFY changed)
+    Q_PROPERTY(QString selected READ selected WRITE setSelected NOTIFY changed)
+    Q_PROPERTY(QVariantMap placement READ placement NOTIFY changed)
+    Q_PROPERTY(QColor accent MEMBER m_accent NOTIFY changed)
+public:
+    explicit LayoutEditor(QQuickItem *parent = nullptr);
+    DaemonClient *client() const { return m_client; }
+    void setClient(DaemonClient *client);
+    QString selected() const { return m_selected; }
+    void setSelected(const QString &id);
+    QVariantMap placement() const;
+    Q_INVOKABLE void cycle(int direction);
+    Q_INVOKABLE void edit(const QString &field, double value);
+    Q_INVOKABLE void manipulate(const QString &operation, double x, double y, bool snap = true);
+    void paint(QPainter *painter) override;
+signals:
+    void changed();
+protected:
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
+private:
+    Placement current() const;
+    QMap<QString, Placement> placements() const;
+    QPointF normalized(QPointF point) const;
+    QPointF pixel(QPointF point) const;
+    void apply(const Placement &p, bool commit);
+    DaemonClient *m_client = nullptr;
+    QString m_selected;
+    QColor m_accent = Qt::cyan;
+    QImage m_image;
+    Placement m_origin;
+    QPointF m_start;
+    QPointF m_edges;
+    bool m_rotating = false;
+};

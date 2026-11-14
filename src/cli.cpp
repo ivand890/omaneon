@@ -14,7 +14,8 @@ Cli::Options Cli::parse(const QStringList &arguments)
     const QString command = arguments.first();
     const QHash<QString, Command> commands{{"daemon", Command::Daemon}, {"status", Command::Status},
                                           {"devices", Command::Devices}, {"color", Command::Color},
-                                          {"effects", Command::Effects}, {"effect", Command::Effect},
+                                          {"layout", Command::Layout}, {"effects", Command::Effects},
+                                          {"effect", Command::Effect},
                                           {"--help", Command::Help}, {"--version", Command::Version}};
     result.command = commands.value(command, Command::Error);
     if (result.command == Command::Error) {
@@ -25,9 +26,18 @@ Cli::Options Cli::parse(const QStringList &arguments)
         const auto &argument = arguments[i];
         const bool jsonCommand = result.command == Command::Status || result.command == Command::Devices
             || result.command == Command::Color || result.command == Command::Effects
-            || result.command == Command::Effect;
+            || result.command == Command::Effect || result.command == Command::Layout;
         if (jsonCommand && argument == "--json" && !result.json) {
             result.json = true;
+        } else if (result.command == Command::Layout && argument == "reset"
+                   && result.device.isEmpty() && !result.reset && result.assignments.isEmpty()) {
+            result.reset = true;
+        } else if (result.command == Command::Layout && !result.reset && !result.device.isEmpty()
+                   && argument.contains('=')) {
+            result.assignments.append(argument);
+        } else if (result.command == Command::Layout && result.device.isEmpty()
+                   && !argument.startsWith('-') && !argument.contains('=')) {
+            result.device = argument;
         } else if (result.command == Command::Color && result.color.isEmpty()
                    && QRegularExpression("^#[0-9a-fA-F]{6}$").match(argument).hasMatch()) {
             result.color = argument;
@@ -79,4 +89,56 @@ bool Cli::typedValues(const QStringList &assignments, const QJsonArray &specs,
     }
     *values = parsed;
     return true;
+}
+
+QString Cli::resolveDevice(const QString &prefix, const QStringList &ids, QString *error)
+{
+    if (ids.contains(prefix)) {
+        return prefix;
+    }
+    QStringList matches;
+    for (const auto &id : ids) {
+        if (id.startsWith(prefix)) {
+            matches.append(id);
+        }
+    }
+    if (matches.size() != 1) {
+        *error = QCoreApplication::translate("Cli", "Device prefix is unknown or ambiguous: %1").arg(prefix);
+        return {};
+    }
+    return matches.first();
+}
+
+QString Cli::humanEffect(const QJsonValue &value)
+{
+    QString text;
+    if (value.isArray()) {
+        text = QCoreApplication::translate("Cli", "ID\tNAME\tPARAMETERS\tERROR") + '\n';
+        for (const auto &entry : value.toArray()) {
+            const auto e = entry.toObject();
+            text += e.value("id").toString() + '\t' + e.value("name").toString() + '\t'
+                + QString::number(e.value("parameters").toArray().size()) + '\t'
+                + e.value("error").toString() + '\n';
+        }
+    } else {
+        const auto e = value.toObject();
+        text = e.value("id").toString() + '\n';
+        for (const auto &entry : e.value("parameters").toArray()) {
+            const auto p = entry.toObject();
+            const auto v = p.value("value").toVariant().toString();
+            text += p.value("property").toString() + " = " + v;
+            if (p.contains("min") || p.contains("max")) {
+                text += " [" + p.value("min").toVariant().toString() + ", "
+                    + p.value("max").toVariant().toString() + "]";
+            } else if (p.contains("values")) {
+                QStringList values;
+                for (const auto &choice : p.value("values").toArray()) {
+                    values.append(choice.toString());
+                }
+                text += " [" + values.join(", ") + "]";
+            }
+            text += '\n';
+        }
+    }
+    return text;
 }

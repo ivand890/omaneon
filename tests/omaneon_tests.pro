@@ -37,3 +37,6 @@ HEADERS += ../src/settings.h
 SOURCES += ../src/settings.cpp
 
 SOURCES += product_tests.cpp
+
+HEADERS += ../src/layouteditor.h
+SOURCES += ../src/layouteditor.cpp

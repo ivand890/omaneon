@@ -4,6 +4,7 @@ import QtQuick
 Item {
     id: root
     readonly property string name: qsTr("Solid")
+    readonly property string description: qsTr("Fill every LED with one chosen color.")
     property color accent: "#ffffff"
     property color color: accent
     readonly property var parameters: [

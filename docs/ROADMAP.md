@@ -13,7 +13,7 @@
 4. **Effect engine (done).** Offscreen canvas with OpenGL/software fallback, sampler,
    three native effects (solid, gradient, rainbow wave), discovery, live preview,
    effect and device parameter controls, CLI commands and persistent state.
-5. **Layout editor.** Place, move, rotate and resize devices in the window.
+5. **Layout editor (done).** Place, move, rotate and resize devices in the window.
 6. **Omarchy theme sync.** Theme colors as effect inputs, live.
 7. **MSI Mystic Light plugin.**
 8. **ASUS Aura GPU plugin (SMBus).**

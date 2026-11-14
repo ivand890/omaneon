@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "layout.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -6,7 +7,7 @@
 #include <QSaveFile>
 #include <QDebug>
 
-Settings::Settings(QObject *parent) : QObject(parent)
+Settings::Settings(QObject *parent, const QString &fileName) : QObject(parent)
 {
     QString directory = qEnvironmentVariable("OMANEON_CONFIG_DIR");
     if (!qEnvironmentVariableIsSet("OMANEON_CONFIG_DIR")) {
@@ -16,7 +17,7 @@ Settings::Settings(QObject *parent) : QObject(parent)
         }
         directory = base + "/omaneon";
     }
-    m_path = directory + "/state.json";
+    m_path = directory + '/' + fileName;
     m_timer.setSingleShot(true);
     m_timer.setInterval(500);
     connect(&m_timer, &QTimer::timeout, this, &Settings::flush);
@@ -31,9 +32,14 @@ Settings::Settings(QObject *parent) : QObject(parent)
     const auto document = QJsonDocument::fromJson(file.readAll());
     file.close();
     const auto state = document.object();
-    if (!document.isObject() || state.value("version") != 1
-        || !state.value("effects").isObject() || !state.value("devices").isObject()
-        || !state.value("activeEffect").isString()) {
+    Layout layout;
+    QString error;
+    const bool valid = fileName == "layout.json"
+        ? state.value("placements").isObject()
+            && Layout::fromJson(state.value("placements").toObject(), &layout, &error)
+        : state.value("effects").isObject() && state.value("devices").isObject()
+            && state.value("activeEffect").isString();
+    if (!document.isObject() || state.value("version") != 1 || !valid) {
         warn(tr("Invalid saved state; using defaults."));
         QFile::remove(m_path + ".bad");
         file.rename(m_path + ".bad");

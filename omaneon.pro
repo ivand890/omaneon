@@ -33,3 +33,6 @@ SOURCES += src/parameters.cpp src/effectrenderer.cpp src/layout.cpp src/sampler.
 QT += gui-private
 HEADERS += src/settings.h
 SOURCES += src/settings.cpp
+
+HEADERS += src/layouteditor.h
+SOURCES += src/layouteditor.cpp

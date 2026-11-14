@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <sys/signalfd.h>
 #include <unistd.h>
+#include <cmath>
 
 namespace {
 using Printer = std::function<void(const QJsonValue &, QTextStream &)>;
@@ -125,7 +126,11 @@ int effectCommand(QCoreApplication &app, const Cli::Options &options)
             {}, options.json, [&](const QJsonValue &value, QTextStream &out) {
                 const QJsonDocument document = value.isArray() ? QJsonDocument(value.toArray())
                     : QJsonDocument(value.toObject());
-                out << document.toJson(options.json ? QJsonDocument::Compact : QJsonDocument::Indented);
+                if (options.json) {
+                    out << document.toJson(QJsonDocument::Compact);
+                } else {
+                    out << Cli::humanEffect(value);
+                }
                 out << Qt::endl;
             });
     }
@@ -182,10 +187,105 @@ int effectCommand(QCoreApplication &app, const Cli::Options &options)
                         app.exit(1);
                         return;
                     }
-                    QTextStream(stdout) << QJsonDocument(state).toJson(QJsonDocument::Compact) << Qt::endl;
+                    QTextStream(stdout) << (options.json
+                        ? QString::fromUtf8(QJsonDocument(state).toJson(QJsonDocument::Compact))
+                        : Cli::humanEffect(state)) << Qt::endl;
                     app.exit(0);
                 });
             });
+    });
+    deadline.start(6000);
+    QTimer::singleShot(0, &client, &DaemonClient::connectToDaemon);
+    return app.exec();
+}
+
+int layoutCommand(QCoreApplication &app, const Cli::Options &options)
+{
+    DaemonClient client(daemonSocketPath());
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &app, [&] { app.exit(1); });
+    QObject::connect(&client, &DaemonClient::connectionFailed, &app,
+        [&](bool unavailable, const QString &message) {
+            QTextStream(stderr) << message << Qt::endl;
+            app.exit(unavailable ? 3 : 1);
+        });
+    bool requested = false;
+    const auto print = [&](const QJsonObject &layout) {
+        QTextStream out(stdout);
+        if (options.json) {
+            out << QJsonDocument(layout).toJson(QJsonDocument::Compact) << Qt::endl;
+            return;
+        }
+        out << QObject::tr("DEVICE\tX\tY\tWIDTH\tHEIGHT\tROTATION\tAUTOMATIC") << Qt::endl;
+        for (auto it = layout.begin(); it != layout.end(); ++it) {
+            const auto p = it.value().toObject();
+            out << it.key();
+            for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
+                out << '\t' << p.value(field).toDouble();
+            }
+            out << '\t' << (p.value("automatic").toBool() ? QObject::tr("yes") : QObject::tr("no"));
+            out << Qt::endl;
+        }
+    };
+    QObject::connect(&client, &DaemonClient::changed, &app, [&] {
+        if (!client.connected() || requested) {
+            return;
+        }
+        requested = true;
+        client.request("layout.get", {}, [&](const QJsonObject &layout, const QString &failure) {
+            QString error = failure;
+            QString id;
+            if (!options.device.isEmpty() && error.isEmpty()) {
+                id = Cli::resolveDevice(options.device, layout.keys(), &error);
+            }
+            QJsonObject params;
+            if (!id.isEmpty()) {
+                params.insert("id", id);
+            }
+            if (!options.reset && !options.assignments.isEmpty() && error.isEmpty()) {
+                auto placement = layout.value(id).toObject();
+                placement.remove("automatic");
+                for (const auto &assignment : options.assignments) {
+                    const auto name = assignment.section('=', 0, 0);
+                    bool ok = false;
+                    const double value = assignment.section('=', 1).toDouble(&ok);
+                    if (!placement.contains(name) || !ok || !std::isfinite(value)) {
+                        error = QObject::tr("Invalid placement assignment: %1").arg(assignment);
+                        break;
+                    }
+                    placement.insert(name, value);
+                }
+                params.insert("placement", placement);
+            }
+            if (!error.isEmpty()) {
+                QTextStream(stderr) << error << Qt::endl;
+                app.exit(1);
+                return;
+            }
+            if (!options.reset && options.assignments.isEmpty()) {
+                print(layout);
+                app.exit(0);
+                return;
+            }
+            client.request(options.reset ? "layout.reset" : "layout.set", params,
+                [&](const QJsonObject &, const QString &error) {
+                    if (!error.isEmpty()) {
+                        QTextStream(stderr) << error << Qt::endl;
+                        app.exit(1);
+                        return;
+                    }
+                    client.request("layout.get", {}, [&](const QJsonObject &value, const QString &error) {
+                        if (!error.isEmpty()) {
+                            QTextStream(stderr) << error << Qt::endl;
+                            app.exit(1);
+                            return;
+                        }
+                        print(value);
+                        app.exit(0);
+                    });
+                });
+        });
     });
     deadline.start(6000);
     QTimer::singleShot(0, &client, &DaemonClient::connectToDaemon);
@@ -315,12 +415,16 @@ int main(int argc, char *argv[])
     case Cli::Command::Effects:
     case Cli::Command::Effect:
         return effectCommand(app, options);
+    case Cli::Command::Layout:
+        return layoutCommand(app, options);
     case Cli::Command::Color:
         return colorCommand(app, options);
     case Cli::Command::Help:
         QTextStream(stdout) << QObject::tr("Usage: omaneon [daemon | status [--json] | devices [--json] | "
                                           "color [#rrggbb] [--json] | effects [--json] | "
-                                          "effect [id] [name=value ...] [--json] | --help | --version]") << Qt::endl;
+                                          "effect [id] [name=value ...] [--json] | "
+                                          "layout [reset] [device-id] [field=value ...] [--json] | "
+                                          "--help | --version]") << Qt::endl;
         return 0;
     case Cli::Command::Version:
         QTextStream(stdout) << Cli::Version << Qt::endl;
