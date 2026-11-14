@@ -13,7 +13,12 @@
 namespace {
 QString bundledPlugins()
 {
-    return QFileInfo(QFINDTESTDATA("../plugins/virtual.js")).absolutePath();
+    // Daemon tests must never load the attached motherboard's plugin, even with a virtual enumerator.
+    static QTemporaryDir directory;
+    static const bool copied = QFile::copy(QFINDTESTDATA("../plugins/virtual.js"),
+                                           directory.filePath("virtual.js"))
+        && QFile::copy(QFINDTESTDATA("../plugins/nollie8.js"), directory.filePath("nollie8.js"));
+    return copied ? directory.path() : QString();
 }
 
 bool writePlugin(const QString &directory, const QString &source, const QString &name = "test.js")
@@ -89,6 +94,7 @@ class DeviceTests : public QObject
 private slots:
     void init()
     {
+        QVERIFY(!bundledPlugins().isEmpty());
         const auto path = m_stateDirectory.filePath(QUuid::createUuid().toString());
         qputenv("OMANEON_CONFIG_DIR", path.toUtf8());
     }

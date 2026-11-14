@@ -5,3 +5,8 @@
 [Hypercolor](https://github.com/hyperb1iss/hypercolor), Apache-2.0.
 Protocol documentation used as a reference for
 [docs/protocols/nollie-gen1.md](docs/protocols/nollie-gen1.md); no code ported.
+
+## Protocol references (no code used)
+
+OpenRGB (GPL-2.0-or-later): source for the separate research pass's
+[MSI protocol notes](docs/protocols/msi-mystic-light-185.md); no code used.
