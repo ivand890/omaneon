@@ -1,7 +1,6 @@
 #include "sampler.h"
 #include <QtMath>
 #include <cmath>
-#include <vector>
 
 QPointF Sampler::point(const QJsonObject &device, const QJsonObject &led, const Placement &p)
 {
@@ -11,18 +10,10 @@ QPointF Sampler::point(const QJsonObject &device, const QJsonObject &led, const 
 QList<QRgb> Sampler::sample(const QImage &image, const QJsonObject &device, const Placement &placement)
 {
     struct Sum { quint64 r = 0, g = 0, b = 0; };
-    // Row prefix sums keep large and overlapping footprints cheap, including rotated ones.
-    const int stride = image.width() + 1;
-    std::vector<Sum> rows(size_t(stride) * image.height());
-    const auto rgb = image.convertToFormat(QImage::Format_RGB32);
-    for (int y = 0; y < image.height(); ++y) {
-        const auto *pixels = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
-        for (int x = 0; x < image.width(); ++x) {
-            const auto previous = rows[y * stride + x];
-            rows[y * stride + x + 1] = {previous.r + qRed(pixels[x]),
-                                      previous.g + qGreen(pixels[x]), previous.b + qBlue(pixels[x])};
-        }
-    }
+    // Footprints are read straight from the canvas: they tile a placement, so a frame costs
+    // at most the placed area, with no per-frame table over the whole canvas.
+    const auto rgb = image.format() == QImage::Format_RGB32 || image.format() == QImage::Format_ARGB32
+        ? image : image.convertToFormat(QImage::Format_RGB32);
     const auto size = device.value("size").toArray();
     const double width = size.size() == 2 ? qMax(1.0, size[0].toDouble()) : 1;
     const double height = size.size() == 2 ? qMax(1.0, size[1].toDouble()) : 1;
@@ -61,11 +52,13 @@ QList<QRgb> Sampler::sample(const QImage &image, const QJsonObject &device, cons
             }
             const int start = qBound(0, int(std::ceil(left - 0.5 - 1e-9)), image.width());
             const int end = qBound(0, int(std::ceil(right - 0.5 - 1e-9)), image.width());
+            const auto *pixels = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+            for (int x = start; x < end; ++x) {
+                sum.r += qRed(pixels[x]);
+                sum.g += qGreen(pixels[x]);
+                sum.b += qBlue(pixels[x]);
+            }
             if (end > start) {
-                const auto a = rows[y * stride + start], b = rows[y * stride + end];
-                sum.r += b.r - a.r;
-                sum.g += b.g - a.g;
-                sum.b += b.b - a.b;
                 count += end - start;
             }
         }

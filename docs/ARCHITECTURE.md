@@ -84,7 +84,7 @@ center. Unplaced devices receive full-width horizontal bands in sorted device-ID
 order. Sampler maps each LED cell center into its placement, rotates in normalized
 canvas coordinates, and clamps the center. Each footprint is one device grid cell,
 scaled and rotated by the placement. Pixel centers inside that rectangle contribute
-equally to the RGB average (integer division); row prefix sums keep sampling cheap.
+equally to the RGB average (integer division).
 Footprints clip to the canvas, with the nearest pixel as a fallback when no pixel
 center is covered. The window uses the same Layout geometry for polygons, hit tests, LED points,
 movement, anchored resizing and rotation. Polygons rotate in normalized canvas
