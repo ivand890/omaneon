@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/">
+        <file>fallback-solid.qml</file>
         <file alias="OutputControls.qml">OutputControls.qml</file>
         <file alias="ParameterControl.qml">ParameterControl.qml</file>
         <file alias="effects/rainbow.qml">../effects/rainbow.qml</file>

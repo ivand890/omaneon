@@ -197,20 +197,7 @@ using DeviceReply = std::function<void(const QJsonObject &, const QString &)>;
 
 void deviceResult(DaemonClient *client, const QString &id, const DeviceReply &reply)
 {
-    client->requestValue("devices.list", {}, [id, reply](const QJsonValue &result, const QString &error) {
-        if (!error.isEmpty()) {
-            reply({}, error);
-            return;
-        }
-        for (const auto &entry : result.toArray()) {
-            const auto device = entry.toObject();
-            if (device.value("id") == id) {
-                reply(device, {});
-                return;
-            }
-        }
-        reply({}, QCoreApplication::translate("Cli", "Device went away: %1").arg(id));
-    });
+    client->request("devices.get", {{"id", id}}, reply);
 }
 
 void setDeviceValues(DaemonClient *client, const QString &id, QJsonObject values, const DeviceReply &reply)
@@ -256,7 +243,7 @@ void Cli::requestDevice(DaemonClient *client, const Options &options, DeviceRepl
                 continue;
             }
             if (options.assignments.isEmpty()) {
-                reply(device, {});
+                deviceResult(client, id, reply);
                 return;
             }
             QJsonObject values;

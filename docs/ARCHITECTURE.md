@@ -281,8 +281,8 @@ is owned by the user with mode 0700; the socket allows only that user.
 A lock file serializes startup. An existing listener is preserved; a stale
 socket is removed. The daemon removes its socket on graceful shutdown.
 
-Messages are newline-delimited UTF-8 JSON objects, with at most 1 MiB before
-the newline. Connections support multiple requests and concurrent clients.
+Messages are newline-delimited UTF-8 JSON objects. Request lines are limited to
+1 MiB before the newline; clients accept reply lines up to 4 MiB. Connections support multiple requests and concurrent clients.
 Requests have `{"id": <any JSON value>, "method": "<name>", "params": {}}`;
 `params` is optional (defaults to `{}`) and must be an object. Extra parameter
 keys are ignored for forward compatibility. Responses echo `id` with either
@@ -295,7 +295,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `theme.get` | `{mode, accent, background, foreground, palette: {red, yellow, orange, green, cyan, blue, magenta}}` |
 | `ping` | `{}` |
 | `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
-| `devices.list` | Array of device snapshots (below) |
+| `devices.list` | Array of compact device summaries (below) |
+| `devices.get` | One device snapshot with LEDs; requires `id` |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
 | `plugins.list` | Array of `{"name":"…","path":"…","type":"hid/smbus/virtual","state":"loaded" or "rejected","error":"…"}` |
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
@@ -310,12 +311,20 @@ Missing IDs and unparseable requests use a null response ID.
 
 A device snapshot is `{"id":"virtual:0","name":"Omaneon Virtual Strip",
 "plugin":"virtual.js","type":"virtual","state":"running","error":"",
-"size":[4,1],"leds":[{"name":"LED 1","x":0,"y":0},…],
+"size":[4,1],"ledCount":4,"leds":[{"name":"LED 1","x":0,"y":0},…],
 "parameters":[{"property":"ledCount","label":"LED count","type":"number",
 "default":4,"min":1,"max":16,"step":1,"value":4},…]}`. Parameter entries contain
 the plugin's validated spec plus the current `value`. Error text is empty for
 healthy devices. Status counts all visible devices, including failed/starting
 ones; `fps` is the configured frame-loop target, not measured throughput.
+
+`devices.list` returns compact device summaries: id, name, plugin, type, state,
+error, size, ledCount and parameters, without per-LED metadata. `devices.get {"id":"…"}`
+returns one device with those fields and its `leds` array. The window fetches details
+in C++ for its existing layout-editor device property; `omaneon device <id> --json`
+also fetches details. The host accepts at most 8192 LEDs per device and at most
+64 UTF-8 bytes per LED name. Even maximally JSON-escaped names fit within the
+4 MiB reply limit for one layout; listing many layouts does not multiply LED metadata.
 
 `devices.setProperty` requires nonempty string `id` and `property` and a `value`
 whose type and bounds follow the plugin spec. Invalid updates never fail a

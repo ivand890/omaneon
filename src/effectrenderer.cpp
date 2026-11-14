@@ -363,13 +363,13 @@ QJsonArray EffectRenderer::discover(const QStringList &paths)
             if (d->files.contains(id)) {
                 continue;
             }
-            d->files.insert(id, file.absoluteFilePath());
             Effect candidate;
             QString error;
             candidate.create(file.absoluteFilePath(), {}, d->palette, &error);
             QJsonObject entry{{"id", id}, {"path", file.absoluteFilePath()}, {"error", error},
                               {"name", id}, {"description", ""}, {"parameters", QJsonArray{}}};
             if (error.isEmpty()) {
+                d->files.insert(id, file.absoluteFilePath());
                 entry.insert("name", candidate.root->property("name").toString());
                 entry.insert("description", candidate.root->property("description").toString());
                 entry.insert("parameters", QJsonArray::fromVariantList([&candidate] {
@@ -401,6 +401,22 @@ bool EffectRenderer::load(const QString &id, const QJsonObject &parameters, QStr
     d->active = std::move(candidate);
     d->id = id;
     return true;
+}
+
+bool EffectRenderer::loadFallback(QString *error, const QString &bundledPath)
+{
+    // Emergency startup must bypass user overrides and remembered invalid parameters.
+    const auto previous = d->files.value("solid");
+    d->files.insert("solid", bundledPath);
+    if (load("solid", {}, error)) {
+        return true;
+    }
+    d->files.insert("solid", ":/fallback-solid.qml");
+    if (load("solid", {}, error)) {
+        return true;
+    }
+    d->files.insert("solid", previous);
+    return false;
 }
 
 QImage EffectRenderer::render(double timeSeconds)
@@ -478,7 +494,7 @@ QJsonArray EffectRenderer::catalog(const QJsonObject &remembered) const
     auto entries = d->entries;
     for (qsizetype i = 0; i < entries.size(); ++i) {
         auto entry = entries[i].toObject();
-        if (entry.value("id").toString() == d->id) {
+        if (entry.value("id").toString() == d->id && entry.value("error").toString().isEmpty()) {
             entry.insert("parameters", state().value("parameters"));
         } else {
             auto specs = entry.value("parameters").toArray();
