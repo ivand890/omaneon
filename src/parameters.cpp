@@ -1,4 +1,5 @@
 #include "parameters.h"
+#include "theme.h"
 #include <QJSEngine>
 #include <QRegularExpression>
 #include <QSet>
@@ -43,7 +44,18 @@ bool Parameters::value(const QVariantMap &spec, const QVariant &value)
     return true;
 }
 
-bool Parameters::spec(const QJSValue &item, QJSEngine *engine)
+bool Parameters::themeKey(const QVariant &value)
+{
+    return value.metaType().id() == QMetaType::QString
+        && (Theme::colorKeys() + QStringList{"accent", "background", "foreground"}).contains(value.toString());
+}
+
+bool Parameters::effectValue(const QVariantMap &spec, const QVariant &v)
+{
+    return value(spec, v) || (spec.value("type") == "color" && themeKey(v));
+}
+
+bool Parameters::spec(const QJSValue &item, QJSEngine *engine, bool effect)
 {
     const QVariantMap spec = item.toVariant().toMap();
     const QString property = spec.value("property").toString();
@@ -94,7 +106,9 @@ bool Parameters::spec(const QJSValue &item, QJSEngine *engine)
     } else if (spec.contains("values")) {
         return false;
     }
-    if (!spec.contains("default") || !value(spec, spec.value("default"))) {
+    const bool validDefault = effect ? effectValue(spec, spec.value("default"))
+                                     : value(spec, spec.value("default"));
+    if (!spec.contains("default") || !validDefault) {
         return false;
     }
     return true;

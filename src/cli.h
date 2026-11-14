@@ -5,7 +5,7 @@
 #include <QJsonObject>
 
 namespace Cli {
-enum class Command { Window, Daemon, Status, Devices, Color, Effects, Effect, Layout, Help, Version, Error };
+enum class Command { Window, Daemon, Status, Theme, Devices, Color, Effects, Effect, Layout, Help, Version, Error };
 
 struct Options {
     Command command = Command::Window;

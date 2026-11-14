@@ -11,8 +11,8 @@ Item {
     property real angle: 0
     property real speed: 0
     readonly property var parameters: [
-        {property: "from", label: qsTr("From"), type: "color", default: "#ff0000"},
-        {property: "to", label: qsTr("To"), type: "color", default: "#0000ff"},
+        {property: "from", label: qsTr("From"), type: "color", default: "accent"},
+        {property: "to", label: qsTr("To"), type: "color", default: "background"},
         {property: "angle", label: qsTr("Angle"), type: "number", default: 0, min: 0, max: 360},
         {property: "speed", label: qsTr("Speed"), type: "number", default: 0, min: -10, max: 10}
     ]

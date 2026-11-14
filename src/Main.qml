@@ -8,8 +8,8 @@ ApplicationWindow {
     id: win
     width: 1160
     height: 800
-    minimumWidth: 850
-    minimumHeight: 650
+    minimumWidth: 640
+    minimumHeight: 460
     visible: true
     title: qsTr("Omaneon")
     color: "#0e0e10"
@@ -22,6 +22,18 @@ ApplicationWindow {
         property: "previewEnabled"
         value: win.visible && win.visibility !== Window.Minimized
     }
+    onActiveFocusItemChanged: Qt.callLater(() => {
+        const item = activeFocusItem
+        const flick = page.contentItem
+        if (!item || !flick.contentItem || !item.visible)
+            return
+        const point = item.mapToItem(flick.contentItem, 0, 0)
+        if (point.y < flick.contentY)
+            flick.contentY = Math.max(0, point.y)
+        else if (point.y + item.height > flick.contentY + flick.height)
+            flick.contentY = Math.min(flick.contentHeight - flick.height,
+                                     point.y + item.height - flick.height)
+    })
     Shortcut {
         sequence: "?"
         onActivated: win.helpVisible = !win.helpVisible
@@ -34,265 +46,277 @@ ApplicationWindow {
         anchors.fill: parent
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
-        ColumnLayout {
+        ScrollView {
+            id: page
             anchors.fill: parent
             anchors.margins: 24
-            spacing: 16
-            RowLayout {
-                Layout.fillWidth: true
-                Label { text: qsTr("Omaneon"); font.pixelSize: 30; font.bold: true }
-                Item { Layout.fillWidth: true }
-                Label {
-                    text: daemonClient.connected ? qsTr("Daemon is running") : qsTr("Daemon is not running")
-                    color: daemonClient.connected ? theme.accent : "#aaaaaa"
-                }
-                Button {
-                    text: qsTr("Shortcuts")
-                    onClicked: win.helpVisible = !win.helpVisible
-                }
-            }
+            clip: true
+            contentWidth: availableWidth
             ColumnLayout {
-                visible: !daemonClient.connected
-                Layout.alignment: Qt.AlignHCenter
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Item { Layout.fillHeight: true }
-                Label {
-                    text: qsTr("Daemon is not running")
-                    font.pixelSize: 26
-                    Layout.alignment: Qt.AlignHCenter
-                }
-                Label {
-                    text: qsTr("Start the daemon with:\nsystemctl --user start omaneon")
-                    horizontalAlignment: Text.AlignHCenter
-                    Layout.alignment: Qt.AlignHCenter
-                }
-                Item { Layout.fillHeight: true }
-            }
-            RowLayout {
-                visible: daemonClient.connected
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                spacing: 20
-                ColumnLayout {
-                    Layout.preferredWidth: 240
-                    Layout.maximumWidth: 240
-                    Layout.fillHeight: true
-                    Label { text: qsTr("Effects"); font.pixelSize: 20 }
-                    ListView {
-                        id: effectList
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        clip: true
-                        spacing: 2
-                        model: daemonClient.effects
-                        activeFocusOnTab: true
-                        Keys.onPressed: event => {
-                            if (event.key === Qt.Key_J) {
-                                incrementCurrentIndex()
-                                event.accepted = true
-                            } else if (event.key === Qt.Key_K) {
-                                decrementCurrentIndex()
-                                event.accepted = true
-                            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                                daemonClient.selectEffect(model[currentIndex].id)
-                                event.accepted = true
-                            }
-                        }
-                        delegate: ItemDelegate {
-                            required property var modelData
-                            required property int index
-                            width: ListView.view.width
-                            height: modelData.description || modelData.error ? 58 : 38
-                            highlighted: daemonClient.effect.id === modelData.id
-                            background: Rectangle {
-                                color: parent.highlighted ? "#292930" : "transparent"
-                                radius: theme.radius
-                                border.width: effectList.activeFocus
-                                    && effectList.currentIndex === index ? 2 : 0
-                                border.color: theme.accent
-                            }
-                            enabled: !modelData.error
-                            contentItem: ColumnLayout {
-                                Label { text: modelData.name; font.bold: true; Layout.fillWidth: true }
-                                Label {
-                                    text: modelData.error || modelData.description
-                                    elide: Text.ElideRight
-                                    maximumLineCount: 1
-                                    Layout.fillWidth: true
-                                    color: "#aaaaaa"
-                                }
-                            }
-                            onClicked: {
-                                effectList.currentIndex = index
-                                daemonClient.selectEffect(modelData.id)
-                            }
-                        }
+                width: page.availableWidth
+                spacing: 16
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label { text: qsTr("Omaneon"); font.pixelSize: 30; font.bold: true }
+                    Item { Layout.fillWidth: true }
+                    Label {
+                        text: daemonClient.connected ? qsTr("Daemon is running") : qsTr("Daemon is not running")
+                        color: daemonClient.connected ? theme.accent : "#aaaaaa"
+                    }
+                    Button {
+                        flat: true
+                        text: qsTr("Shortcuts")
+                        onClicked: win.helpVisible = !win.helpVisible
                     }
                 }
                 ColumnLayout {
+                    visible: !daemonClient.connected
+                    Layout.alignment: Qt.AlignHCenter
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    Label { text: qsTr("Canvas preview"); font.pixelSize: 20 }
-                    Item {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        LayoutEditor {
-                            id: editor
-                            objectName: "layoutEditor"
-                            anchors.centerIn: parent
-                            width: Math.min(parent.width, parent.height * 320 / 200)
-                            height: width * 200 / 320
-                            client: daemonClient
-                            accent: theme.accent
-                            activeFocusOnTab: true
-                            LayoutMirroring.enabled: false
-                            LayoutMirroring.childrenInherit: true
-                            Keys.onPressed: event => {
-                                const alt = (event.modifiers & Qt.AltModifier) !== 0
-                                const shift = (event.modifiers & Qt.ShiftModifier) !== 0
-                                const control = (event.modifiers & Qt.ControlModifier) !== 0
-                                if (control && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
-                                    editor.nextItemInFocusChain(!shift).forceActiveFocus(Qt.TabFocusReason)
-                                    event.accepted = true
-                                    return
-                                }
-                                const step = alt ? 0.0025 : shift ? 0.125 : 0.025
-                                event.accepted = true
-                                switch (event.key) {
-                                case Qt.Key_Tab: editor.cycle(shift ? -1 : 1); break
-                                case Qt.Key_Backtab: editor.cycle(-1); break
-                                case Qt.Key_Escape: editor.selected = ""; break
-                                case Qt.Key_Left: editor.manipulate("move", -step, 0, !alt); break
-                                case Qt.Key_Right: editor.manipulate("move", step, 0, !alt); break
-                                case Qt.Key_Up: editor.manipulate("move", 0, -step, !alt); break
-                                case Qt.Key_Down: editor.manipulate("move", 0, step, !alt); break
-                                case Qt.Key_Plus: case Qt.Key_Equal:
-                                    editor.manipulate("scale", 1.05, 0, !alt); break
-                                case Qt.Key_Minus: editor.manipulate("scale", 1 / 1.05, 0, !alt); break
-                                case Qt.Key_BracketLeft:
-                                    editor.manipulate("rotate", alt ? -1 : -15, 0, !alt); break
-                                case Qt.Key_BracketRight:
-                                    editor.manipulate("rotate", alt ? 1 : 15, 0, !alt); break
-                                case Qt.Key_W:
-                                    editor.manipulate("resize", shift ? step : -step, 0, !alt); break
-                                case Qt.Key_H:
-                                    editor.manipulate("resize", 0, shift ? step : -step, !alt); break
-                                case Qt.Key_0:
-                                    if (editor.selected.length > 0)
-                                        daemonClient.resetPlacement(editor.selected)
-                                    break
-                                default: event.accepted = false
-                                }
-                            }
-                        }
+                    Item { Layout.fillHeight: true }
+                    Label {
+                        text: qsTr("Daemon is not running")
+                        font.pixelSize: 26
+                        Layout.alignment: Qt.AlignHCenter
                     }
                     Label {
-                        text: qsTr("320 × 200 · %1").arg(daemonClient.status.renderBackend ?? "")
-                        color: "#aaaaaa"
+                        text: qsTr("Start the daemon with:\nsystemctl --user start omaneon")
+                        horizontalAlignment: Text.AlignHCenter
+                        Layout.alignment: Qt.AlignHCenter
                     }
+                    Item { Layout.fillHeight: true }
                 }
-                ScrollView {
-                    Layout.preferredWidth: 260
-                    Layout.maximumWidth: 260
-                    Layout.fillHeight: true
-                    clip: true
-                    contentWidth: availableWidth
+                GridLayout {
+                    visible: daemonClient.connected
+                    columns: page.availableWidth < 900 ? 1 : 3
+                    rowSpacing: 16
+                    Layout.fillWidth: true
+                    columnSpacing: 20
                     ColumnLayout {
-                        width: parent.width
-                        Label { text: qsTr("Placement"); font.pixelSize: 20 }
-                        Label {
-                            text: editor.selected || qsTr("Select a device on the canvas")
+                        Layout.preferredWidth: 200
+                        Layout.fillWidth: page.availableWidth < 900
+                        Layout.alignment: Qt.AlignTop
+                        Label { text: qsTr("Effects"); font.pixelSize: 20 }
+                        ListView {
+                            id: effectList
                             Layout.fillWidth: true
-                            elide: Text.ElideRight
-                        }
-                        Repeater {
-                            model: [
-                                {field: "x", label: qsTr("X")},
-                                {field: "y", label: qsTr("Y")},
-                                {field: "width", label: qsTr("Width")},
-                                {field: "height", label: qsTr("Height")},
-                                {field: "rotation", label: qsTr("Rotation")}
-                            ]
-                            RowLayout {
+                            Layout.preferredHeight: contentHeight
+                            interactive: false
+                            clip: true
+                            spacing: 2
+                            model: daemonClient.effects
+                            activeFocusOnTab: true
+                            Keys.onPressed: event => {
+                                if (event.key === Qt.Key_J) {
+                                    incrementCurrentIndex()
+                                    event.accepted = true
+                                } else if (event.key === Qt.Key_K) {
+                                    decrementCurrentIndex()
+                                    event.accepted = true
+                                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                    daemonClient.selectEffect(model[currentIndex].id)
+                                    event.accepted = true
+                                }
+                            }
+                            delegate: ItemDelegate {
                                 required property var modelData
-                                Layout.fillWidth: true
-                                Label { text: modelData.label; Layout.preferredWidth: 85 }
-                                TextField {
-                                    Layout.fillWidth: true
-                                    enabled: editor.selected.length > 0
-                                    text: Number(editor.placement[modelData.field] ?? 0).toFixed(4)
-                                    validator: DoubleValidator { locale: "C" }
-                                    onEditingFinished: editor.edit(modelData.field, Number(text))
-                                    Accessible.name: modelData.label
+                                required property int index
+                                width: ListView.view.width
+                                height: modelData.description || modelData.error ? 58 : 38
+                                highlighted: daemonClient.effect.id === modelData.id
+                                background: Rectangle {
+                                    color: parent.highlighted ? "#292930" : "transparent"
+                                    radius: theme.radius
+                                    border.width: effectList.activeFocus
+                                        && effectList.currentIndex === index ? 2 : 0
+                                    border.color: theme.accent
+                                }
+                                enabled: !modelData.error
+                                contentItem: ColumnLayout {
+                                    Label { text: modelData.name; font.bold: true; Layout.fillWidth: true }
+                                    Label {
+                                        text: modelData.error || modelData.description
+                                        elide: Text.ElideRight
+                                        maximumLineCount: 1
+                                        Layout.fillWidth: true
+                                        color: "#aaaaaa"
+                                    }
+                                }
+                                onClicked: {
+                                    effectList.currentIndex = index
+                                    daemonClient.selectEffect(modelData.id)
                                 }
                             }
                         }
-                        RowLayout {
-                            Button {
-                                text: qsTr("Reset")
-                                enabled: editor.selected.length > 0
-                                onClicked: daemonClient.resetPlacement(editor.selected)
-                            }
-                            Button {
-                                text: qsTr("Reset all")
-                                onClicked: daemonClient.resetPlacement()
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignTop
+                        Label { text: qsTr("Canvas preview"); font.pixelSize: 20 }
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: width * 200 / 320
+                            LayoutEditor {
+                                id: editor
+                                objectName: "layoutEditor"
+                                anchors.fill: parent
+                                client: daemonClient
+                                accent: theme.accent
+                                activeFocusOnTab: true
+                                LayoutMirroring.enabled: false
+                                LayoutMirroring.childrenInherit: true
+                                Keys.onPressed: event => {
+                                    const alt = (event.modifiers & Qt.AltModifier) !== 0
+                                    const shift = (event.modifiers & Qt.ShiftModifier) !== 0
+                                    const control = (event.modifiers & Qt.ControlModifier) !== 0
+                                    if (control && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+                                        editor.nextItemInFocusChain(!shift).forceActiveFocus(Qt.TabFocusReason)
+                                        event.accepted = true
+                                        return
+                                    }
+                                    const step = alt ? 0.0025 : shift ? 0.125 : 0.025
+                                    event.accepted = true
+                                    switch (event.key) {
+                                    case Qt.Key_Tab: editor.cycle(shift ? -1 : 1); break
+                                    case Qt.Key_Backtab: editor.cycle(-1); break
+                                    case Qt.Key_Escape: editor.selected = ""; break
+                                    case Qt.Key_Left: editor.manipulate("move", -step, 0, !alt); break
+                                    case Qt.Key_Right: editor.manipulate("move", step, 0, !alt); break
+                                    case Qt.Key_Up: editor.manipulate("move", 0, -step, !alt); break
+                                    case Qt.Key_Down: editor.manipulate("move", 0, step, !alt); break
+                                    case Qt.Key_Plus: case Qt.Key_Equal:
+                                        editor.manipulate("scale", 1.05, 0, !alt); break
+                                    case Qt.Key_Minus: editor.manipulate("scale", 1 / 1.05, 0, !alt); break
+                                    case Qt.Key_BracketLeft:
+                                        editor.manipulate("rotate", alt ? -1 : -15, 0, !alt); break
+                                    case Qt.Key_BracketRight:
+                                        editor.manipulate("rotate", alt ? 1 : 15, 0, !alt); break
+                                    case Qt.Key_W:
+                                        editor.manipulate("resize", shift ? step : -step, 0, !alt); break
+                                    case Qt.Key_H:
+                                        editor.manipulate("resize", 0, shift ? step : -step, !alt); break
+                                    case Qt.Key_0:
+                                        if (editor.selected.length > 0)
+                                            daemonClient.resetPlacement(editor.selected)
+                                        break
+                                    default: event.accepted = false
+                                    }
+                                }
                             }
                         }
-                        Label { text: qsTr("Effect parameters"); font.pixelSize: 20 }
-                        Repeater {
-                            model: (daemonClient.effect.parameters ?? []).length
-                            ParameterControl {
-                                required property int index
-                                spec: daemonClient.effect.parameters[index]
+                        Label {
+                            text: qsTr("320 × 200 · %1 · %2 ms")
+                                .arg(daemonClient.status.renderBackend ?? "")
+                                .arg(Number(daemonClient.status.renderMs ?? 0).toFixed(2))
+                            color: "#aaaaaa"
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.preferredWidth: 260
+                        Layout.fillWidth: page.availableWidth < 900
+                        Layout.alignment: Qt.AlignTop
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Label { text: qsTr("Placement"); font.pixelSize: 20 }
+                            Label {
+                                text: editor.selected || qsTr("Select a device on the canvas")
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            Repeater {
+                                model: editor.selected.length === 0 ? [] : [
+                                    {field: "x", label: qsTr("X")},
+                                    {field: "y", label: qsTr("Y")},
+                                    {field: "width", label: qsTr("Width")},
+                                    {field: "height", label: qsTr("Height")},
+                                    {field: "rotation", label: qsTr("Rotation")}
+                                ]
+                                RowLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Label { text: modelData.label; Layout.preferredWidth: 85 }
+                                    TextField {
+                                        Layout.fillWidth: true
+                                        enabled: editor.selected.length > 0
+                                        text: Number(editor.placement[modelData.field] ?? 0).toFixed(4)
+                                        validator: DoubleValidator { locale: "C" }
+                                        onEditingFinished: editor.edit(modelData.field, Number(text))
+                                        Accessible.name: modelData.label
+                                    }
+                                }
+                            }
+                            RowLayout {
+                                visible: editor.selected.length > 0
+                                Button {
+                                    flat: true
+                                    text: qsTr("Reset")
+                                    enabled: editor.selected.length > 0
+                                    onClicked: daemonClient.resetPlacement(editor.selected)
+                                }
+                                Button {
+                                    flat: true
+                                    text: qsTr("Reset all")
+                                    onClicked: daemonClient.resetPlacement()
+                                }
+                            }
+                            Label { text: qsTr("Effect parameters"); font.pixelSize: 20 }
+                            Repeater {
+                                model: (daemonClient.effect.parameters ?? []).length
+                                ParameterControl {
+                                    required property int index
+                                    spec: daemonClient.effect.parameters[index]
+                                }
                             }
                         }
                     }
                 }
-            }
-            Label {
-                visible: daemonClient.connected
-                text: qsTr("Devices")
-                font.pixelSize: 20
-            }
-            ScrollView {
-                visible: daemonClient.connected
-                Layout.fillWidth: true
-                Layout.preferredHeight: 215
-                clip: true
-                contentWidth: availableWidth
+                Label {
+                    visible: daemonClient.connected
+                    text: qsTr("Devices")
+                    font.pixelSize: 20
+                }
                 ColumnLayout {
-                    width: parent.width
-                    Label { visible: daemonClient.devices.length === 0; text: qsTr("No devices found") }
-                    Repeater {
-                        model: daemonClient.devices.length
-                        Frame {
-                            id: deviceFrame
-                            required property int index
-                            property var modelData: daemonClient.devices[index]
-                            Layout.fillWidth: true
-                            ColumnLayout {
-                                anchors.fill: parent
-                                Label {
-                                    text: qsTr("%1 · %2 · %3 LEDs").arg(modelData.name)
-                                        .arg(modelData.state === "running" ? qsTr("Running")
-                                            : modelData.state === "starting" ? qsTr("Starting") : qsTr("Failed"))
-                                        .arg(modelData.leds.length)
-                                    font.bold: true
-                                }
-                                Label {
-                                    visible: modelData.error.length > 0
-                                    text: modelData.error
-                                    color: "#ff9999"
-                                }
-                                RowLayout {
-                                    Repeater {
-                                        model: deviceFrame.modelData.parameters.length
-                                        ParameterControl {
-                                            required property int index
-                                            spec: deviceFrame.modelData.parameters[index]
-                                            deviceId: deviceFrame.modelData.id
-                                            Layout.preferredWidth: 240
+                    visible: daemonClient.connected
+                    Layout.fillWidth: true
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: Math.max(1, Math.floor(page.availableWidth / 360))
+                        Label { visible: daemonClient.devices.length === 0; text: qsTr("No devices found") }
+                        Repeater {
+                            model: daemonClient.devices.length
+                            Frame {
+                                id: deviceFrame
+                                required property int index
+                                property var modelData: daemonClient.devices[index]
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: 420
+                                Layout.alignment: Qt.AlignTop
+                                ColumnLayout {
+                                    anchors.fill: parent
+                                    Label {
+                                        text: qsTr("%1 · %2 · %3 LEDs").arg(modelData.name)
+                                            .arg(modelData.state === "running" ? qsTr("Running")
+                                                : modelData.state === "starting" ? qsTr("Starting") : qsTr("Failed"))
+                                            .arg(modelData.leds.length)
+                                        font.bold: true
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                    }
+                                    Label {
+                                        visible: modelData.error.length > 0
+                                        text: modelData.error
+                                        color: "#ff9999"
+                                    }
+                                    ColumnLayout {
+                                        Repeater {
+                                            model: deviceFrame.modelData.parameters.length
+                                            ParameterControl {
+                                                required property int index
+                                                spec: deviceFrame.modelData.parameters[index]
+                                                deviceId: deviceFrame.modelData.id
+                                                Layout.preferredWidth: 240
+                                            }
                                         }
                                     }
                                 }
@@ -300,18 +324,18 @@ ApplicationWindow {
                         }
                     }
                 }
-            }
-            Label {
-                visible: daemonClient.error.length > 0
-                text: daemonClient.error
-                color: "#ff9999"
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
+                Label {
+                    visible: daemonClient.error.length > 0
+                    text: daemonClient.error
+                    color: "#ff9999"
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                }
             }
         }
         Rectangle {
             anchors.centerIn: parent
-            width: 510
+            width: Math.min(510, parent.width - 24)
             height: 370
             radius: theme.radius
             color: "#242428"

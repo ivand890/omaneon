@@ -4,6 +4,7 @@
 #include "effectrenderer.h"
 #include "layout.h"
 #include "settings.h"
+#include "theme.h"
 #include <QSet>
 #include <QColor>
 #include <QElapsedTimer>
@@ -45,12 +46,12 @@ private:
     void saveState();
     bool selectEffect(const QString &id, const QJsonObject &updates, QString *error);
     void restoreDevices();
+    Theme m_theme{{}, nullptr, {}, false};
     Settings m_settings;
     Settings m_layoutSettings{nullptr, "layout.json"};
     QJsonObject m_effectValues;
     QJsonObject m_deviceValues;
     QSet<QString> m_restoredDevices;
-    QJsonArray m_effects;
     QImage m_canvas;
     QString m_path;
     QLocalServer m_server;
@@ -62,6 +63,8 @@ private:
     QTimer m_frames;
     QColor m_color;
     EffectRenderer m_renderer;
+    double m_renderMs = 0;
+    int m_renderSamples = 0;
     Layout m_layout;
     FrameSource m_frameSource;
 };

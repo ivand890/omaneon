@@ -192,7 +192,7 @@ private slots:
     {
         QTemporaryDir dir;
         Theme theme(dir.path());
-        QCOMPARE(theme.accent(), QString("#FFD60A"));
+        QCOMPARE(theme.accent(), QString("#ffd60a"));
         QCOMPARE(theme.accentForeground(), QString("black"));
         QVERIFY(Theme::readAccent(dir.filePath("missing"), {}).isEmpty());
     }
@@ -287,6 +287,8 @@ int runProductTests(int argc, char **argv);
 
 int main(int argc, char **argv)
 {
+    QTemporaryDir theme;
+    qputenv("OMANEON_THEME_DIR", theme.path().toUtf8());
     QTemporaryDir config;
     qputenv("OMANEON_CONFIG_DIR", config.path().toUtf8());
     QQuickStyle::setStyle("Material");

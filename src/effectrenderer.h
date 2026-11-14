@@ -19,6 +19,8 @@ public:
     static QStringList effectPaths();
     QJsonArray discover(const QStringList &paths);
     bool load(const QString &id, const QJsonObject &parameters, QString *error);
+    void setTheme(const QJsonObject &palette);
+    QJsonArray catalog(const QJsonObject &remembered = {}) const;
     QImage render(double timeSeconds);
     QString backend() const;
     QString id() const;

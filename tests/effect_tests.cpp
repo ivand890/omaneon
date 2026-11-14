@@ -2,6 +2,9 @@
 #include "layout.h"
 #include "sampler.h"
 #include "daemon.h"
+#include "theme.h"
+#include "parameters.h"
+#include "cli.h"
 #include "virtualenumerator.h"
 #include <QFile>
 #include <QJsonDocument>
@@ -53,13 +56,238 @@ private slots:
         qputenv("OMANEON_CONFIG_DIR", path.toUtf8());
     }
 
+    void bundledPerformance_data()
+    {
+        QTest::addColumn<QString>("id");
+        for (const auto &id : {"solid", "rainbow", "gradient", "breathe", "aurora"}) {
+            QTest::newRow(id) << QString(id);
+        }
+    }
+
+    void bundledPerformance()
+    {
+        QFETCH(QString, id);
+        EffectRenderer renderer;
+        QString error;
+        QVERIFY(renderer.initialize(&error));
+        QCOMPARE(renderer.backend(), QString("software"));
+        renderer.discover({effects()});
+        QVERIFY2(renderer.load(id, {}, &error), qPrintable(error));
+        QVERIFY(!renderer.render(0).isNull());
+        QElapsedTimer timer;
+        timer.start();
+        for (int frame = 1; frame <= 60; ++frame) {
+            QVERIFY(!renderer.render(frame / 30.0).isNull());
+        }
+        // 6 ms/frame leaves headroom for loaded CI, but rejects a per-pixel binding grid.
+        QVERIFY2(timer.elapsed() < 360, qPrintable(QString("%1: %2 ms for 60 frames")
+                                                  .arg(id).arg(timer.elapsed())));
+    }
+
+    void auroraBands()
+    {
+        EffectRenderer renderer;
+        QString error;
+        QVERIFY(renderer.initialize(&error));
+        renderer.discover({effects()});
+        QVERIFY(renderer.load("aurora", {{"speed", 0}, {"scale", 0.5}}, &error));
+        const auto tiled = renderer.render(0);
+        for (int y = 0; y < tiled.height(); ++y) {
+            for (int x = 0; x < tiled.width() / 2; ++x) {
+                QVERIFY(near(tiled.pixel(x, y), tiled.pixel(x + tiled.width() / 2, y), 3));
+            }
+        }
+        QVERIFY(renderer.load("aurora", {{"speed", 0.1}}, &error));
+        const auto first = renderer.render(0.7);
+        QCOMPARE(first, renderer.render(0.7));
+        QVERIFY(first != renderer.render(2.3));
+        auto colors = Theme::readPalette("/nonexistent");
+        for (const auto &key : {"red", "yellow", "orange", "green", "cyan", "blue", "magenta"}) {
+            colors.insert(key, "#334455");
+        }
+        renderer.setTheme(colors);
+        QVERIFY(first != renderer.render(0.7));
+        QVERIFY(renderer.load("aurora", {{"intensity", 0}}, &error));
+        const auto black = renderer.render(2.3);
+        for (int y = 0; y < black.height(); ++y) {
+            for (int x = 0; x < black.width(); ++x) {
+                QCOMPARE(black.pixel(x, y), qRgb(0, 0, 0));
+            }
+        }
+    }
+
+    void paletteParsing()
+    {
+        QTemporaryDir dir;
+        auto defaults = Theme::readPalette(dir.filePath("missing"));
+        QCOMPARE(defaults.value("background"), QJsonValue("#000000"));
+        write(dir.filePath("colors.toml"),
+              " mode = 'light' # comment\n accent = '#aBc' # hi\n"
+              "background = \"#123456\"\nforeground = '#badhex'\nred = '#1234567'\n"
+              "yellow = '#123'\norange = '#234'\ngreen = '#345'\ncyan = '#456'\n"
+              "blue = '#567'\nmagenta = '#678'\n");
+        auto colors = Theme::readPalette(dir.filePath("colors.toml"));
+        QCOMPARE(colors.value("mode"), QJsonValue("light"));
+        QCOMPARE(colors.value("accent"), QJsonValue("#aabbcc"));
+        QCOMPARE(colors.value("background"), QJsonValue("#123456"));
+        QCOMPARE(colors.value("foreground"), defaults.value("foreground"));
+        QCOMPARE(colors.value("red"), defaults.value("red"));
+        QCOMPARE(colors.value("magenta"), QJsonValue("#667788"));
+        write(dir.filePath("colors.toml"), "accent = '#123' garbage\nmode = 'unknown'\n");
+        QCOMPARE(Theme::readPalette(dir.filePath("colors.toml")), defaults);
+        QVERIFY(!Parameters::value({{"type", "color"}}, "accent"));
+        QCOMPARE(Cli::parse({"theme", "--json"}).command, Cli::Command::Theme);
+        QVERIFY(Cli::parse({"theme", "--json"}).json);
+        QCOMPARE(Cli::parse({"theme", "extra"}).command, Cli::Command::Error);
+    }
+
+    void themeKeepsRoot()
+    {
+        QTemporaryDir dir;
+        write(dir.filePath("counter.qml"),
+              "import QtQuick\nItem {\n"
+              "readonly property string name: 'Theme update counter'\n"
+              "property color accent: '#000000'\n"
+              "property int updates: 0\nonAccentChanged: updates++\n"
+              "Rectangle { anchors.fill: parent; color: Qt.rgba(0, parent.updates / 255, 0, 1) }\n"
+              "}\n");
+        EffectRenderer renderer;
+        QString error;
+        QVERIFY(renderer.initialize(&error));
+        renderer.discover({dir.path()});
+        QVERIFY(renderer.load("counter", {}, &error));
+        const auto before = qGreen(renderer.render(0).pixel(1, 1));
+        auto palette = Theme::readPalette({});
+        palette.insert("accent", "#123456");
+        renderer.setTheme(palette);
+        QCOMPARE(qGreen(renderer.render(0).pixel(1, 1)), before + 1);
+        palette.insert("accent", "#654321");
+        renderer.setTheme(palette);
+        QCOMPARE(qGreen(renderer.render(0).pixel(1, 1)), before + 2);
+    }
+
+    void themeEffects()
+    {
+        EffectRenderer renderer;
+        QString error;
+        QVERIFY(renderer.initialize(&error));
+        renderer.discover({effects()});
+        auto palette = Theme::readPalette({});
+        palette.insert("accent", "#123456");
+        renderer.setTheme(palette);
+        QVERIFY(renderer.load("solid", {}, &error));
+        QCOMPARE(renderer.render(0).pixelColor(50, 50), QColor("#123456"));
+        QCOMPARE(renderer.state()["parameters"].toArray()[0].toObject()["linked"], QJsonValue("accent"));
+        palette.insert("accent", "#abcdef");
+        renderer.setTheme(palette);
+        QCOMPARE(renderer.render(0).pixelColor(50, 50), QColor("#abcdef"));
+        for (const auto &id : {"breathe", "aurora"}) {
+            QVERIFY2(renderer.load(id, {}, &error), qPrintable(error));
+            auto first = renderer.render(0.7);
+            QCOMPARE(first, renderer.render(0.7));
+            QVERIFY(first != renderer.render(2.3));
+            auto other = palette;
+            for (auto it = other.begin(); it != other.end(); ++it) {
+                if (it.key() != "mode") {
+                    it.value() = "#010203";
+                }
+            }
+            renderer.setTheme(other);
+            QVERIFY(first != renderer.render(0.7));
+            renderer.setTheme(palette);
+        }
+    }
+
+    void liveThemeAndPersistence()
+    {
+        QTemporaryDir theme;
+        const auto previous = qgetenv("OMANEON_THEME_DIR");
+        qputenv("OMANEON_THEME_DIR", theme.path().toUtf8());
+        struct Restore {
+            QByteArray value;
+            ~Restore() { qputenv("OMANEON_THEME_DIR", value); }
+        } restore{previous};
+        QVERIFY(QDir(theme.path()).mkdir("theme"));
+        write(theme.filePath("theme/colors.toml"), "accent = '#123456'\n");
+        write(theme.filePath("theme.name"), "Test theme\n");
+        QTemporaryDir runtime("/tmp/omt.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        QString error;
+        auto daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                               QStringList{plugins.path()});
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        auto color = [&] {
+            auto canvas = request(socket, "canvas.get")["result"].toObject();
+            return QImage::fromData(QByteArray::fromBase64(canvas["data"].toString().toLatin1()))
+                .pixelColor(50, 50);
+        };
+        auto set = [&](const QString &value) {
+            return request(socket, "effect.set", {{"id", "solid"},
+                           {"parameters", QJsonObject{{"color", value}}}});
+        };
+        auto linked = [&] {
+            return request(socket, "effect.get")["result"].toObject()["parameters"].toArray()[0]
+                .toObject().value("linked").toString();
+        };
+        QTRY_COMPARE(color(), QColor("#123456"));
+        QCOMPARE(linked(), QString("accent"));
+        QCOMPARE(request(socket, "status")["result"].toObject()["theme"], QJsonValue("Test theme"));
+        QCOMPARE(request(socket, "theme.get")["result"].toObject()["accent"], QJsonValue("#123456"));
+        write(theme.filePath("theme/colors.toml"), "accent = '#abcdef'\n");
+        QTRY_COMPARE(color(), QColor("#abcdef"));
+        QByteArray packet(1, char(0xa5));
+        for (int i = 0; i < 4; ++i) {
+            packet.append(QByteArray::fromHex("abcdef"));
+        }
+        QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty()
+                     && enumerator.packets("virtual:0").last().bytes == packet);
+        QVERIFY(QDir(theme.path()).mkdir("replacement"));
+        write(theme.filePath("replacement/colors.toml"), "accent = '#234567'\n");
+        QVERIFY(QDir(theme.path()).rename("theme", "old"));
+        QVERIFY(QDir(theme.path()).rename("replacement", "theme"));
+        QTRY_COMPARE(color(), QColor("#234567"));
+        QVERIFY(QDir(theme.path()).rename("theme", "target"));
+        QVERIFY(QFile::link(theme.filePath("target"), theme.filePath("theme")));
+        QTRY_COMPARE(color(), QColor("#234567"));
+        QVERIFY(QDir(theme.path()).mkdir("target2"));
+        write(theme.filePath("target2/colors.toml"), "accent = '#345678'\n");
+        QVERIFY(QFile::link(theme.filePath("target2"), theme.filePath("next")));
+        QVERIFY(::rename(qPrintable(theme.filePath("next")), qPrintable(theme.filePath("theme"))) == 0);
+        QTRY_COMPARE(color(), QColor("#345678"));
+        QVERIFY(!set("#ff0000").contains("error"));
+        QCOMPARE(linked(), QString());
+        write(theme.filePath("target2/colors.toml"), "accent = '#456789'\n");
+        QTRY_COMPARE(request(socket, "theme.get")["result"].toObject()["accent"], QJsonValue("#456789"));
+        QTRY_COMPARE(color(), QColor("#ff0000"));
+        QVERIFY(!set("accent").contains("error"));
+        QTRY_COMPARE(color(), QColor("#456789"));
+        QVERIFY(!request(socket, "effect.set", {{"id", "gradient"},
+                         {"parameters", QJsonObject{{"to", "#010203"}}}}).contains("error"));
+        socket.disconnectFromServer();
+        daemon.reset();
+        daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                          QStringList{plugins.path()});
+        QVERIFY(daemon->start(&error));
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        const auto specs = request(socket, "effect.get")["result"].toObject()["parameters"].toArray();
+        QCOMPARE(specs[0].toObject()["linked"], QJsonValue("accent"));
+        QCOMPARE(specs[1].toObject()["value"], QJsonValue("#010203"));
+        QVERIFY(!specs[1].toObject().contains("linked"));
+    }
+
     void solid()
     {
         EffectRenderer renderer;
         QString error;
         QVERIFY2(renderer.initialize(&error), qPrintable(error));
         QCOMPARE(renderer.backend(), QString("software"));
-        QCOMPARE(renderer.discover({effects()}).size(), 3);
+        QCOMPARE(renderer.discover({effects()}).size(), 5);
         QVERIFY2(renderer.load("solid", {{"color", "#1234ab"}}, &error), qPrintable(error));
         const auto image = renderer.render(12.3);
         QCOMPARE(image.size(), QSize(320, 200));
@@ -82,12 +310,14 @@ private slots:
         QString error;
         QVERIFY(renderer.initialize(&error));
         renderer.discover({effects()});
-        QVERIFY2(renderer.load("gradient", {{"angle", angle}}, &error), qPrintable(error));
+        QVERIFY2(renderer.load("gradient", {{"angle", angle}, {"from", "#ff0000"},
+                                           {"to", "#0000ff"}}, &error), qPrintable(error));
         const auto image = renderer.render(0);
         QVERIFY(near(image.pixel(0, 0), qRgb(255, 0, 0)));
         QVERIFY(near(image.pixel(160, 100), qRgb(127, 0, 128)));
         QVERIFY(near(image.pixel(319, 199), qRgb(0, 0, 255)));
-        QVERIFY(renderer.load("gradient", {{"angle", angle}, {"speed", 0.3}}, &error));
+        QVERIFY(renderer.load("gradient", {{"angle", angle}, {"speed", 0.3},
+                                          {"from", "#ff0000"}, {"to", "#0000ff"}}, &error));
         const auto a = renderer.render(0.5);
         QCOMPARE(a, renderer.render(0.5));
         QVERIFY(a != renderer.render(1.0));
@@ -129,7 +359,7 @@ private slots:
             QCOMPARE(renderer.id(), QString("solid"));
         }
         QVERIFY(!renderer.load("missing", {}, &error));
-        QVERIFY(!renderer.load("solid", {{"color", "red"}}, &error));
+        QVERIFY(!renderer.load("solid", {{"color", "unknown"}}, &error));
     }
 
     void discoveryAndFailure()

@@ -47,21 +47,47 @@ ColumnLayout {
         Accessible.name: control.spec.label
         onActivated: control.apply(currentText)
     }
-    Button {
+    RowLayout {
         visible: control.spec.type === "color"
         Layout.fillWidth: true
-        text: control.spec.value ?? control.spec.default
-        Accessible.name: qsTr("Choose color")
-        icon.color: text
-        onClicked: picker.open()
-        Rectangle {
-            width: 20
-            height: 20
-            radius: theme.radius
-            color: control.spec.value ?? control.spec.default
-            anchors.left: parent.left
-            anchors.leftMargin: 12
-            anchors.verticalCenter: parent.verticalCenter
+        Button {
+            flat: true
+            Layout.fillWidth: true
+            text: control.spec.value ?? control.spec.default
+            Accessible.name: qsTr("Choose color")
+            icon.color: text
+            onClicked: picker.open()
+            Rectangle {
+                width: 20
+                height: 20
+                radius: theme.radius
+                color: control.spec.value ?? control.spec.default
+                anchors.left: parent.left
+                anchors.leftMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+        Button {
+            // The software backend displaces elevated Material backgrounds to the window origin.
+            flat: true
+            visible: control.deviceId === ""
+            objectName: "themeToggle"
+            background: Rectangle {
+                radius: theme.radius
+                color: parent.checked || parent.activeFocus ? "#292930" : "transparent"
+                border.width: parent.activeFocus ? 1 : 0
+                border.color: theme.accent
+            }
+            text: qsTr("Theme")
+            checkable: true
+            checked: !!control.spec.linked
+            Accessible.name: qsTr("Follow theme color")
+            onClicked: {
+                const keys = ["accent", "background", "foreground", "red", "yellow",
+                              "orange", "green", "cyan", "blue", "magenta"]
+                control.apply(control.spec.linked ? control.spec.value
+                    : keys.includes(control.spec.default) ? control.spec.default : "accent")
+            }
         }
     }
     Popup {
@@ -77,6 +103,7 @@ ColumnLayout {
                     model: ["#ff4040", "#ff9900", "#ffff00", "#40ff80",
                             "#40cfff", "#4040ff", "#cf40ff", "#ffffff"]
                     Button {
+                        flat: true
                         required property string modelData
                         Layout.preferredWidth: 48
                         Accessible.name: qsTr("Set color %1").arg(modelData)
@@ -104,6 +131,7 @@ ColumnLayout {
                 }
             }
             Button {
+                flat: true
                 text: qsTr("Apply")
                 onClicked: {
                     control.apply(hex.text)

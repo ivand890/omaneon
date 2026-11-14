@@ -51,11 +51,15 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     m_effectValues = m_settings.state().value("effects").toObject();
     m_deviceValues = m_settings.state().value("devices").toObject();
     connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::restoreDevices);
-    m_color = QColor(Theme::readAccent(QDir::homePath()
-                                     + "/.local/state/omarchy/current/theme/colors.toml", {}));
-    if (!m_color.isValid()) {
-        m_color = Qt::white;
-    }
+    m_renderer.setTheme(m_theme.palette());
+    m_color = QColor(m_theme.accent());
+    connect(&m_theme, &Theme::changed, this, [this] {
+        m_renderer.setTheme(m_theme.palette());
+        if (m_renderer.id() == "solid") {
+            m_color = QColor(m_renderer.state().value("parameters").toArray().first()
+                             .toObject().value("value").toString());
+        }
+    });
     connect(&m_frames, &QTimer::timeout, this, &Daemon::renderFrame);
     m_frames.setSingleShot(true);
     m_frames.setTimerType(Qt::PreciseTimer);
@@ -156,8 +160,8 @@ bool Daemon::start(QString *error)
     }
     auto paths = EffectRenderer::effectPaths();
     paths.append(":/effects");
-    m_effects = m_renderer.discover(paths);
-    if (!m_renderer.load("solid", {{"color", m_color.name()}}, error)) {
+    m_renderer.discover(paths);
+    if (!m_renderer.load("solid", {}, error)) {
         m_server.close();
         return false;
     }
@@ -183,7 +187,12 @@ void Daemon::renderFrame()
     QElapsedTimer elapsed;
     elapsed.start();
     const auto devices = m_devices->devices();
+    QElapsedTimer renderTimer;
+    renderTimer.start();
     const auto image = m_frameSource ? QImage() : m_renderer.render(m_uptime.elapsed() / 1000.0);
+    const double renderMs = renderTimer.nsecsElapsed() / 1e6;
+    m_renderSamples = qMin(m_renderSamples + 1, 30);
+    m_renderMs += (renderMs - m_renderMs) / m_renderSamples;
     if (!image.isNull()) {
         m_canvas = image;
     }
@@ -203,8 +212,17 @@ void Daemon::renderFrame()
 
 void Daemon::registerMethods()
 {
+    m_methods.insert("theme.get", [this](const QJsonObject &, Reply reply) {
+        auto result = m_theme.palette();
+        QJsonObject colors;
+        for (const auto &key : Theme::colorKeys()) {
+            colors.insert(key, result.take(key));
+        }
+        result.insert("palette", colors);
+        reply({result, {}, {}});
+    });
     m_methods.insert("effects.list", [this](const QJsonObject &, Reply reply) {
-        reply({m_effects, {}, {}});
+        reply({m_renderer.catalog(m_effectValues), {}, {}});
     });
     m_methods.insert("canvas.get", [this](const QJsonObject &, Reply reply) {
         QByteArray bytes;
@@ -275,7 +293,8 @@ void Daemon::registerMethods()
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
                            {"devices", m_devices->devices().size()}, {"fps", FramesPerSecond},
-                           {"effect", m_renderer.id()}, {"renderBackend", m_renderer.backend()}}, {}, {}});
+                           {"theme", m_theme.name()}, {"effect", m_renderer.id()},
+                           {"renderBackend", m_renderer.backend()}, {"renderMs", m_renderMs}}, {}, {}});
     });
     m_methods.insert("devices.list", [this](const QJsonObject &, Reply reply) {
         reply({m_devices->devices(), {}, {}});
@@ -401,10 +420,15 @@ bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString
     values = {};
     for (const auto &value : m_renderer.state().value("parameters").toArray()) {
         const auto spec = value.toObject();
-        values.insert(spec.value("property").toString(), spec.value("value"));
+        if (!spec.contains("linked")) {
+            values.insert(spec.value("property").toString(), spec.value("value"));
+        } else if (spec.value("linked") != spec.value("default")) {
+            values.insert(spec.value("property").toString(), spec.value("linked"));
+        }
     }
     if (id == "solid") {
-        m_color = QColor(values.value("color").toString());
+        m_color = QColor(m_renderer.state().value("parameters").toArray().first()
+                         .toObject().value("value").toString());
     }
     m_effectValues.insert(id, values);
     saveState();

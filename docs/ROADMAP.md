@@ -14,7 +14,7 @@
    three native effects (solid, gradient, rainbow wave), discovery, live preview,
    effect and device parameter controls, CLI commands and persistent state.
 5. **Layout editor (done).** Place, move, rotate and resize devices in the window.
-6. **Omarchy theme sync.** Theme colors as effect inputs, live.
+6. **Omarchy theme sync (done).** Live palette inputs, linked color defaults, Theme breathe and Aurora.
 7. **MSI Mystic Light plugin.**
 8. **ASUS Aura GPU plugin (SMBus).**
 9. **Package.** PKGBUILD with the service and udev rules, README screenshot.

@@ -117,6 +117,7 @@ private slots:
              "{property:'x',label:'x',type:'number',default:1,min:'0'}",
              "{property:'x',label:'x',type:'boolean',default:1}",
              "{property:'x',label:'x',type:'color',default:'red'}",
+             "{property:'x',label:'x',type:'color',default:'accent'}",
              "{property:'x',label:'x',type:'combobox',default:'a',values:[]}",
              "{property:'x',label:'x',type:'combobox',default:'a',values:['a','a']}",
              "{property:'x',label:'x',type:'combobox',default:'b',values:['a']}",
@@ -335,6 +336,7 @@ export function Render() {
         QVERIFY(!host.setProperty("level", "2"));
         QVERIFY(!host.setProperty("active", 1));
         QVERIFY(!host.setProperty("tint", "red"));
+        QVERIFY(!host.setProperty("tint", "accent"));
         QVERIFY(!host.setProperty("mode", "c"));
         QVERIFY(!host.setProperty("absent", 1));
         QVERIFY(host.setProperty("level", 4));

@@ -48,5 +48,19 @@
   "Fill every LED with one chosen color.": "Fill every LED with one chosen color.",
   "Blend two colors across a directional gradient.": "Blend two colors across a directional gradient.",
   "Sweep a moving rainbow wave across the canvas.": "Sweep a moving rainbow wave across the canvas.",
-  "Canvas: Tab / Shift+Tab — Cycle devices\nCtrl+Tab — Leave canvas for controls\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit": "Canvas: Tab / Shift+Tab — Cycle devices\nCtrl+Tab — Leave canvas for controls\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit"
+  "Canvas: Tab / Shift+Tab — Cycle devices\nCtrl+Tab — Leave canvas for controls\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit": "Canvas: Tab / Shift+Tab — Cycle devices\nCtrl+Tab — Leave canvas for controls\nArrows — Move (Shift: ×5, Alt: fine)\n+ / - — Scale; [ / ] — Rotate (Alt: 1°)\nW / H — Shrink width / height (Shift: grow)\n0 — Reset; Escape — Deselect\nDrag handles — Resize / rotate\nAlt — Disable snapping; Shift — Lock aspect ratio\n? — Show shortcuts; Q — Quit",
+  "Theme": "Theme",
+  "Follow theme color": "Follow theme color",
+  "Theme breathe": "Theme breathe",
+  "Breathe smoothly between two theme colors.": "Breathe smoothly between two theme colors.",
+  "First": "First",
+  "Second": "Second",
+  "Period": "Period",
+  "Aurora": "Aurora",
+  "Drift soft bands of the theme palette across the canvas.": "Drift soft bands of the theme palette across the canvas.",
+  "Scale": "Scale",
+  "Intensity": "Intensity",
+  "Theme: %1": "Theme: %1",
+  "320 × 200 · %1 · %2 ms": "320 × 200 · %1 · %2 ms",
+  "Render: %1 ms": "Render: %1 ms"
 }

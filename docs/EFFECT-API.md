@@ -15,11 +15,26 @@ and unknown updates are validated by the same code as device plugins. Updates
 are transactional: a failed candidate never replaces the active effect.
 
 Declared host inputs are `time` (real seconds), `accent`, `background`, and
-`foreground` (colors). The host sets time explicitly before rendering. Derive
-all motion from it; do not use animations or timers. The same time and parameters
-must produce the same image. Accent is read from the Omarchy theme at load;
-background and foreground are currently black and white. Live theme sync is a
-future extension at the host input assignment seam.
+`foreground` (colors), and `palette` (a var array of colors; on Qt 6.12 declare it as
+`override property var palette: []` to override Item’s UI palette). Palette order is
+**red, yellow, orange, green, cyan, blue, magenta**. Missing or malformed theme
+entries use per-key defaults. The host updates these inputs on the running root
+when the theme changes, without reloading the effect. Derive all motion from
+`time`; do not use animations or timers. The same time, palette and parameters
+must produce the same image.
+
+Effect color defaults may be a hex color or one of `accent`, `background`,
+`foreground`, `red`, `yellow`, `orange`, `green`, `cyan`, `blue`, `magenta`.
+A key default follows that theme color until explicitly changed.
+`effect.get` and `effects.list` include the resolved hex `value` and a `linked`
+key for linked colors. Setting a hex color unlinks; setting a key re-links, for
+example `omaneon effect color=accent`. The window's Theme toggle restores the
+default link (or accent for a literal default); choosing a swatch unlinks.
+Device plugin parameters accept only literal hex colors.
+
+Bundled solid links to accent; gradient links from accent to background.
+Theme breathe interpolates between linked first/second colors over period seconds;
+Aurora drifts soft bands using the full palette, controlled by speed, scale and intensity.
 
 ```qml
 // Source: original work for Omaneon; no external effect sources.
@@ -33,7 +48,7 @@ Item {
     property color accent: "#ffffff"
     property color color: accent
     readonly property var parameters: [
-        {property: "color", label: qsTr("Color"), type: "color", default: accent.toString()}
+        {property: "color", label: qsTr("Color"), type: "color", default: "accent"}
     ]
     Rectangle {
         anchors.fill: parent
@@ -81,6 +96,21 @@ on-demand PNG snapshot; `layout.get` returns effective device placements.
 Effect selection and parameter values persist in state.json (see ARCHITECTURE.md).
 The CLI supports `effects [--json]`, `effect [--json]`, and
 `effect [id] [name=value ...] [--json]`. Values follow each parameter's declared
-type; booleans use `true` or `false`, colors use `#rrggbb`.
+type; booleans use `true` or `false`, colors use `#rrggbb` or a theme key.
+`omaneon theme [--json]` prints the current theme colors and mode.
 The window previews the daemon canvas and edits effects and device parameters.
 The canvas editor edits persistent placements through layout.set and layout.reset.
+
+## Performance
+
+Every bundled effect must stay within 8% of one CPU core on the GPU backend and
+12% on the software backend at 30 fps. Measure daemon process CPU over five seconds
+of steady state with one virtual device, after warmup, on each backend.
+Avoid per-pixel item grids: bind only a few properties to `time`, and reuse static
+gradients or geometry. Derive motion from translations where possible.
+
+`status.renderMs` is the recent average time in milliseconds spent rendering the
+effect and reading back the canvas, excluding sampling and device I/O. It uses a
+30-frame exponentially weighted average after startup. The CLI and canvas info
+line show this cost; process CPU remains the budget measurement because rendering
+can also involve worker threads.

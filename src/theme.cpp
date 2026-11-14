@@ -11,9 +11,10 @@
 #include <QStandardPaths>
 #include <cmath>
 
-Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
+Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, bool window)
     : QObject(parent),
-      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory) {
+      m_directory(!directory.isEmpty() ? directory : qEnvironmentVariable("OMANEON_THEME_DIR",
+          QDir::homePath() + "/.local/state/omarchy/current")) {
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
@@ -23,7 +24,7 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
     // Corners follow Hyprland's effective rounding, which themes and personal
     // overrides can both set, so ask hyprctl rather than reading its config.
     // Without Hyprland the corners stay sharp, like Omarchy's default.
-    m_hyprctl = !hyprctl.isEmpty() ? hyprctl
+    m_hyprctl = !window ? QString() : !hyprctl.isEmpty() ? hyprctl
               : directory.isEmpty() && !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE")
                   ? QStandardPaths::findExecutable("hyprctl") : QString();
     m_roundingTimeout.setSingleShot(true);
@@ -61,16 +62,49 @@ void Theme::refreshRounding() {
     m_roundingTimeout.start();
 }
 
-QString Theme::readAccent(const QString &path, const QString &fallback) {
+QStringList Theme::colorKeys()
+{
+    return {"red", "yellow", "orange", "green", "cyan", "blue", "magenta"};
+}
+
+QJsonObject Theme::readPalette(const QString &path)
+{
+    QJsonObject result{{"mode", "dark"}, {"accent", "#ffd60a"}, {"background", "#000000"},
+                       {"foreground", "#ffffff"}, {"red", "#ff5555"}, {"yellow", "#ffff55"},
+                       {"orange", "#ffaa55"}, {"green", "#55ff55"}, {"cyan", "#55ffff"},
+                       {"blue", "#5555ff"}, {"magenta", "#ff55ff"}};
     QFile file(path);
-    if (file.open(QIODevice::ReadOnly)) {
-        const QRegularExpression expression(R"re(^\s*accent\s*=\s*["'](#[0-9a-fA-F]{6})["'])re",
-                                            QRegularExpression::MultilineOption);
-        const auto match = expression.match(QString::fromUtf8(file.readAll()));
-        if (match.hasMatch())
-            return match.captured(1);
+    if (path.isEmpty() || !file.open(QIODevice::ReadOnly)) {
+        return result;
     }
-    return fallback;
+    const QRegularExpression line(
+        R"re(^\s*([a-z]+)\s*=\s*(["'])(.*?)\2\s*(?:#.*)?$)re");
+    const QRegularExpression hex("^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$");
+    for (const auto &text : QString::fromUtf8(file.readAll()).split('\n')) {
+        const auto match = line.match(text);
+        const auto key = match.captured(1);
+        const auto value = match.captured(3);
+        if (!match.hasMatch() || !result.contains(key)) {
+            continue;
+        }
+        if (key == "mode") {
+            if (value == "dark" || value == "light") {
+                result.insert(key, value);
+            }
+        } else if (hex.match(value).hasMatch()) {
+            result.insert(key, QColor(value).name());
+        }
+    }
+    return result;
+}
+
+QString Theme::readAccent(const QString &path, const QString &fallback)
+{
+    QFile file(path);
+    if (!file.exists()) {
+        return fallback;
+    }
+    return readPalette(path).value("accent").toString();
 }
 
 // Black or white, whichever reads on the accent (WCAG relative luminance).
@@ -94,15 +128,23 @@ void Theme::reload() {
     while (!QFileInfo::exists(ancestor) && ancestor != "/")
         ancestor = QFileInfo(ancestor).absolutePath();
     QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
-                           m_directory + "/theme", m_directory + "/theme/colors.toml"};
+                           m_directory + "/theme", m_directory + "/theme/colors.toml",
+                           m_directory + "/theme.name", m_directory + "/theme.generation"};
     candidates.removeDuplicates();
     for (const auto &path : candidates)
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
-    const auto accent = readAccent(m_directory + "/theme/colors.toml");
-    if (accent != m_accent) {
-        m_accent = accent;
+    const auto palette = readPalette(m_directory + "/theme/colors.toml");
+    QFile nameFile(m_directory + "/theme.name");
+    QString name;
+    if (nameFile.open(QIODevice::ReadOnly)) {
+        name = QString::fromUtf8(nameFile.readAll()).trimmed();
+    }
+    if (palette != m_palette || name != m_name) {
+        m_palette = palette;
+        m_name = name;
+        m_accent = palette.value("accent").toString();
         emit changed();
     }
 }
