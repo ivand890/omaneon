@@ -34,7 +34,11 @@ let original = null;
 let poisoned = false;
 let stopped = false;
 let active = false;
-let lastFrame = null;
+const candidate = new Uint8Array(725);
+const lastFrame = new Uint8Array(725);
+let hasSent = false;
+let offsets = [];
+let stableCalls = 0;
 let callsSinceSend = 0;
 
 export function Size() {
@@ -73,7 +77,9 @@ export function ControllableParameters() {
         {property: "jrainbow2Leds", label: "JRAINBOW2 LEDs", type: "number",
          min: 0, max: 40, step: 1, default: 0},
         {property: "jcorsairLeds", label: "JCORSAIR LEDs", type: "number",
-         min: 0, max: 120, step: 1, default: 0}
+         min: 0, max: 120, step: 1, default: 0},
+        {property: "updatesPerSecond", label: "Updates per second", type: "number",
+         min: 1, max: 30, step: 1, default: 30}
     ];
 }
 
@@ -89,13 +95,33 @@ function put(packet, offset, value) {
     packet[offset] = integer(value, 0, 255);
 }
 
-function updateLayout() {
-    const next = [6, 6, 1,
-                  device.property("jrainbow1Leds"), device.property("jrainbow2Leds"),
-                  device.property("jcorsairLeds")];
-    for (let zone = 0; zone < next.length; ++zone) {
-        integer(next[zone], 0, capacities[zone]);
+function updateLayout(force = false) {
+    const rainbow1 = device.property("jrainbow1Leds");
+    const rainbow2 = device.property("jrainbow2Leds");
+    const corsair = device.property("jcorsairLeds");
+    if (!force && rainbow1 === counts[3] && rainbow2 === counts[4] && corsair === counts[5]) {
+        return;
     }
+    const next = [6, 6, 1, rainbow1, rainbow2, corsair];
+    const nextOffsets = [];
+    for (let zone = 0; zone < next.length; ++zone) {
+        integer(zone, 0, frameSlots.length - 1);
+        integer(next[zone], 0, capacities[zone]);
+        for (let led = 0; led < next[zone]; ++led) {
+            integer(led, 0, capacities[zone] - 1);
+            const slot = integer(frameSlots[zone] + led, frameSlots[zone],
+                                 frameSlots[zone] + capacities[zone] - 1);
+            for (let channel = 0; channel < 3; ++channel) {
+                nextOffsets.push(integer(5 + slot * 3 + channel, 5, 724));
+            }
+        }
+    }
+    offsets = nextOffsets;
+    candidate.fill(0);
+    candidate[0] = 0x53;
+    candidate[1] = 0x25;
+    candidate[2] = 0x06;
+    stableCalls = 0;
     if (next.every((count, zone) => count === counts[zone])) {
         return;
     }
@@ -130,8 +156,11 @@ function sendFeature(packet) {
     } else if (packet.length !== 725 || packet[0] !== 0x53) {
         throw new Error("Mystic Light unexpected feature report");
     }
-    for (const byte of packet) {
-        integer(byte, 0, 255);
+    // Typed buffers guarantee byte storage; restore images from readState remain plain arrays.
+    if (!(packet instanceof Uint8Array)) {
+        for (const byte of packet) {
+            integer(byte, 0, 255);
+        }
     }
     if (device.sendFeatureReport(packet, packet.length) !== packet.length) {
         throw new Error("Mystic Light short feature write");
@@ -209,7 +238,7 @@ export function Initialize() {
         }
         firmwareQuery(0xb0, "application");
         firmwareQuery(0xb6, "loader");
-        updateLayout();
+        updateLayout(true);
         directEntry();
         active = true;
     } catch (error) {
@@ -225,34 +254,52 @@ export function Render() {
     try {
         updateLayout();
         const colors = device.colors();
-        const ledCount = counts.reduce((sum, count) => sum + count, 0);
-        if (colors.length !== ledCount * 3) {
+        if (colors.length !== offsets.length) {
             throw new Error("Mystic Light frame does not match layout");
         }
-        const packet = new Uint8Array(725);
-        put(packet, 0, 0x53);
-        put(packet, 1, 0x25);
-        put(packet, 2, 0x06);
-        let source = 0;
-        for (let zone = 0; zone < counts.length; ++zone) {
-            integer(counts[zone], 0, capacities[zone]);
-            for (let led = 0; led < counts[zone]; ++led) {
-                integer(led, 0, capacities[zone] - 1);
-                const slot = integer(frameSlots[zone] + led, frameSlots[zone],
-                                     frameSlots[zone] + capacities[zone] - 1);
-                for (let channel = 0; channel < 3; ++channel) {
-                    integer(source, 0, colors.length - 1);
-                    put(packet, 5 + slot * 3 + channel, colors[source]);
-                    ++source;
-                }
+        let stable = true;
+        const packet = candidate;
+        const positions = offsets;
+        const length = positions.length;
+        // The host validates RGB bytes; typed storage also keeps every packet entry in 0..255.
+        // The offsets were checked against the documented zone capacities when the layout changed.
+        for (let source = 0; source < length; ++source) {
+            const offset = positions[source];
+            const value = colors[source];
+            if (stable && packet[offset] !== value) {
+                stable = false;
             }
+            packet[offset] = value;
         }
-        // The plugin API supplies no clock. At the daemon's 30 fps, 60 Render calls are 2 seconds.
+        stableCalls = stable ? Math.min(stableCalls + 1, 15) : 1;
+        // The API supplies no clock: the daemon's 30 Render calls/s make 60 calls a 2-second keepalive.
+        // Parameter changes apply here immediately, including while a newer candidate is pending.
         ++callsSinceSend;
-        if (lastFrame === null || callsSinceSend >= 60
-            || packet.some((byte, offset) => byte !== lastFrame[offset])) {
-            sendFeature(packet);
-            lastFrame = packet;
+        const interval = Math.round(30 / updatesPerSecond);
+        if (hasSent && callsSinceSend < interval) {
+            return;
+        }
+        let different = false;
+        let perceptible = false;
+        let black = true;
+        // Include cleared slots after a layout shrink, so removed LEDs cannot retain stale colors.
+        // One perceptible difference decides the send; the rest need no comparison in that case.
+        for (let offset = 5; offset < candidate.length; ++offset) {
+            const value = candidate[offset];
+            const delta = Math.abs(value - lastFrame[offset]);
+            if (delta > 2) {
+                perceptible = true;
+                break;
+            }
+            different = different || delta !== 0;
+            black = black && value === 0;
+        }
+        if (!hasSent || callsSinceSend >= 60
+            || (callsSinceSend >= interval
+                && (perceptible || (different && (black || stableCalls >= 15))))) {
+            sendFeature(candidate);
+            lastFrame.set(candidate);
+            hasSent = true;
             callsSinceSend = 0;
         }
     } catch (error) {

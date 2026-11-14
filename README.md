@@ -17,7 +17,14 @@ the window and is restored after suspend.
 | Virtual strip | Hardware-free automated tests |
 
 Other MSI boards are not supported by the verified board-specific plugin.
-Aula F75, Logitech G502 HERO and G733 support is planned.
+MSI `updatesPerSecond` defaults to 30 (range 1–30), as verified on the owner's hardware.
+Each update is a 725-byte feature report. Lowering it did not reduce CPU use in measurements;
+the control remains available for boards where it might.
+ASUS GPU `updatesPerSecond` defaults to 2 (range 1–30). The NVIDIA driver spends CPU on every
+bus transaction, so GPU lighting is the expensive device. Measured on an ASUS RTX 3060 (19 LEDs)
+with a moving effect and two other devices: daemon CPU of one core was 25% at 2 updates per
+second, 40% at 5, 54% at 10 and 77% at 30, against 13% with the GPU device disabled. Static
+effects cost almost nothing on the GPU. Raise it if smooth GPU animation matters more than CPU.
 
 ## Install from source
 

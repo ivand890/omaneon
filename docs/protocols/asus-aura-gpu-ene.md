@@ -511,3 +511,16 @@ Not checked: suspend and resume, behavior after a daemon crash in direct
 mode (expected: frozen on the last colors until the next apply or power
 cycle), other firmware variants, and whether the stored effect survives a
 power cycle unchanged (nothing was saved to flash).
+
+### CPU cost, measured 2026-11-14
+
+On this card with the proprietary nvidia driver, bus transactions cost CPU
+time in the kernel: a full update of 19 LEDs (38 transactions) took about
+54 ms of CPU. With a moving effect, two other devices attached and the plugin
+limited to N color passes per second, the daemon used 25% of one core at
+N = 2, 40% at 5, 54% at 10 and 77% at 30 (where the bus saturates at roughly
+11 passes per second), against 13% with SMBus disabled. The plugin therefore
+defaults to 2 passes per second and writes only LEDs that changed. Whether
+the pointer auto-increments after a block write, which would halve the
+traffic, was not tested.
+

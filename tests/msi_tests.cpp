@@ -1,5 +1,6 @@
 #include "pluginhost.h"
 #include "virtualtransport.h"
+#include <QElapsedTimer>
 #include <QJSEngine>
 #include <QRandomGenerator>
 #include <QSignalSpy>
@@ -176,7 +177,15 @@ private slots:
         QCOMPARE(metadata.ledNames[11], QString("PIPE1 6"));
         QCOMPARE(metadata.ledNames.last(), QString("JRGB1"));
         QCOMPARE(metadata.ledPositions.last(), QPoint(0, 2));
-        QCOMPARE(metadata.parameters.size(), 3);
+        QCOMPARE(metadata.parameters.size(), 4);
+        const auto rate = metadata.parameters[3];
+        QCOMPARE(rate.value("property").toString(), QString("updatesPerSecond"));
+        QCOMPARE(rate.value("label").toString(), QString("Updates per second"));
+        QCOMPARE(rate.value("type").toString(), QString("number"));
+        QCOMPARE(rate.value("default").toInt(), 30);
+        QCOMPARE(rate.value("min").toInt(), 1);
+        QCOMPARE(rate.value("max").toInt(), 30);
+        QCOMPARE(rate.value("step").toInt(), 1);
         const QStringList properties{"jrainbow1Leds", "jrainbow2Leds", "jcorsairLeds"};
         const QStringList labels{"JRAINBOW1 LEDs", "JRAINBOW2 LEDs", "JCORSAIR LEDs"};
         for (int i = 0; i < 3; ++i) {
@@ -371,6 +380,7 @@ private slots:
         script(io);
         PluginHost host(&io);
         QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.setProperty("updatesPerSecond", 30));
         QVERIFY(host.setProperty("jrainbow1Leds", rainbow1));
         QVERIFY(host.setProperty("jrainbow2Leds", rainbow2));
         QVERIFY(host.setProperty("jcorsairLeds", corsair));
@@ -396,6 +406,7 @@ private slots:
         script(io);
         PluginHost host(&io);
         QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.setProperty("updatesPerSecond", 30));
         QVERIFY(host.initialize());
         io.packets.clear();
         const auto colors = pattern(13);
@@ -429,6 +440,7 @@ private slots:
         script(io);
         PluginHost host(&io);
         QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.setProperty("updatesPerSecond", 30));
         for (const auto &name : {"jrainbow1Leds", "jrainbow2Leds", "jcorsairLeds"}) {
             const int max = QString(name) == "jcorsairLeds" ? 120 : 40;
             for (const QVariant &bad : {QVariant(-1), QVariant(max + 1), QVariant(1.5),
@@ -603,6 +615,7 @@ private slots:
         script(io);
         PluginHost host(&io);
         QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.setProperty("updatesPerSecond", 30));
         QVERIFY(host.initialize());
         QRandomGenerator random(0x7d301462);
         for (int frame = 0; frame < 2000; ++frame) {
@@ -651,6 +664,185 @@ private slots:
         QCOMPARE(outputs, 2);
         QCOMPARE(settings, 3);
         QVERIFY(frames > 1900);
+    }
+
+    void updateCadence_data()
+    {
+        QTest::addColumn<int>("rate");
+        for (int rate : {30, 10, 5, 1, 12}) {
+            QTest::newRow(qPrintable(QString::number(rate))) << rate;
+        }
+    }
+
+    void updateCadence()
+    {
+        QFETCH(int, rate);
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.setProperty("updatesPerSecond", rate));
+        QVERIFY(host.initialize());
+        io.packets.clear();
+        const int interval = qRound(30.0 / rate);
+        for (int frame = 0; frame < 90; ++frame) {
+            const QList<QRgb> colors(13, qRgb((frame * 7) % 256, 40, 90));
+            QVERIFY(host.renderFrame(colors));
+            QCOMPARE(io.packets.size(), 1 + frame / interval);
+            const int newest = frame - frame % interval;
+            QCOMPARE(io.packets.last().bytes,
+                     expectedFrame(QList<QRgb>(13, qRgb((newest * 7) % 256, 40, 90)), 0, 0, 0));
+        }
+        // On the next due call, the latest caller frame replaces all intervening candidates.
+        const QList<QRgb> latest(13, qRgb(200, 100, 50));
+        const auto sent = io.packets.size();
+        const int remaining = interval - 89 % interval;
+        for (int call = 1; call <= remaining; ++call) {
+            QVERIFY(host.renderFrame(latest));
+            QCOMPARE(io.packets.size(), sent + (call == remaining ? 1 : 0));
+        }
+        QCOMPARE(io.packets.last().bytes, expectedFrame(latest, 0, 0, 0));
+    }
+
+    void runtimeCadenceChange()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        for (const QVariant &bad : {QVariant(0), QVariant(31), QVariant(1.5),
+                                    QVariant("10"), QVariant(true)}) {
+            QVERIFY(!host.setProperty("updatesPerSecond", bad));
+        }
+        // Keep this test's three-call cadence explicit; the default is now 30.
+        QVERIFY(host.setProperty("updatesPerSecond", 10));
+        QVERIFY(host.initialize());
+        io.packets.clear();
+        QVERIFY(host.renderFrame(QList<QRgb>(13, qRgb(10, 20, 30))));
+        QCOMPARE(io.packets.size(), 1); // The configured cadence still sends the first frame immediately.
+        const QList<QRgb> latest(13, qRgb(80, 90, 100));
+        QVERIFY(host.renderFrame(latest));
+        QCOMPARE(io.packets.size(), 1);
+        QVERIFY(host.setProperty("updatesPerSecond", 30));
+        QVERIFY(host.renderFrame(latest));
+        QCOMPARE(io.packets.size(), 2);
+        QVERIFY(host.setProperty("updatesPerSecond", 1));
+        for (int call = 1; call < 30; ++call) {
+            QVERIFY(host.renderFrame(QList<QRgb>(13, qRgb(150, 160, 170))));
+            QCOMPARE(io.packets.size(), 2);
+        }
+        QVERIFY(host.setProperty("updatesPerSecond", 10));
+        QVERIFY(host.renderFrame(latest));
+        QCOMPARE(io.packets.size(), 2); // Returning to the last sent frame discards a pending change.
+        QVERIFY(host.renderFrame(QList<QRgb>(13, qRgb(170, 180, 190))));
+        QCOMPARE(io.packets.size(), 3);
+    }
+
+    void perceptualThreshold_data()
+    {
+        QTest::addColumn<int>("delta");
+        QTest::newRow("one") << 1;
+        QTest::newRow("two") << 2;
+        QTest::newRow("three") << 3;
+    }
+
+    void perceptualThreshold()
+    {
+        QFETCH(int, delta);
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        // Keep this test's three-call cadence explicit; the default is now 30.
+        QVERIFY(host.setProperty("updatesPerSecond", 10));
+        QVERIFY(host.initialize());
+        io.packets.clear();
+        QVERIFY(host.renderFrame(QList<QRgb>(13, qRgb(100, 100, 100))));
+        QList<QRgb> target(13, qRgb(100, 100, 100));
+        target.last() = qRgb(100, 100, 100 + delta);
+        const int due = delta > 2 ? 3 : 15;
+        for (int call = 1; call <= due; ++call) {
+            QVERIFY(host.renderFrame(target));
+            QCOMPARE(io.packets.size(), call < due ? 1 : 2);
+        }
+        QCOMPARE(io.packets.last().bytes, expectedFrame(target, 0, 0, 0));
+    }
+
+    void slowFadeSettlesExactly()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        // Keep this test's three-call cadence explicit; the default is now 30.
+        QVERIFY(host.setProperty("updatesPerSecond", 10));
+        QVERIFY(host.initialize());
+        io.packets.clear();
+        QVERIFY(host.renderFrame(QList<QRgb>(13, qRgb(100, 100, 100))));
+        for (int call = 0; call < 20; ++call) {
+            QVERIFY(host.renderFrame(QList<QRgb>(13, qRgb(101 + call % 2, 100, 100))));
+            QCOMPARE(io.packets.size(), 1);
+        }
+        const QList<QRgb> target(13, qRgb(102, 100, 100));
+        // The last alternating frame was already the first sample of this stable target.
+        for (int call = 2; call <= 15; ++call) {
+            QVERIFY(host.renderFrame(target));
+            QCOMPARE(io.packets.size(), call < 15 ? 1 : 2);
+        }
+        QCOMPARE(io.packets.last().bytes, expectedFrame(target, 0, 0, 0));
+    }
+
+    void exactBlackAndIndependentKeepalive()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        // Keep this test's three-call cadence explicit; the default is now 30.
+        QVERIFY(host.setProperty("updatesPerSecond", 10));
+        QVERIFY(host.initialize());
+        io.packets.clear();
+        QVERIFY(host.renderFrame(QList<QRgb>(13, qRgb(1, 2, 1))));
+        const QList<QRgb> black(13, qRgb(0, 0, 0));
+        for (int call = 1; call <= 3; ++call) {
+            QVERIFY(host.renderFrame(black));
+            QCOMPARE(io.packets.size(), call < 3 ? 1 : 2);
+        }
+        QCOMPARE(io.packets.last().bytes, expectedFrame(black, 0, 0, 0));
+        QVERIFY(host.setProperty("updatesPerSecond", 1));
+        for (int call = 1; call < 60; ++call) {
+            QVERIFY(host.renderFrame(black));
+            QCOMPARE(io.packets.size(), 2);
+        }
+        QVERIFY(host.renderFrame(black));
+        QCOMPARE(io.packets.size(), 3);
+        QCOMPARE(io.packets.last().bytes, expectedFrame(black, 0, 0, 0));
+    }
+
+    void changingFrameBenchmark()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY(host.load(pluginPath()));
+        QVERIFY(host.setProperty("jrainbow1Leds", 40));
+        QVERIFY(host.setProperty("jrainbow2Leds", 40));
+        QVERIFY(host.setProperty("jcorsairLeds", 120));
+        // Keep this test's three-call cadence explicit; the default is now 30.
+        QVERIFY(host.setProperty("updatesPerSecond", 10));
+        QVERIFY(host.initialize());
+        auto colors = pattern(213);
+        QElapsedTimer timer;
+        timer.start();
+        for (int frame = 0; frame < 300; ++frame) {
+            colors.fill(qRgb((frame * 7) % 256, (frame * 11) % 256, (frame * 13) % 256));
+            QVERIFY2(host.renderFrame(colors), qPrintable(host.error()));
+        }
+        const double milliseconds = timer.nsecsElapsed() / 1000000.0;
+        qInfo("MSI 300 changing 213-LED frames: %.3f ms", milliseconds);
+        // Measured 33.354 ms here versus 134.564 ms before optimization; allow 3x the new cost.
+        QVERIFY2(milliseconds < 100.062, qPrintable(QString("Render took %1 ms").arg(milliseconds)));
+        QCOMPARE(io.packets.size(), 106); // Six initialization operations, then 100 frame reports.
     }
 
     void featureLengthSemantics()
