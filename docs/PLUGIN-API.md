@@ -129,9 +129,11 @@ Each probe and device host has an independent module instance.
 Render cadence: while the daemon's frame loop runs, Render is called once per
 frame at the configured rate (30 per second by default), also when the colors
 did not change, so a plugin may count calls to pace itself. On a static effect
-the daemon stops the loop after the device has received the same colors for at
-least 100 consecutive frames, and calls Render again in runs of at least 100
-frames: whenever something changes, and every 60 seconds otherwise. A plugin
+the daemon stops the loop only after the plugin has completed at least 100
+Render calls with the same colors, and calls Render again in runs of at least
+100 completed calls: whenever something changes, and every 60 seconds
+otherwise. Completed calls are counted per device, so a plugin slower than the
+frame rate, whose mailbox drops frames, still gets its full run. A plugin
 must therefore have written everything it holds back (rate-limited or
 sub-perceptible changes, a periodic full rewrite) within 100 calls, and must
 not rely on Render being called to keep a device alive for longer than that.

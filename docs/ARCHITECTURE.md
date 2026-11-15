@@ -47,7 +47,9 @@ existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
 
 The frame loop stops when there is nothing to show. An effect whose root declares
 no `time` property is static: once every running device has been handed the same
-colors for 100 consecutive frames, the daemon stops rendering, sampling and
+colors for 100 consecutive frames, and its plugin has completed 100 Render calls
+with them (a worker slower than the frame rate drops mailbox frames, so
+submissions alone do not count), the daemon stops rendering, sampling and
 feeding devices, and `status.idle` becomes true. Anything that can change the
 output wakes it: an effect, color, theme, layout, output or device-parameter
 change, a device appearing or restarting, and resume from sleep. While idle it

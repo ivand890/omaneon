@@ -224,6 +224,7 @@ void Daemon::setIdlePolicy(int settleFrames, int refreshMs)
 void Daemon::wake()
 {
     m_quietFrames = 0;
+    m_settleBaselines.clear();
     m_idle = false;
     m_refresh.stop();
     if (m_uptime.isValid() && !m_sleeping && !m_frames.isActive()) {
@@ -270,8 +271,21 @@ void Daemon::renderFrame()
         m_frameRate.record(m_uptime.elapsed());
     }
     m_quietFrames = frames == m_lastFrames ? qMin(m_quietFrames + 1, m_settleFrames) : 0;
+    bool settled = true;
+    QHash<QString, quint64> baselines;
+    for (auto it = frames.cbegin(); it != frames.cend(); ++it) {
+        const auto rendered = m_devices->renderedFrames(it.key());
+        const auto baseline = m_quietFrames == 0 ? rendered
+            : m_settleBaselines.value(it.key(), rendered);
+        baselines.insert(it.key(), baseline);
+        // setFrame has replaced any pending old colors, but one old Render may
+        // still be in progress. Exclude that completion from the settle run.
+        settled &= rendered - baseline >= quint64(m_settleFrames) + 1;
+    }
+    // Only running devices retain baselines; wake() also resets unchanged colors.
+    m_settleBaselines = std::move(baselines);
     m_lastFrames = std::move(frames);
-    if (!m_frameSource && !m_renderer.animated() && m_quietFrames >= m_settleFrames) {
+    if (!m_frameSource && !m_renderer.animated() && m_quietFrames >= m_settleFrames && settled) {
         m_idle = true;
         m_refresh.start(m_refreshMs);
         return;

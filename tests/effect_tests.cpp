@@ -73,11 +73,25 @@ struct IdleRig
         restore("OMANEON_THEME_DIR", previousTheme);
     }
 
-    bool start(QString *error, int refreshMs = 60000)
+    bool start(QString *error, int refreshMs = 60000, bool slowPlugin = false)
     {
         QDir().mkpath(root.filePath("plugins"));
         if (!QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), root.filePath("plugins/virtual.js"))) {
             return false;
+        }
+        if (slowPlugin) {
+            QFile plugin(root.filePath("plugins/virtual.js"));
+            if (!plugin.open(QIODevice::ReadWrite)) {
+                return false;
+            }
+            auto source = plugin.readAll();
+            source.replace("return [\n        {property:",
+                           "return [\n        {property: \"renderDelay\", label: \"Render delay\", "
+                           "type: \"number\", default: 0, min: 0, max: 500, step: 1},\n        {property:");
+            source.replace("export function Render() {", "export function Render() {\n    device.pause(renderDelay);");
+            if (!plugin.resize(0) || !plugin.seek(0) || plugin.write(source) != source.size()) {
+                return false;
+            }
         }
         // A spatial static fixture lets layout changes affect packets without a time source.
         write(root.filePath("split.qml"), R"QML(import QtQuick
@@ -770,6 +784,50 @@ Item {
             QCOMPARE(rig.last(i), IdleRig::solid(qRgb(0x12, 0x34, 0x56)));
         }
         QTRY_VERIFY(rig.stablePackets());
+        QVERIFY(rig.idle());
+    }
+
+    void idleSlowDevice()
+    {
+        constexpr int RenderDelayMs = 150;
+        IdleRig rig;
+        QString error;
+        QVERIFY2(rig.start(&error, 60000, true), qPrintable(error));
+        // Properties are unavailable until the worker has finished initializing.
+        QTRY_COMPARE(rig.call("devices.get", {{"id", "virtual:0"}})["result"]
+                         .toObject()["state"].toString(), QString("running"));
+        QVERIFY(!rig.call("output.set", {{"gamma", 1}}).contains("error"));
+        QVERIFY(!rig.call("devices.setProperty", {{"id", "virtual:0"},
+            {"property", "renderDelay"}, {"value", RenderDelayMs}}).contains("error"));
+        const int fps = rig.call("status")["result"].toObject()["fps"].toInt();
+        QVERIFY(fps > 0 && RenderDelayMs > 1000 / fps);
+        QVERIFY(!rig.call("color.set", {{"color", "#ff0000"}}).contains("error"));
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
+
+        const auto before = QList<qsizetype>{rig.count(), rig.count(1)};
+        const auto finalColor = IdleRig::solid(qRgb(0x12, 0x34, 0x56));
+        QVERIFY(!rig.call("color.set", {{"color", "#123456"}}).contains("error"));
+        QTRY_VERIFY(rig.idle());
+        QList<int> matching;
+        for (int i = 0; i < 2; ++i) {
+            const auto packets = rig.enumerator.packets(QString("virtual:%1").arg(i));
+            int count = 0;
+            for (qsizetype j = before[i]; j < packets.size(); ++j) {
+                count += packets[j].bytes == finalColor;
+            }
+            matching.append(count);
+            QVERIFY2(count >= IdleRig::SettleFrames,
+                     qPrintable(QString("Device %1 completed only %2 final-color packets before idle; expected at least %3")
+                         .arg(i).arg(count).arg(IdleRig::SettleFrames)));
+            QCOMPARE(rig.last(i), finalColor);
+        }
+        // More fast-device packets confirm that the slow worker dropped mailbox frames.
+        QVERIFY(matching[1] > matching[0]);
+        QTRY_VERIFY(rig.stablePackets());
+        const auto stopped = QList<qsizetype>{rig.count(), rig.count(1)};
+        QTest::qWait(4 * RenderDelayMs);
+        QCOMPARE((QList<qsizetype>{rig.count(), rig.count(1)}), stopped);
         QVERIFY(rig.idle());
     }
 

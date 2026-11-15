@@ -10,6 +10,7 @@
 #include <QPointer>
 #include <QTimer>
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -89,6 +90,11 @@ public:
             m_frame = colors;
             m_ready.notify_one();
         }
+    }
+
+    quint64 renderedFrames() const
+    {
+        return m_renderedFrames.load(std::memory_order_relaxed);
     }
 
     bool property(quint64 ticket, const QString &name, const QVariant &value)
@@ -227,6 +233,9 @@ protected:
                 // A layout update can overtake a pending frame. Drop that stale frame.
                 if (colors->size() == device.metadata().ledNames.size()) {
                     ok = device.renderFrame(*colors);
+                    if (ok) {
+                        m_renderedFrames.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 publish();
             }
@@ -258,6 +267,7 @@ private:
     std::condition_variable m_ready;
     std::optional<QList<QRgb>> m_frame;
     std::deque<Property> m_properties;
+    std::atomic<quint64> m_renderedFrames{0};
     bool m_stopping = false;
     bool m_suspending = false;
 };
@@ -555,6 +565,16 @@ void DeviceManager::setFrame(const QString &id, const QList<QRgb> &colors)
         && it->snapshot.value("state") == "running") {
         it->worker->frame(colors);
     }
+}
+
+quint64 DeviceManager::renderedFrames(const QString &id) const
+{
+    const auto it = m_devices.constFind(id);
+    if (it != m_devices.cend() && m_workers.contains(it->worker)
+        && it->snapshot.value("state") == "running") {
+        return it->worker->renderedFrames();
+    }
+    return 0;
 }
 
 void DeviceManager::setProperty(const QString &id, const QString &name, const QVariant &value,

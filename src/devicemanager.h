@@ -33,6 +33,7 @@ public:
     QJsonArray devices() const;
     QJsonArray plugins() const;
     void setFrame(const QString &id, const QList<QRgb> &colors);
+    quint64 renderedFrames(const QString &id) const;
     void setProperty(const QString &id, const QString &name, const QVariant &value, PropertyReply reply);
 
 signals:

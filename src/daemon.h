@@ -77,9 +77,10 @@ private:
     QTimer m_frames;
     QTimer m_refresh;
     QHash<QString, QList<QRgb>> m_lastFrames;
+    QHash<QString, quint64> m_settleBaselines;
     int m_quietFrames = 0;
     // Plugins need up to 60 Render calls plus 30 calls at 1 update/s to flush
-    // and rewrite fully; 100 leaves margin for dropped worker mailbox frames.
+    // and rewrite fully; settling waits for completed calls on every worker.
     int m_settleFrames = 100;
     int m_refreshMs = 60000;
     bool m_idle = false;
