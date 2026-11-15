@@ -45,6 +45,21 @@ A single-shot timer schedules the next future deadline after rendering: overrun
 frames are skipped. Device workers independently replace pending frames in their
 existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
 
+The frame loop stops when there is nothing to show. An effect whose root declares
+no `time` property is static: once every running device has been handed the same
+colors for 100 consecutive frames, and its plugin has completed 100 Render calls
+with them (a worker slower than the frame rate drops mailbox frames, so
+submissions alone do not count), the daemon stops rendering, sampling and
+feeding devices, and `status.idle` becomes true. Anything that can change the
+output wakes it: an effect, color, theme, layout, output or device-parameter
+change, a device appearing or restarting, and resume from sleep. While idle it
+also wakes by itself every 60 seconds and runs another 100 frames, so each
+device gets its periodic full rewrite. Frames are never thinned out while the
+loop runs, because device plugins use Render calls as their clock (see
+[PLUGIN-API.md](PLUGIN-API.md)); 100 frames cover a plugin's 60-call keepalive
+plus its slowest rate-limit interval. Animated effects, and daemons with a
+FrameSource, never go idle.
+
 ## Output correction
 
 The sampler produces display-space RGB bytes. Before DeviceManager::setFrame,
@@ -323,7 +338,7 @@ Missing IDs and unparseable requests use a null response ID.
 | `output.get` / `output.set` | Global output values and partial device overrides (see Output correction) |
 | `theme.get` | `{mode, accent, background, foreground, palette: {red, yellow, orange, green, cyan, blue, magenta}}` |
 | `ping` | `{}` |
-| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"measuredFps":29.9,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
+| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"measuredFps":29.9,"idle":false,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
 | `devices.list` | Array of compact device summaries (below) |
 | `devices.get` | One device snapshot with LEDs; requires `id` |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
@@ -347,7 +362,8 @@ the plugin's validated spec plus the current `value`. Error text is empty for
 healthy devices. Status counts all visible devices, including failed/starting
 ones; `fps` is the configured frame-loop target. `measuredFps` counts completed
 frames over the last two seconds using a monotonic clock (or elapsed time since
-startup during the first two seconds). It decays to zero when rendering stops.
+startup during the first two seconds). It decays to zero when rendering stops,
+which is the normal state on a static effect: `idle` is then true.
 
 `devices.list` returns compact device summaries: id, name, plugin, type, state,
 error, size, ledCount and parameters, without per-LED metadata. `devices.get {"id":"…"}`

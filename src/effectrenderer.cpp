@@ -419,6 +419,11 @@ bool EffectRenderer::loadFallback(QString *error, const QString &bundledPath)
     return false;
 }
 
+bool EffectRenderer::animated() const
+{
+    return d->active && d->active->root->metaObject()->indexOfProperty("time") >= 0;
+}
+
 QImage EffectRenderer::render(double timeSeconds)
 {
     if (!d->active) {
@@ -428,7 +433,7 @@ QImage EffectRenderer::render(double timeSeconds)
         return d->lastFrame;
     }
     Budget::Guard guard(d->active->budget);
-    if (d->active->root->metaObject()->indexOfProperty("time") >= 0) {
+    if (animated()) {
         d->active->root->setProperty("time", timeSeconds);
     }
     const bool gpu = d->backend == "opengl";

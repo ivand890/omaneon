@@ -34,6 +34,7 @@ public:
     ~Daemon() override;
     bool start(QString *error);
     void setFrameSource(FrameSource source);
+    void setIdlePolicy(int settleFrames, int refreshMs);
     void setConflictProcRoot(const QString &root) { m_conflicts.setProcRoot(root); }
     void setSleepNotifier(SleepNotifier *notifier);
 
@@ -49,6 +50,7 @@ private:
     void registerMethods();
     void dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply);
     void renderFrame();
+    void wake();
     void saveState();
     bool selectEffect(const QString &id, const QJsonObject &updates, QString *error);
     void restoreDevices();
@@ -73,6 +75,15 @@ private:
     std::unique_ptr<DeviceManager> m_devices;
     QHash<QString, Handler> m_methods;
     QTimer m_frames;
+    QTimer m_refresh;
+    QHash<QString, QList<QRgb>> m_lastFrames;
+    QHash<QString, quint64> m_settleBaselines;
+    int m_quietFrames = 0;
+    // Plugins need up to 60 Render calls plus 30 calls at 1 update/s to flush
+    // and rewrite fully; settling waits for completed calls on every worker.
+    int m_settleFrames = 100;
+    int m_refreshMs = 60000;
+    bool m_idle = false;
     int m_targetFps = 30;
     FrameRate m_frameRate;
     QColor m_color;

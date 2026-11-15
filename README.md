@@ -126,7 +126,9 @@ overridden by `OMANEON_CONFIG_DIR`.
 | `fps` | `30` | Integer frame-rate target, 1–60; invalid values use 30 and log a warning |
 
 For example, `{"smbus":false,"fps":24}` disables SMBus and targets 24 fps.
-`omaneon status` shows both target and measured frames per second.
+`omaneon status` shows both target and measured frames per second. On a static
+effect the daemon stops its frame loop once the devices show it, and `status`
+reports it as idle; it refreshes the devices once a minute.
 
 State and layout save atomically and survive restarts. Corrupt state files are
 preserved with a `.bad` suffix. Restart the daemon after changing `config.json`.

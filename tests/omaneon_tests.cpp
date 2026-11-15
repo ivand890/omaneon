@@ -299,7 +299,31 @@ int main(int argc, char **argv)
     qputenv("OMANEON_CONFIG_DIR", config.path().toUtf8());
     QQuickStyle::setStyle("Material");
     QGuiApplication app(argc, argv);
+    const QString testClass = argc >= 3 && QString::fromLocal8Bit(argv[1]) == "--class"
+        ? QString::fromLocal8Bit(argv[2]) : QString();
+    if (!testClass.isEmpty()) {
+        for (int i = 1; i + 2 < argc; ++i) {
+            argv[i] = argv[i + 2];
+        }
+        argc -= 2;
+        argv[argc] = nullptr;
+    }
     OmaneonTests tests;
+    const QMap<QString, std::function<int(int, char **)>> suites{
+        {"OmaneonTests", [&](int count, char **args) { return QTest::qExec(&tests, count, args); }},
+        {"PluginTests", runPluginTests}, {"DeviceTests", runDeviceTests},
+        {"HidrawTests", runHidrawTests}, {"SmbusTests", runSmbusTests},
+        {"NollieTests", runNollieTests}, {"MsiTests", runMsiTests}, {"AsusTests", runAsusTests},
+        {"EffectTests", runEffectTests}, {"InstallationTests", runInstallationTests},
+        {"ProductTests", runProductTests}
+    };
+    if (!testClass.isEmpty()) {
+        if (!suites.contains(testClass)) {
+            qCritical().noquote() << QObject::tr("Unknown test class: %1").arg(testClass);
+            return 1;
+        }
+        return suites.value(testClass)(argc, argv);
+    }
     int result = QTest::qExec(&tests, argc, argv);
     result |= runPluginTests(argc, argv);
     result |= runDeviceTests(argc, argv);
