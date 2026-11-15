@@ -23,6 +23,7 @@ public:
     void setTheme(const QJsonObject &palette);
     QJsonArray catalog(const QJsonObject &remembered = {}) const;
     QImage render(double timeSeconds);
+    bool animated() const;
     QString backend() const;
     QString id() const;
     QJsonObject state() const;

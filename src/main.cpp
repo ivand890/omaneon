@@ -87,9 +87,13 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
                     .arg(conflict.value("name").toString()).arg(conflict.value("pid").toInteger())
                     << Qt::endl;
             }
-            out << QObject::tr("Frame rate: target %1 fps, measured %2 fps")
-                .arg(status.value("fps").toInt())
-                .arg(status.value("measuredFps").toDouble(), 0, 'f', 1) << Qt::endl;
+            if (status.value("idle").toBool()) {
+                out << QObject::tr("Frame rate: idle on a static effect") << Qt::endl;
+            } else {
+                out << QObject::tr("Frame rate: target %1 fps, measured %2 fps")
+                    .arg(status.value("fps").toInt())
+                    .arg(status.value("measuredFps").toDouble(), 0, 'f', 1) << Qt::endl;
+            }
             out << QObject::tr("Render: %1 ms").arg(status.value("renderMs").toDouble(), 0, 'f', 2)
                 << Qt::endl;
             out << QObject::tr("Theme: %1").arg(status.value("theme").toString()) << Qt::endl;

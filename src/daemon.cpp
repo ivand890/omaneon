@@ -77,6 +77,7 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     m_effectValues = m_settings.state().value("effects").toObject();
     m_deviceValues = m_settings.state().value("devices").toObject();
     connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::restoreDevices);
+    connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::wake);
     m_renderer.setTheme(m_theme.palette());
     m_color = QColor(m_theme.accent());
     connect(&m_theme, &Theme::changed, this, [this] {
@@ -85,10 +86,13 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
             m_color = QColor(m_renderer.state().value("parameters").toArray().first()
                              .toObject().value("value").toString());
         }
+        wake();
     });
     connect(&m_frames, &QTimer::timeout, this, &Daemon::renderFrame);
     m_frames.setSingleShot(true);
     m_frames.setTimerType(Qt::PreciseTimer);
+    m_refresh.setSingleShot(true);
+    connect(&m_refresh, &QTimer::timeout, this, &Daemon::wake);
     if (m_ownedEnumerator) {
         setSleepNotifier(new LogindSleepNotifier(this));
     }
@@ -131,6 +135,7 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
 Daemon::~Daemon()
 {
     m_frames.stop();
+    m_refresh.stop();
     m_server.close();
     m_devices->shutdown();
     m_settings.flush();
@@ -206,6 +211,24 @@ bool Daemon::start(QString *error)
 void Daemon::setFrameSource(FrameSource source)
 {
     m_frameSource = std::move(source);
+    wake();
+}
+
+void Daemon::setIdlePolicy(int settleFrames, int refreshMs)
+{
+    m_settleFrames = qMax(1, settleFrames);
+    m_refreshMs = qMax(1, refreshMs);
+    wake();
+}
+
+void Daemon::wake()
+{
+    m_quietFrames = 0;
+    m_idle = false;
+    m_refresh.stop();
+    if (m_uptime.isValid() && !m_sleeping && !m_frames.isActive()) {
+        m_frames.start(0);
+    }
 }
 
 void Daemon::renderFrame()
@@ -223,6 +246,7 @@ void Daemon::renderFrame()
     if (!image.isNull()) {
         m_canvas = image;
     }
+    QHash<QString, QList<QRgb>> frames;
     for (const auto &value : devices) {
         const auto device = value.toObject();
         if (device.value("state") == "running") {
@@ -239,12 +263,20 @@ void Daemon::renderFrame()
             }
             m_corrections[id].apply(colors);
             m_devices->setFrame(id, colors);
+            frames.insert(id, std::move(colors));
         }
     }
-    // Schedule the next future deadline; missed frames never accumulate in the event queue.
     if (!image.isNull() || m_frameSource) {
         m_frameRate.record(m_uptime.elapsed());
     }
+    m_quietFrames = frames == m_lastFrames ? qMin(m_quietFrames + 1, m_settleFrames) : 0;
+    m_lastFrames = std::move(frames);
+    if (!m_frameSource && !m_renderer.animated() && m_quietFrames >= m_settleFrames) {
+        m_idle = true;
+        m_refresh.start(m_refreshMs);
+        return;
+    }
+    // Schedule the next future deadline; missed frames never accumulate in the event queue.
     const qint64 now = m_uptime.nsecsElapsed();
     const qint64 next = (now * m_targetFps / 1000000000 + 1) * 1000000000 / m_targetFps;
     m_frames.start(int((next - now + 999999) / 1000000));
@@ -306,6 +338,7 @@ void Daemon::registerMethods()
             it.value().configure(values);
         }
         saveState();
+        wake();
         reply({m_output, {}, {}});
     });
     m_methods.insert("theme.get", [this](const QJsonObject &, Reply reply) {
@@ -384,6 +417,7 @@ void Daemon::registerMethods()
         m_layout.placements.insert(id, candidate.placements.value(id));
         m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()},
                                    {"names", names}});
+        wake();
         reply({Layout::json(m_layout.placements.value(id)), {}, {}});
     });
     m_methods.insert("layout.reset", [this](const QJsonObject &params, Reply reply) {
@@ -418,6 +452,7 @@ void Daemon::registerMethods()
         }
         const auto names = m_layoutSettings.state().value("names").toObject();
         m_layoutSettings.setState({{"version", 1}, {"placements", m_layout.toJson()}, {"names", names}});
+        wake();
         reply({});
     });
     m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });
@@ -426,7 +461,7 @@ void Daemon::registerMethods()
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
                            {"devices", m_devices->devices().size()}, {"fps", m_targetFps},
-                           {"measuredFps", m_frameRate.measured(m_uptime.elapsed())},
+                           {"measuredFps", m_frameRate.measured(m_uptime.elapsed())}, {"idle", m_idle},
                            {"theme", m_theme.name()}, {"effect", m_renderer.id()},
                            {"renderBackend", m_renderer.backend()}, {"renderMs", m_renderMs}}, {}, {}});
     });
@@ -515,6 +550,7 @@ void Daemon::registerMethods()
                 values.insert(params.value("property").toString(), params.value("value"));
                 m_deviceValues.insert(id, values);
                 saveState();
+                wake();
             }
             reply({QJsonObject{}, code, message});
         });
@@ -588,6 +624,7 @@ bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString
     }
     m_effectValues.insert(id, values);
     saveState();
+    wake();
     return true;
 }
 
@@ -638,13 +675,15 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
         m_sleeping = sleeping;
         if (sleeping) {
             m_frames.stop();
+            m_refresh.stop();
+            m_idle = false;
             m_sleepDeadline.start(3000);
             m_devices->suspend();
         } else {
             m_sleepDeadline.stop();
             m_sleep->inhibit();
             m_devices->resume();
-            m_frames.start(0);
+            wake();
         }
     });
     notifier->inhibit();

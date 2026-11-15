@@ -25,7 +25,10 @@ Absent orange is the RGB midpoint of red and yellow. Accent falls back to color4
 background and foreground fall back to color0 and color7. Empty files keep defaults. The host updates these inputs on the running root
 when the theme changes, without reloading the effect. Derive all motion from
 `time`; do not use animations or timers. The same time, palette and parameters
-must produce the same image.
+must produce the same image. An effect that never moves should not declare
+`time` at all: the host treats an effect without that property as static and
+stops its frame loop once the devices show it, which brings the daemon's CPU
+use close to zero. An effect that declares `time` is rendered every frame.
 
 Effect color defaults may be a hex color or one of `accent`, `background`,
 `foreground`, `red`, `yellow`, `orange`, `green`, `cyan`, `blue`, `magenta`.
@@ -125,5 +128,7 @@ The host targets 30 fps by default. Set integer `fps` (1–60) in `config.json`
 and restart the daemon to change it. `status.fps` reports the target and
 `status.measuredFps` reports completed frames per second over a two-second
 monotonic sliding window. Frame-rate measurement does not affect effect time.
+On a static effect the frame loop stops after the output settles, so
+`status.measuredFps` falls to zero and `status.idle` is true.
 LED colors average pixel centers in a rotated, placed device grid-cell footprint;
 clipped or tiny footprints always sample at least one canvas pixel.

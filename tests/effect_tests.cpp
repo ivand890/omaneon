@@ -40,6 +40,95 @@ QJsonObject request(QLocalSocket &socket, const QString &method, const QJsonObje
     return QJsonDocument::fromJson(socket.readLine()).object();
 }
 
+class IdleSleep final : public SleepNotifier
+{
+public:
+    bool held = false;
+    int acquisitions = 0;
+    void inhibit() override { held = true; ++acquisitions; }
+    void release() override { held = false; }
+    void prepare(bool sleeping) { emit preparingForSleep(sleeping); }
+};
+
+struct IdleRig
+{
+    static constexpr int SettleFrames = 6;
+    QTemporaryDir root{"/tmp/omi.XXXXXX"};
+    VirtualEnumerator enumerator{2};
+    Daemon daemon{root.filePath("daemon.sock"), &enumerator, {root.filePath("plugins")}};
+    QLocalSocket socket;
+    QByteArray previousEffects = qgetenv("OMANEON_EFFECT_PATH");
+    QByteArray previousTheme = qgetenv("OMANEON_THEME_DIR");
+
+    ~IdleRig()
+    {
+        const auto restore = [](const char *key, const QByteArray &value) {
+            if (value.isNull()) {
+                qunsetenv(key);
+            } else {
+                qputenv(key, value);
+            }
+        };
+        restore("OMANEON_EFFECT_PATH", previousEffects);
+        restore("OMANEON_THEME_DIR", previousTheme);
+    }
+
+    bool start(QString *error, int refreshMs = 60000)
+    {
+        QDir().mkpath(root.filePath("plugins"));
+        if (!QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), root.filePath("plugins/virtual.js"))) {
+            return false;
+        }
+        // A spatial static fixture lets layout changes affect packets without a time source.
+        write(root.filePath("split.qml"), R"QML(import QtQuick
+Item {
+    readonly property string name: qsTr("Static split")
+    Rectangle { width: parent.width / 2; height: parent.height; color: "#ff0000" }
+    Rectangle { x: parent.width / 2; width: parent.width / 2; height: parent.height; color: "#0000ff" }
+})QML");
+        qputenv("OMANEON_EFFECT_PATH", root.path().toUtf8());
+        daemon.setIdlePolicy(SettleFrames, refreshMs);
+        if (!daemon.start(error)) {
+            return false;
+        }
+        socket.connectToServer(root.filePath("daemon.sock"));
+        return socket.waitForConnected();
+    }
+
+    QJsonObject call(const QString &method, const QJsonObject &params = {})
+    {
+        return request(socket, method, params);
+    }
+
+    bool idle() { return call("status")["result"].toObject()["idle"].toBool(); }
+    qsizetype count(int device = 0) const
+    {
+        return enumerator.packets(QString("virtual:%1").arg(device)).size();
+    }
+    QByteArray last(int device = 0) const
+    {
+        const auto packets = enumerator.packets(QString("virtual:%1").arg(device));
+        return packets.isEmpty() ? QByteArray() : packets.last().bytes;
+    }
+    bool stablePackets()
+    {
+        const auto before = QList<qsizetype>{count(), count(1)};
+        // Several frame intervals distinguish idle from worker scheduling jitter.
+        QTest::qWait(250);
+        return before == QList<qsizetype>{count(), count(1)};
+    }
+    static QByteArray solid(QRgb color, int leds = 4)
+    {
+        QByteArray packet(1, char(0xa5));
+        for (int i = 0; i < leds; ++i) {
+            packet.append(char(qRed(color)));
+            packet.append(char(qGreen(color)));
+            packet.append(char(qBlue(color)));
+        }
+        return packet;
+    }
+};
+
 bool near(QRgb actual, QRgb expected, int tolerance = 5)
 {
     return qAbs(qRed(actual) - qRed(expected)) <= tolerance
@@ -641,6 +730,254 @@ Item {
         QCOMPARE(request(socket, "color.get").value("result").toObject().value("color").toString(),
                  QString("#010203"));
         qunsetenv("OMANEON_EFFECT_PATH");
+    }
+
+    void animatedClassification()
+    {
+        EffectRenderer renderer;
+        QVERIFY(!renderer.animated());
+        QString error;
+        QVERIFY(renderer.initialize(&error));
+        renderer.discover({effects()});
+        QVERIFY(renderer.load("solid", {}, &error));
+        QVERIFY(!renderer.animated());
+        QVERIFY(renderer.load("rainbow", {{"brightness", 0}}, &error));
+        QVERIFY(renderer.animated());
+        QVERIFY(!renderer.load("missing", {}, &error));
+        QVERIFY(renderer.animated());
+        QVERIFY(renderer.load("solid", {}, &error));
+        QVERIFY(!renderer.animated());
+        QVERIFY(renderer.loadFallback(&error, ":/missing-solid.qml"));
+        QVERIFY(!renderer.animated());
+    }
+
+    void idleStatic()
+    {
+        IdleRig rig;
+        QString error;
+        QVERIFY2(rig.start(&error), qPrintable(error));
+        QVERIFY(!rig.call("output.set", {{"gamma", 1}}).contains("error"));
+        QVERIFY(!rig.call("color.set", {{"color", "#123456"}}).contains("error"));
+        QTRY_VERIFY(rig.idle());
+        for (int i = 0; i < 2; ++i) {
+            QTRY_VERIFY(rig.count(i) >= IdleRig::SettleFrames);
+            const auto packets = rig.enumerator.packets(QString("virtual:%1").arg(i));
+            int matching = 0;
+            for (const auto &packet : packets) {
+                matching += packet.bytes == IdleRig::solid(qRgb(0x12, 0x34, 0x56));
+            }
+            QVERIFY(matching >= IdleRig::SettleFrames);
+            QCOMPARE(rig.last(i), IdleRig::solid(qRgb(0x12, 0x34, 0x56)));
+        }
+        QTRY_VERIFY(rig.stablePackets());
+        QVERIFY(rig.idle());
+    }
+
+    void idleWake_data()
+    {
+        QTest::addColumn<QString>("method");
+        QTest::addColumn<QJsonObject>("params");
+        QTest::addColumn<bool>("spatial");
+        QTest::addColumn<QByteArray>("expected");
+        const QJsonObject left{{"x", 0}, {"y", 0}, {"width", 0.5}, {"height", 1}, {"rotation", 0}};
+        QTest::newRow("effect") << QString("effect.set")
+            << QJsonObject{{"id", "solid"}, {"parameters", QJsonObject{{"color", "#00ff00"}}}}
+            << false << IdleRig::solid(qRgb(0, 255, 0));
+        QTest::newRow("color") << QString("color.set") << QJsonObject{{"color", "#0000ff"}}
+            << false << IdleRig::solid(qRgb(0, 0, 255));
+        QTest::newRow("output") << QString("output.set") << QJsonObject{{"brightness", 0.5}}
+            << false << IdleRig::solid(qRgb(128, 0, 0));
+        QTest::newRow("layout") << QString("layout.set")
+            << QJsonObject{{"id", "virtual:0"}, {"placement", left}}
+            << true << IdleRig::solid(qRgb(255, 0, 0));
+        QTest::newRow("property") << QString("devices.setProperty")
+            << QJsonObject{{"id", "virtual:0"}, {"property", "enabled"}, {"value", false}}
+            << false << IdleRig::solid(qRgb(0, 0, 0));
+        QTest::newRow("led-count") << QString("devices.setProperty")
+            << QJsonObject{{"id", "virtual:0"}, {"property", "ledCount"}, {"value", 6}}
+            << false << IdleRig::solid(qRgb(255, 0, 0), 6);
+    }
+
+    void idleWake()
+    {
+        QFETCH(QString, method);
+        QFETCH(QJsonObject, params);
+        QFETCH(bool, spatial);
+        QFETCH(QByteArray, expected);
+        IdleRig rig;
+        QString error;
+        QVERIFY2(rig.start(&error), qPrintable(error));
+        QVERIFY(!rig.call("output.set", {{"gamma", 1}}).contains("error"));
+        QVERIFY(!rig.call("color.set", {{"color", "#ff0000"}}).contains("error"));
+        if (spatial) {
+            QVERIFY(!rig.call("effect.set", {{"id", "split"}}).contains("error"));
+        }
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
+        const auto before = rig.count();
+        const auto beforeOther = rig.count(1);
+        QVERIFY(rig.last() != expected);
+        const auto result = rig.call(method, params);
+        QVERIFY2(!result.contains("error"), qPrintable(QJsonDocument(result).toJson()));
+        QTRY_VERIFY(rig.count() > before);
+        QTRY_COMPARE(rig.last(), expected);
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
+        QVERIFY(rig.count() >= before + IdleRig::SettleFrames);
+        QVERIFY(rig.count(1) >= beforeOther + IdleRig::SettleFrames);
+        QCOMPARE(rig.last(), expected);
+        if (spatial) {
+            const auto left = rig.last();
+            const auto count = rig.count();
+            QVERIFY(!rig.call("layout.reset", {{"id", "virtual:0"}}).contains("error"));
+            QTRY_VERIFY(rig.count() > count && rig.last() != left);
+            QTRY_VERIFY(rig.idle());
+            QTRY_VERIFY(rig.stablePackets());
+            QVERIFY(rig.count() >= count + IdleRig::SettleFrames);
+        }
+    }
+
+    void idleThemeWake()
+    {
+        IdleRig rig;
+        QDir().mkpath(rig.root.filePath("theme"));
+        write(rig.root.filePath("theme/colors.toml"), "accent = '#ff0000'\n");
+        qputenv("OMANEON_THEME_DIR", rig.root.path().toUtf8());
+        // Theme is constructed with the daemon, so use a fresh daemon after selecting the fixture root.
+        VirtualEnumerator enumerator(1);
+        QDir().mkpath(rig.root.filePath("plugins"));
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), rig.root.filePath("plugins/virtual.js")));
+        Daemon daemon(rig.root.filePath("theme.sock"), &enumerator, {rig.root.filePath("plugins")});
+        daemon.setIdlePolicy(IdleRig::SettleFrames, 60000);
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(rig.root.filePath("theme.sock"));
+        QVERIFY(socket.waitForConnected());
+        const auto idle = [&] { return request(socket, "status")["result"].toObject()["idle"].toBool(); };
+        QTRY_VERIFY(idle());
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() >= IdleRig::SettleFrames);
+        QCOMPARE(enumerator.packets("virtual:0").last().bytes, IdleRig::solid(qRgb(255, 0, 0)));
+        const auto before = enumerator.packets("virtual:0").size();
+        write(rig.root.filePath("theme/colors.toml"), "accent = '#00ff00'\n");
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() > before);
+        QTRY_COMPARE(enumerator.packets("virtual:0").last().bytes, IdleRig::solid(qRgb(0, 255, 0)));
+        QTRY_VERIFY(idle());
+        QVERIFY(enumerator.packets("virtual:0").size() >= before + IdleRig::SettleFrames);
+    }
+
+    void idleRefresh()
+    {
+        IdleRig rig;
+        QString error;
+        QVERIFY2(rig.start(&error, 1200), qPrintable(error));
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.count() >= IdleRig::SettleFrames);
+        QTRY_VERIFY(rig.stablePackets());
+        const auto before = rig.count();
+        const auto beforeOther = rig.count(1);
+        const auto color = rig.last();
+        // No control requests between these two quiet windows: only the refresh can wake it.
+        QTRY_VERIFY_WITH_TIMEOUT(rig.count() >= before + IdleRig::SettleFrames, 5000);
+        QTRY_VERIFY(rig.stablePackets());
+        QVERIFY(rig.count(1) >= beforeOther + IdleRig::SettleFrames);
+        QCOMPARE(rig.last(), color);
+        QVERIFY(rig.idle());
+    }
+
+    void idleContinuous_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("rainbow") << QString("rainbow");
+        QTest::newRow("unchanging-animated") << QString("black-rainbow");
+        QTest::newRow("frame-source") << QString("frame-source");
+    }
+
+    void idleContinuous()
+    {
+        QFETCH(QString, mode);
+        IdleRig rig;
+        QString error;
+        QVERIFY2(rig.start(&error), qPrintable(error));
+        QTRY_VERIFY(rig.idle());
+        if (mode == "frame-source") {
+            rig.daemon.setFrameSource([](const QJsonObject &device) {
+                return QList<QRgb>(device["leds"].toArray().size(), qRgb(1, 2, 3));
+            });
+        } else {
+            const QJsonObject parameters = mode == "black-rainbow" ? QJsonObject{{"brightness", 0}} : QJsonObject{};
+            QVERIFY(!rig.call("effect.set", {{"id", "rainbow"}, {"parameters", parameters}}).contains("error"));
+        }
+        const auto before = rig.count();
+        QTRY_VERIFY(rig.count() > before + 3 * IdleRig::SettleFrames);
+        QVERIFY(!rig.idle());
+        const auto running = rig.count();
+        QTest::qWait(350);
+        QVERIFY(rig.count() > running);
+        QVERIFY(!rig.idle());
+        if (mode == "frame-source") {
+            rig.daemon.setFrameSource({});
+            QTRY_VERIFY(rig.idle());
+            QTRY_VERIFY(rig.stablePackets());
+        }
+    }
+
+    void idleReplug()
+    {
+        IdleRig rig;
+        QString error;
+        QVERIFY2(rig.start(&error), qPrintable(error));
+        QVERIFY(!rig.call("color.set", {{"color", "#00ff00"}}).contains("error"));
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
+        const auto endpoint = rig.enumerator.endpoints().first();
+        const auto other = rig.count(1);
+        rig.enumerator.removeEndpoint(endpoint.id());
+        QTRY_COMPARE(rig.call("devices.list")["result"].toArray().size(), 1);
+        QTRY_VERIFY(rig.count(1) >= other + IdleRig::SettleFrames);
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
+        rig.enumerator.addEndpoint(endpoint);
+        QTRY_COMPARE(rig.call("devices.list")["result"].toArray().size(), 2);
+        QTRY_VERIFY(rig.count() >= IdleRig::SettleFrames);
+        QTRY_COMPARE(rig.last(), IdleRig::solid(qRgb(0, 255, 0)));
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
+    }
+
+    void idleSleep()
+    {
+        IdleSleep sleep;
+        IdleRig rig;
+        rig.daemon.setSleepNotifier(&sleep);
+        QString error;
+        QVERIFY2(rig.start(&error, 1200), qPrintable(error));
+        QVERIFY(!rig.call("color.set", {{"color", "#00ff00"}}).contains("error"));
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
+        sleep.prepare(true);
+        QTRY_VERIFY(!sleep.held);
+        const auto before = rig.count();
+        const auto beforeOther = rig.count(1);
+        int rendered = 0;
+        rig.daemon.setFrameSource([&](const QJsonObject &) {
+            ++rendered;
+            return QList<QRgb>(4, qRgb(255, 0, 0));
+        });
+        QVERIFY(!rig.call("color.set", {{"color", "#0000ff"}}).contains("error"));
+        // Sleep outlasts the refresh deadline, including a wake request during sleep.
+        QTest::qWait(1500);
+        QCOMPARE(rendered, 0);
+        QCOMPARE(rig.count(), before);
+        QCOMPARE(rig.count(1), beforeOther);
+        rig.daemon.setFrameSource({});
+        sleep.prepare(false);
+        QCOMPARE(sleep.acquisitions, 2);
+        QTRY_VERIFY(rig.count() >= before + IdleRig::SettleFrames);
+        QTRY_VERIFY(rig.count(1) >= beforeOther + IdleRig::SettleFrames);
+        QTRY_COMPARE(rig.last(), IdleRig::solid(qRgb(0, 0, 255)));
+        QTRY_VERIFY(rig.idle());
+        QTRY_VERIFY(rig.stablePackets());
     }
 
     void slowFrames()
