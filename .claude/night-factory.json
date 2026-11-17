@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "lang": "en",
+  "labels": {
+    "queue": "night",
+    "pr": "night-pr",
+    "blocked": "night-blocked",
+    "question": "night-question"
+  },
+  "maxIssues": 2,
+  "implementationRounds": 3,
+  "merge": {
+    "enabled": true,
+    "method": "squash"
+  },
+  "triage": {
+    "enabled": true,
+    "maxIssues": 20
+  },
+  "review": {
+    "rounds": 5,
+    "reviewer": "chatgpt-codex-connector[bot]",
+    "request": "@codex review",
+    "waitMinutes": 30
+  },
+  "cutoff": "07:00",
+  "verify": [
+    "bin/build",
+    "bin/test"
+  ],
+  "rules": [
+    "docs/DECISIONS.md and docs/CLEAN-ROOM.md are binding: block an issue that needs a design decision they do not settle (their working assumptions may be used if the pull request says so).",
+    "Never touch real hardware: do not start `omaneon daemon` against hardware, open /dev/hidraw*, USB devices or /dev/i2c-*, run i2cdetect, i2cset or anything that probes a bus, or start SignalRGB, OpenRGB or Hypercolor; verify only with virtual devices and fake transports.",
+    "An issue labelled `hardware` may be implemented, but its pull request lists the manual hardware checks and says plainly that it was not tested on hardware.",
+    "No copied GPL code: OpenRGB may only be read to learn a protocol, and the notes go to docs/protocols/ first.",
+    "Nothing from SignalRGB (binaries, plugins, effects or its unlicensed repositories), and never read /opt/signalrgb or ~/.cache/WhirlwindFX to write code.",
+    "Code ported from Hypercolor (Apache-2.0) keeps its copyright notice and gets an entry in THIRD_PARTY_LICENSES.md.",
+    "Codex works without network: Claude reads any external source itself and gives Codex written protocol notes; block the issue if it cannot be done within these rules.",
+    "Every plugin keeps its source header, no test opens a real device, and nothing depends on OpenRGB, Hypercolor or SignalRGB.",
+    "Follow the Omarchy app conventions: C++17 and Qt Quick built with qmake6 (no CMake), logic in C++, layout and keys in QML, all visible text through qsTr()/tr(), atomic saves and visible errors.",
+    "Code, docs, commits, pull requests and issue or pull request comments are in English."
+  ]
+}
