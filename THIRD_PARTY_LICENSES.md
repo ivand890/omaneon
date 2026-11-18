@@ -12,3 +12,6 @@ the latter also describes its driver behavior. No code ported.
 
 OpenRGB (GPL-2.0-or-later): source for the separate research pass's
 [MSI protocol notes](docs/protocols/msi-mystic-light-185.md); no code used.
+
+OpenRGB (GPL-2.0-or-later): also the source for the
+[Aula F75 protocol notes](docs/protocols/aula-f75-sinowealth-010c.md); no code used.
