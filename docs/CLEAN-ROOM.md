@@ -7,6 +7,10 @@ contributor, human or agent.
 
 - Observing how hardware behaves: capturing USB traffic of devices you own,
   reading public protocol documentation.
+- Reading observations of device behavior that someone else has published
+  (for example USB captures attached to a public issue), as facts about the
+  device. The protocol notes name the author and link the source; the
+  capture files themselves are never committed.
 - Porting code from Apache-2.0 or MIT projects (for example Hypercolor), with
   the original copyright notice kept in the file and the project listed in
   `THIRD_PARTY_LICENSES.md`.
