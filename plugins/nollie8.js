@@ -1,4 +1,5 @@
-// Source: docs/protocols/nollie-gen1.md, citing Hypercolor's Apache-2.0 protocol documentation.
+// Source: docs/protocols/nollie-gen1.md, citing Hypercolor's Apache-2.0 protocol documentation
+// and driver behavior, plus observations on the owner's controller.
 // Original implementation for Omaneon; no code ported.
 export function Name() {
     return "Nollie 8 v2";

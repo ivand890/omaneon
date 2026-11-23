@@ -1,5 +1,6 @@
 // Source: docs/protocols/asus-aura-gpu-ene.md, describing the Apache-2.0 Hypercolor
-// project's documentation and driver behavior. Original implementation from notes; no code ported.
+// project's documentation and driver behavior, plus observations on the owner's GPU.
+// Original implementation for Omaneon. No code ported.
 export function Name() {
     return "ASUS Aura GPU (NVIDIA, ENE)";
 }
