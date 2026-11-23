@@ -699,7 +699,7 @@ private slots:
             socket.connectToServer(runtime.filePath("daemon.sock"));
             QVERIFY(socket.waitForConnected());
             const auto entries = call(socket, "effects.list").value("result").toArray();
-            QCOMPARE(entries.size(), 6);
+            QCOMPARE(entries.size(), 7);
             QVERIFY(!entries.first().toObject().value("error").toString().isEmpty());
             QTRY_COMPARE(call(socket, "devices.list").value("result").toArray().first()
                              .toObject().value("state").toString(), QString("running"));
@@ -1220,7 +1220,7 @@ private slots:
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(window);
-        QTRY_COMPARE(client.effects().size(), 5);
+        QTRY_COMPARE(client.effects().size(), 6);
         QTRY_VERIFY(!client.preview().isEmpty());
         QTRY_COMPARE(client.devices().size(), 2);
         QTest::qWait(200);

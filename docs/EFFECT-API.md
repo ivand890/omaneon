@@ -24,11 +24,106 @@ to green, color3 to yellow, color4 to blue, color5 to magenta and color6 to cyan
 Absent orange is the RGB midpoint of red and yellow. Accent falls back to color4;
 background and foreground fall back to color0 and color7. Empty files keep defaults. The host updates these inputs on the running root
 when the theme changes, without reloading the effect. Derive all motion from
-`time`; do not use animations or timers. The same time, palette and parameters
-must produce the same image. An effect that never moves should not declare
-`time` at all: the host treats an effect without that property as static and
-stops its frame loop once the devices show it, which brings the daemon's CPU
-use close to zero. An effect that declares `time` is rendered every frame.
+`time`; do not use animations or timers. The same time, palette, parameters
+and audio inputs must produce the same image. An effect that never moves should
+not declare `time` or audio inputs: the host treats an effect without those
+properties as static and stops its frame loop once the devices show it, which
+brings the daemon's CPU use close to zero. An effect that declares `time` or any
+audio input is rendered every frame.
+
+## Audio host inputs
+
+An effect may declare any subset of these writable root properties:
+
+| Input | QML declaration | Meaning |
+|---|---|---|
+| `audioLevel` | `property real audioLevel: 0` | Mono RMS level |
+| `audioBass` | `property real audioBass: 0` | Strongest spectral amplitude in 20–250 Hz |
+| `audioMid` | `property real audioMid: 0` | Strongest spectral amplitude in 250–4000 Hz |
+| `audioTreble` | `property real audioTreble: 0` | Strongest spectral amplitude in 4000–16000 Hz |
+| `audioSpectrum` | `property var audioSpectrum: []` | Array of 32 logarithmic spectral bands |
+
+All scalar values and array elements are in 0–1. The host initializes declared
+inputs to zero (the spectrum to 32 zeros) and updates only declared inputs each
+frame. Audio names are reserved, like `time` and the theme inputs: parameter
+metadata cannot reuse them. Scalar inputs must be writable `real` properties;
+the spectrum must be a writable `var`. Defaults and bindings are replaced by the host.
+An audio effect keeps rendering even without `time`, with no source, after a
+capture start failure, or in silence. The daemon captures the default sink's
+monitor through PipeWire; there is no source setting. A capture-sink stream with
+no explicit target lets the session manager link the default sink's monitor and
+move the stream when the default sink changes. It requests interleaved F32 stereo
+at 48 kHz and reads the negotiated format. Missing PipeWire, a missing sink and
+silence are non-fatal: the effect keeps running with zero inputs.
+
+Analysis uses the reported sample rate (48 kHz is typical), with consecutive,
+non-overlapping 2048-sample mono blocks, a symmetric Hann window, and Omaneon's
+own iterative radix-2 FFT. Interleaved channels are averaged to mono; non-finite
+samples become zero and samples are clamped to −1..1 before downmixing. Spectrum
+band `i` covers `[30 * (16000/30)^(i/32), 30 * (16000/30)^((i+1)/32))` Hz.
+Each band takes the maximum window-normalized, single-sided FFT amplitude among
+bin centers in that interval. For a band without a bin center, the amplitude at
+its geometric center frequency is interpolated linearly between the neighboring
+FFT bin amplitudes. Thus narrow low bands respond at this FFT resolution. Empty
+bands whose center is above Nyquist stay zero. Bass/mid/treble use the same
+maximum amplitude over their ranges (lower bound inclusive, upper exclusive,
+except treble includes 16000 Hz). `audioLevel` uses unwindowed mono RMS.
+Amplitudes map linearly from −60..0 dBFS to 0..1, clamped; values at or below
+−60 dBFS map to zero. A full-scale bin-centered sine has spectral amplitude 1;
+its RMS level is about −3 dBFS.
+
+Every completed block smooths the mapped levels and bands with a 30 ms attack
+and 250 ms release: `value += (target - value) * (1 - exp(-blockSeconds/tau))`.
+Values below 0.0001 snap to zero, ending the release tail in silence. Given the
+same sample stream and sample rate, analysis is deterministic regardless of
+callback chunk sizes. Frames between completed blocks reuse the last values;
+initial incomplete blocks produce zeros. No PCM for 250 ms resets all values to
+zero. Continuous PCM at or below −60 dBFS on every channel for 250 ms also resets
+all values to zero. A rate/channel change or source-reported discontinuity discards
+partial analysis.
+
+The daemon owns an injectable `AudioSource` (`src/audiosource.h`). `start` and
+`stop` run on the daemon thread; the source may deliver serialized PCM callbacks
+from a capture thread, with explicit frame count, channel count (1–64), and sample
+rate (1–768000 Hz). Invalid formats reset analysis.
+A null PCM buffer signals a lost stream/discontinuity. `stop` must quiesce callbacks,
+also after a failed `start`. Callbacks only copy interleaved PCM into a mutex-protected
+mailbox of at most 8192 frames (up to 64 channels). Each frame drains it, sanitizes
+and downmixes, and analyzes at most four blocks on the daemon thread, keeping FFT
+and QML off the capture thread. PipeWire runs a thread loop without RT_PROCESS;
+its stream is disconnected/destroyed under the loop lock before stopping/joining
+the loop. Source state is read through a mutex-protected snapshot, with no Qt
+object calls from the capture thread.
+Overflow drops queued older PCM and resets analysis to avoid growing latency.
+The callback does not retain the daemon and each session has its own mailbox.
+
+Capture starts only after successfully loading an audio effect. Successful
+replacement stops the previous session and clears analysis, then starts a fresh
+session if the new effect uses audio. Failed effect loads preserve the session.
+Installing/replacing a source follows the same rules. Suspend and destruction
+stop capture; resume starts it again only for an audio effect. Without an audio
+effect there is no capture, buffering, or analysis. No test opens a real stream.
+The performance budget below still applies to audio effects.
+
+`omaneon status` and `omaneon status --json` report `audio`, an object with a
+`state` string and an `error` string when unavailable:
+
+| State | Meaning |
+|---|---|
+| `inactive` | The active effect declares no audio input, or capture is suspended for sleep |
+| `connecting` | The source is connecting, or a streaming link has not delivered its first PCM yet |
+| `capturing` | PCM is arriving with samples above −60 dBFS on at least one channel |
+| `silent` | Connected PCM is quiet; after sound, all channels must stay at or below −60 dBFS for 250 ms |
+| `no-sink` | The stream is paused/unlinked, or PCM stopped arriving for 250 ms |
+| `unavailable` | No source is installed, startup failed, or the PipeWire connection/stream failed; `error` explains why |
+
+Silence detection uses raw PCM before mono downmixing, independently of the FFT's
+smoothed levels. Sound resumes `capturing` immediately. Startup quiet PCM reports
+`silent` immediately. Unlinked/unavailable streams clear analysis immediately;
+connecting streams start with zero inputs. A PipeWire connection failure is
+reported without stopping the effect; reselecting the effect retries capture.
+
+## Parameters and loading
 
 Effect color defaults may be a hex color or one of `accent`, `background`,
 `foreground`, `red`, `yellow`, `orange`, `green`, `cyan`, `blue`, `magenta`.
@@ -42,6 +137,7 @@ Device plugin parameters accept only literal hex colors.
 Bundled solid links to accent; gradient links from accent to background.
 Theme breathe interpolates between linked first/second colors over period seconds;
 Aurora drifts soft bands using the full palette, controlled by speed, scale and intensity.
+Spectrum shows 32 audio bars in palette order, controlled by gain and vertical mirroring.
 
 ```qml
 // Source: original work for Omaneon; no external effect sources.
@@ -97,7 +193,7 @@ Minimum control socket methods:
 - `effect.get` returns `{"id":"…","parameters":[spec with current value,…]}`.
 - Invalid IDs, parameters or QML return `invalid_params` and preserve active state.
 - `color.set` selects solid with the given color; `color.get` returns the last solid
-  color. `status` includes `effect` and `renderBackend`.
+  color. `status` includes `effect`, `renderBackend` and `audio` (see above).
 
 `effects.list` returns all discovered effects, including rejected entries with their
 error, name, description and validated parameter specs. `canvas.get` returns an

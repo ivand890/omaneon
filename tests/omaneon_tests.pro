@@ -65,3 +65,7 @@ SOURCES += ../src/outputcorrection.cpp
 HEADERS += ../src/displaytext.h
 SOURCES += ../src/displaytext.cpp
 SOURCES += i18n_tests.cpp
+
+HEADERS += ../src/audioanalyzer.h ../src/audiosource.h
+SOURCES += ../src/audioanalyzer.cpp
+SOURCES += audio_tests.cpp

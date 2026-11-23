@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audioanalyzer.h"
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -22,7 +23,8 @@ public:
     bool loadFallback(QString *error, const QString &bundledPath = ":/effects/solid.qml");
     void setTheme(const QJsonObject &palette);
     QJsonArray catalog(const QJsonObject &remembered = {}) const;
-    QImage render(double timeSeconds);
+    QImage render(double timeSeconds, const AudioValues &audio = {});
+    bool usesAudio() const;
     bool animated() const;
     QString backend() const;
     QString id() const;

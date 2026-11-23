@@ -1,6 +1,7 @@
 QT += network core gui qml quick quickcontrols2 dbus
 
-CONFIG += c++17 release
+CONFIG += c++17 release link_pkgconfig
+PKGCONFIG += libpipewire-0.3
 TARGET = omaneon
 TEMPLATE = app
 
@@ -54,3 +55,9 @@ SOURCES += src/outputcorrection.cpp
 
 HEADERS += src/displaytext.h
 SOURCES += src/displaytext.cpp
+
+HEADERS += src/audioanalyzer.h src/audiosource.h
+SOURCES += src/audioanalyzer.cpp
+
+HEADERS += src/pipewireaudiosource.h
+SOURCES += src/pipewireaudiosource.cpp

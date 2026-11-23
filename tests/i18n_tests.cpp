@@ -107,7 +107,7 @@ void I18nTests::bundledCatalog()
     QString error;
     QVERIFY2(renderer.initialize(&error), qPrintable(error));
     const auto effects = renderer.discover({QFINDTESTDATA("../effects")});
-    QCOMPARE(effects.size(), 5);
+    QCOMPARE(effects.size(), 6);
     for (const auto &effect : effects) {
         const auto object = effect.toObject();
         QVERIFY2(object["error"].toString().isEmpty(), qPrintable(object["error"].toString()));

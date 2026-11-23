@@ -165,7 +165,7 @@ private slots:
     void bundledPerformance_data()
     {
         QTest::addColumn<QString>("id");
-        for (const auto &id : {"solid", "rainbow", "gradient", "breathe", "aurora"}) {
+        for (const auto &id : {"solid", "rainbow", "gradient", "breathe", "aurora", "spectrum"}) {
             QTest::newRow(id) << QString(id);
         }
     }
@@ -198,6 +198,60 @@ private slots:
         QCOMPARE(renderer.id(), QString("solid"));
         QCOMPARE(renderer.render(0).size(), QSize(320, 200));
         QCOMPARE(renderer.render(0).pixelColor(100, 100).alpha(), 255);
+    }
+
+    void spectrumBars()
+    {
+        EffectRenderer renderer;
+        QString error;
+        QVERIFY2(renderer.initialize(&error), qPrintable(error));
+        // Load the resource as well as checking filesystem discovery in solid().
+        renderer.discover({":/effects"});
+        auto theme = Theme::readPalette({});
+        theme.insert("background", "#010203");
+        const QStringList keys{"red", "yellow", "orange", "green", "cyan", "blue", "magenta"};
+        renderer.setTheme(theme);
+        QVERIFY2(renderer.load("spectrum", {}, &error), qPrintable(error));
+        QVERIFY(renderer.usesAudio());
+        QVERIFY(renderer.animated());
+        const AudioValues silence;
+        const auto idle = renderer.render(0, silence);
+        for (int y = 0; y < idle.height(); ++y) {
+            for (int x = 0; x < idle.width(); ++x) {
+                QCOMPARE(idle.pixelColor(x, y), QColor("#010203"));
+            }
+        }
+        for (int band = 0; band < 32; ++band) {
+            AudioValues audio;
+            audio.spectrum[band] = 1;
+            const auto image = renderer.render(1, audio);
+            QCOMPARE(image, renderer.render(1, audio));
+            const QColor color(theme[keys[band * 6 / 31]].toString());
+            for (int y = 0; y < image.height(); ++y) {
+                for (int x = 0; x < image.width(); ++x) {
+                    QCOMPARE(image.pixelColor(x, y), x / 10 == band ? color : QColor("#010203"));
+                }
+            }
+        }
+        AudioValues audio;
+        audio.spectrum.fill(0.25);
+        const auto quarter = renderer.render(0, audio);
+        QCOMPARE(quarter.pixelColor(5, 149), QColor("#010203"));
+        QCOMPARE(quarter.pixelColor(5, 150), QColor(theme["red"].toString()));
+        QVERIFY(renderer.load("spectrum", {{"gain", 2}, {"mirror", true}}, &error));
+        const auto mirrored = renderer.render(0, audio);
+        QCOMPARE(mirrored.pixelColor(5, 49), QColor("#010203"));
+        QCOMPARE(mirrored.pixelColor(5, 50), QColor(theme["red"].toString()));
+        QCOMPARE(mirrored.pixelColor(5, 149), QColor(theme["red"].toString()));
+        QCOMPARE(mirrored.pixelColor(5, 150), QColor("#010203"));
+        theme.insert("red", "#abcdef");
+        renderer.setTheme(theme);
+        QCOMPARE(renderer.render(0, audio).pixelColor(5, 100), QColor("#abcdef"));
+        for (const auto &params : QList<QJsonObject>{{{"gain", -1}}, {{"gain", 5}},
+                {{"gain", "bad"}}, {{"mirror", "true"}}}) {
+            QVERIFY(!renderer.load("spectrum", params, &error));
+        }
+        QCOMPARE(renderer.render(10, silence), idle);
     }
 
     void auroraBands()
@@ -405,7 +459,7 @@ private slots:
         QString error;
         QVERIFY2(renderer.initialize(&error), qPrintable(error));
         QCOMPARE(renderer.backend(), QString("software"));
-        QCOMPARE(renderer.discover({effects()}).size(), 5);
+        QCOMPARE(renderer.discover({effects()}).size(), 6);
         QVERIFY2(renderer.load("solid", {{"color", "#1234ab"}}, &error), qPrintable(error));
         const auto image = renderer.render(12.3);
         QCOMPARE(image.size(), QSize(320, 200));

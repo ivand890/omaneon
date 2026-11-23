@@ -3,6 +3,7 @@
 #include "cli.h"
 #include "doctor.h"
 #include "daemon.h"
+#include "pipewireaudiosource.h"
 #include "daemonclient.h"
 #include "theme.h"
 #include "translator.h"
@@ -99,6 +100,17 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
             out << QObject::tr("Theme: %1").arg(status.value("theme").toString()) << Qt::endl;
             out << QObject::tr("Effect: %1, render backend: %2")
                 .arg(status.value("effect").toString(), status.value("renderBackend").toString()) << Qt::endl;
+            const auto audio = status.value("audio").toObject();
+            const auto state = audio.value("state").toString();
+            const QHash<QString, QString> audioLabels{
+                {"inactive", QObject::tr("inactive")}, {"connecting", QObject::tr("connecting")},
+                {"capturing", QObject::tr("capturing")}, {"silent", QObject::tr("silent")},
+                {"no-sink", QObject::tr("no sink")}, {"unavailable", QObject::tr("unavailable")}};
+            out << QObject::tr("Audio: %1").arg(audioLabels.value(state, state));
+            if (!audio.value("error").toString().isEmpty()) {
+                out << QObject::tr(" (%1)").arg(audio.value("error").toString());
+            }
+            out << Qt::endl;
         }
     });
 }
@@ -446,6 +458,7 @@ int daemonCommand(QCoreApplication &app)
             }
         });
         Daemon daemon(daemonSocketPath());
+        daemon.setAudioSource(std::make_unique<PipeWireAudioSource>());
         QString error;
         if (daemon.start(&error)) {
             result = app.exec();

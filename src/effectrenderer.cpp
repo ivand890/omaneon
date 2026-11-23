@@ -86,6 +86,26 @@ struct Effect
     QStringList warnings;
     QMap<QString, QString> links;
 
+    QStringList audioInputs;
+
+    void applyAudio(const AudioValues &audio)
+    {
+        for (const auto &key : audioInputs) {
+            QVariant value;
+            if (key == "audioSpectrum") {
+                QVariantList bands;
+                for (double band : audio.spectrum) {
+                    bands.append(band);
+                }
+                value = bands;
+            } else {
+                value = key == "audioLevel" ? audio.level : key == "audioBass" ? audio.bass
+                    : key == "audioMid" ? audio.mid : audio.treble;
+            }
+            QQmlProperty(root.get(), key, &engine).write(value);
+        }
+    }
+
     Effect()
     {
         engine.setOutputWarningsToStandardError(false);
@@ -145,7 +165,24 @@ struct Effect
         const QVariantMap inputs{{"time", 0.0}, {"accent", QColor(palette.value("accent").toString())},
                                  {"background", QColor(palette.value("background").toString())},
                                  {"foreground", QColor(palette.value("foreground").toString())},
-                                 {"palette", QVariantList{}}};
+                                 {"palette", QVariantList{}}, {"audioLevel", 0.0}, {"audioBass", 0.0},
+                                 {"audioMid", 0.0}, {"audioTreble", 0.0},
+                                 {"audioSpectrum", QVariantList{}}};
+        for (const auto &key : {"audioLevel", "audioBass", "audioMid", "audioTreble", "audioSpectrum"}) {
+            const int index = root->metaObject()->indexOfProperty(key);
+            if (index < 0) {
+                continue;
+            }
+            const auto property = root->metaObject()->property(index);
+            const int type = property.metaType().id();
+            if (!property.isWritable() || (QString(key) == "audioSpectrum"
+                ? type != QMetaType::QVariant : type != QMetaType::Double)) {
+                *error = QObject::tr("Invalid audio host input: %1").arg(key);
+                return false;
+            }
+            audioInputs.append(key);
+        }
+        applyAudio({});
         applyTheme(palette);
         const int nameIndex = root->metaObject()->indexOfProperty("name");
         const int parametersIndex = root->metaObject()->indexOfProperty("parameters");
@@ -421,10 +458,15 @@ bool EffectRenderer::loadFallback(QString *error, const QString &bundledPath)
 
 bool EffectRenderer::animated() const
 {
-    return d->active && d->active->root->metaObject()->indexOfProperty("time") >= 0;
+    return usesAudio() || (d->active && d->active->root->metaObject()->indexOfProperty("time") >= 0);
 }
 
-QImage EffectRenderer::render(double timeSeconds)
+bool EffectRenderer::usesAudio() const
+{
+    return d->active && !d->active->audioInputs.isEmpty();
+}
+
+QImage EffectRenderer::render(double timeSeconds, const AudioValues &audio)
 {
     if (!d->active) {
         return {};
@@ -433,7 +475,8 @@ QImage EffectRenderer::render(double timeSeconds)
         return d->lastFrame;
     }
     Budget::Guard guard(d->active->budget);
-    if (animated()) {
+    d->active->applyAudio(audio);
+    if (d->active->root->metaObject()->indexOfProperty("time") >= 0) {
         d->active->root->setProperty("time", timeSeconds);
     }
     const bool gpu = d->backend == "opengl";

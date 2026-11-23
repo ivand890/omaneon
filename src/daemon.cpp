@@ -19,6 +19,51 @@
 #include <QRegularExpression>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+// Each session owns a bounded interleaved mailbox. The capture thread only
+// copies; sanitizing, downmixing, silence detection, FFT and QML stay here.
+struct Daemon::AudioBuffer
+{
+    static constexpr std::size_t Capacity = AudioAnalyzer::FftSize * 4;
+    std::mutex mutex;
+    std::array<float, Capacity * 64> pcm;
+    std::size_t size = 0;
+    std::size_t next = 0;
+    int rate = 0;
+    int channels = 0;
+    bool discontinuity = false;
+
+    void push(const float *data, std::size_t frames, int channelCount, int sampleRate)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!data || channelCount <= 0 || channelCount > 64 || sampleRate <= 0 || sampleRate > 768000) {
+            size = next = 0;
+            rate = channels = 0;
+            discontinuity = true;
+            return;
+        }
+        if (rate != sampleRate || channels != channelCount || frames > Capacity - size) {
+            // Drop old samples on overflow instead of accumulating capture latency.
+            size = next = 0;
+            discontinuity = true;
+        }
+        rate = sampleRate;
+        channels = channelCount;
+        const auto count = std::min(frames, Capacity);
+        const auto first = std::min(count, Capacity - next);
+        data += (frames - count) * channels;
+        std::memcpy(pcm.data() + next * channels, data, first * channels * sizeof(float));
+        std::memcpy(pcm.data(), data + first * channels, (count - first) * channels * sizeof(float));
+        next = (next + count) % Capacity;
+        size += count;
+    }
+};
 
 QString daemonSocketPath()
 {
@@ -136,6 +181,7 @@ Daemon::~Daemon()
 {
     m_frames.stop();
     m_refresh.stop();
+    stopAudio();
     m_server.close();
     m_devices->shutdown();
     m_settings.flush();
@@ -199,8 +245,9 @@ bool Daemon::start(QString *error)
     if (!selectEffect(savedId, {}, error)) {
         qWarning().noquote() << tr("Cannot restore effect: %1").arg(*error);
         m_renderer.loadFallback(error);
+        restartAudio();
     }
-    m_canvas = m_renderer.render(0);
+    m_canvas = m_renderer.render(0, audioValues());
     m_uptime.start();
     m_frameRate.reset(0);
     m_devices->start();
@@ -212,6 +259,149 @@ void Daemon::setFrameSource(FrameSource source)
 {
     m_frameSource = std::move(source);
     wake();
+}
+
+void Daemon::setAudioSource(std::unique_ptr<AudioSource> source)
+{
+    stopAudio();
+    m_audioSource = std::move(source);
+    restartAudio();
+    wake();
+}
+
+void Daemon::stopAudio()
+{
+    if (m_audioBuffer) {
+        m_audioSource->stop();
+        m_audioBuffer.reset();
+    }
+    m_audioAnalyzer.reset();
+    m_audioLastData.invalidate();
+    m_audioQuietSeconds = 0;
+    m_audioHasSignal = m_audioReceived = false;
+    m_audioStartError.clear();
+}
+
+void Daemon::restartAudio()
+{
+    stopAudio();
+    if (!m_audioSource || !m_renderer.usesAudio() || m_sleeping) {
+        return;
+    }
+    auto buffer = std::make_shared<AudioBuffer>();
+    QString error;
+    if (!m_audioSource->start([buffer](const float *data, std::size_t frames, int channels, int rate) {
+        buffer->push(data, frames, channels, rate);
+    }, &error)) {
+        m_audioSource->stop();
+        m_audioStartError = error.isEmpty() ? tr("Audio capture could not start.") : error;
+        qWarning().noquote() << tr("Cannot start audio capture: %1").arg(error);
+        return;
+    }
+    m_audioBuffer = std::move(buffer);
+}
+
+AudioValues Daemon::audioValues()
+{
+    if (!m_audioBuffer) {
+        return {};
+    }
+    std::vector<float> interleaved;
+    int rate, channels;
+    bool discontinuity;
+    {
+        std::lock_guard<std::mutex> lock(m_audioBuffer->mutex);
+        rate = m_audioBuffer->rate;
+        channels = m_audioBuffer->channels;
+        discontinuity = m_audioBuffer->discontinuity;
+        const auto size = m_audioBuffer->size;
+        const auto first = (m_audioBuffer->next + AudioBuffer::Capacity - size) % AudioBuffer::Capacity;
+        const auto count = std::min(size, AudioBuffer::Capacity - first);
+        interleaved.resize(size * channels);
+        if (size) {
+            std::memcpy(interleaved.data(), m_audioBuffer->pcm.data() + first * channels,
+                        count * channels * sizeof(float));
+            std::memcpy(interleaved.data() + count * channels, m_audioBuffer->pcm.data(),
+                        (size - count) * channels * sizeof(float));
+        }
+        m_audioBuffer->size = 0;
+        m_audioBuffer->discontinuity = false;
+    }
+    const auto sourceState = m_audioSource->status().state;
+    if (discontinuity || sourceState != AudioSource::State::Streaming) {
+        m_audioAnalyzer.reset();
+        m_audioQuietSeconds = 0;
+        m_audioHasSignal = false;
+        m_audioLastData.invalidate();
+        if (sourceState != AudioSource::State::Streaming) {
+            return {};
+        }
+    }
+    if (!interleaved.empty()) {
+        std::vector<float> mono(interleaved.size() / channels);
+        for (std::size_t frame = 0; frame < mono.size(); ++frame) {
+            double sum = 0;
+            bool loud = false;
+            for (int channel = 0; channel < channels; ++channel) {
+                const float raw = interleaved[frame * channels + channel];
+                const float sample = std::isfinite(raw) ? std::clamp(raw, -1.0f, 1.0f) : 0;
+                sum += sample;
+                loud |= std::abs(sample) > 0.001f;
+            }
+            mono[frame] = float(sum / channels);
+            // Use all channels before downmixing: opposite phases are still sound.
+            if (loud) {
+                m_audioHasSignal = true;
+                m_audioQuietSeconds = 0;
+            } else {
+                m_audioQuietSeconds += 1.0 / rate;
+                if (m_audioQuietSeconds >= 0.250) {
+                    m_audioHasSignal = false;
+                }
+            }
+        }
+        m_audioAnalyzer.add(mono.data(), mono.size(), rate);
+        if (!m_audioHasSignal && m_audioQuietSeconds >= 0.250) {
+            m_audioAnalyzer.reset();
+        }
+        m_audioReceived = true;
+        m_audioLastData.start();
+    } else if (m_audioLastData.isValid() && m_audioLastData.elapsed() >= 250) {
+        // A vanished/stalled source must never leave a bright frozen spectrum.
+        m_audioAnalyzer.reset();
+        m_audioLastData.invalidate();
+        m_audioHasSignal = false;
+        m_audioQuietSeconds = 0;
+    }
+    return m_audioAnalyzer.values();
+}
+
+QJsonObject Daemon::audioStatus()
+{
+    if (!m_renderer.usesAudio() || m_sleeping) {
+        return {{"state", "inactive"}};
+    }
+    if (!m_audioBuffer) {
+        return {{"state", "unavailable"}, {"error", m_audioStartError.isEmpty()
+            ? tr("No audio capture source is available.") : m_audioStartError}};
+    }
+    audioValues();
+    const auto source = m_audioSource->status();
+    switch (source.state) {
+    case AudioSource::State::Unavailable:
+        return {{"state", "unavailable"}, {"error", source.error.isEmpty()
+            ? tr("Audio capture is unavailable.") : source.error}};
+    case AudioSource::State::Connecting:
+        return {{"state", "connecting"}};
+    case AudioSource::State::NoSink:
+        return {{"state", "no-sink"}};
+    case AudioSource::State::Streaming:
+        if (!m_audioLastData.isValid()) {
+            return {{"state", m_audioReceived ? "no-sink" : "connecting"}};
+        }
+        return {{"state", m_audioHasSignal ? "capturing" : "silent"}};
+    }
+    Q_UNREACHABLE();
 }
 
 void Daemon::setIdlePolicy(int settleFrames, int refreshMs)
@@ -238,9 +428,10 @@ void Daemon::renderFrame()
         return;
     }
     const auto devices = m_devices->devices();
+    const auto audio = m_frameSource ? AudioValues{} : audioValues();
     QElapsedTimer renderTimer;
     renderTimer.start();
-    const auto image = m_frameSource ? QImage() : m_renderer.render(m_uptime.elapsed() / 1000.0);
+    const auto image = m_frameSource ? QImage() : m_renderer.render(m_uptime.elapsed() / 1000.0, audio);
     const double renderMs = renderTimer.nsecsElapsed() / 1e6;
     m_renderSamples = qMin(m_renderSamples + 1, 30);
     m_renderMs += (renderMs - m_renderMs) / m_renderSamples;
@@ -476,7 +667,7 @@ void Daemon::registerMethods()
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
                            {"devices", m_devices->devices().size()}, {"fps", m_targetFps},
                            {"measuredFps", m_frameRate.measured(m_uptime.elapsed())}, {"idle", m_idle},
-                           {"theme", m_theme.name()}, {"effect", m_renderer.id()},
+                           {"theme", m_theme.name()}, {"effect", m_renderer.id()}, {"audio", audioStatus()},
                            {"renderBackend", m_renderer.backend()}, {"renderMs", m_renderMs}}, {}, {}});
     });
     m_methods.insert("devices.list", [this](const QJsonObject &, Reply reply) {
@@ -623,6 +814,7 @@ bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString
     if (!m_renderer.load(id, values, error)) {
         return false;
     }
+    restartAudio();
     values = {};
     for (const auto &value : m_renderer.state().value("parameters").toArray()) {
         const auto spec = value.toObject();
@@ -688,6 +880,7 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
         }
         m_sleeping = sleeping;
         if (sleeping) {
+            stopAudio();
             m_frames.stop();
             m_refresh.stop();
             m_idle = false;
@@ -697,6 +890,7 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
             m_sleepDeadline.stop();
             m_sleep->inhibit();
             m_devices->resume();
+            restartAudio();
             wake();
         }
     });

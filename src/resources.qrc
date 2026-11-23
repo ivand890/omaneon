@@ -10,6 +10,7 @@
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="effects/solid.qml">../effects/solid.qml</file>
         <file alias="effects/breathe.qml">../effects/breathe.qml</file>
+        <file alias="effects/spectrum.qml">../effects/spectrum.qml</file>
         <file alias="effects/aurora.qml">../effects/aurora.qml</file>
     </qresource>
 </RCC>
