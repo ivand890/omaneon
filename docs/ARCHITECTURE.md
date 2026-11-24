@@ -34,9 +34,9 @@ workers, Linux hidraw access and the effect engine core are implemented
 
 The daemon uses QGuiApplication and a hidden QQuickRenderControl canvas at
 320×200. EffectRenderer selects OpenGL once at startup, or software for headless
-operation. The isolated effect engine receives explicit time and declared theme
-inputs, without daemon objects. Candidate loads are transactional. See
-[EFFECT-API.md](EFFECT-API.md) for discovery and parameter contracts.
+operation. The isolated effect engine receives explicit time and declared theme,
+audio and screen inputs, without daemon objects. Candidate loads are transactional.
+See [EFFECT-API.md](EFFECT-API.md) for discovery and parameter contracts.
 
 At the configured frame rate (default 30 fps, `config.json` key `fps`, integer 1–60),
 the main thread renders one canvas, then samples every running device. Changes apply
@@ -46,9 +46,10 @@ frames are skipped. Device workers independently replace pending frames in their
 existing mailboxes. Daemon::FrameSource remains an injectable testing seam.
 
 The frame loop stops when there is nothing to show. An effect whose root declares
-no `time` property is static: once every running device has been handed the same
-colors for 100 consecutive frames, and its plugin has completed 100 Render calls
-with them (a worker slower than the frame rate drops mailbox frames, so
+no `time` property, audio inputs, or `screen` property is static. Once every
+running device has been handed the same colors for 100 consecutive frames,
+and its plugin has completed 100 Render calls with them (a worker slower
+than the frame rate drops mailbox frames, so
 submissions alone do not count), the daemon stops rendering, sampling and
 feeding devices, and `status.idle` becomes true. Anything that can change the
 output wakes it: an effect, color, theme, layout, output or device-parameter
@@ -59,6 +60,20 @@ loop runs, because device plugins use Render calls as their clock (see
 [PLUGIN-API.md](PLUGIN-API.md)); 100 frames cover a plugin's 60-call keepalive
 plus its slowest rate-limit interval. Animated effects, and daemons with a
 FrameSource, never go idle.
+
+## Screen input
+
+The daemon starts its screen source when the active effect requests `screen`.
+The source requests a monitor through the ScreenCast portal over asynchronous
+D-Bus calls. Only a successful grant can open the portal's PipeWire remote.
+The PipeWire loop delivers borrowed CPU images and returns every dequeued buffer
+after the callback. The callback copies each frame directly onto a canvas-sized
+image and replaces the latest image in a mutex-protected mailbox. The render
+thread passes it to QML as an image value. The `ScreenView` item paints the
+image through Qt Quick on either backend. Capture is stopped on effect
+replacement, suspend, shutdown, and portal revocation. Each new session starts
+with an empty mailbox. Tests inject the source or use synthetic buffers.
+See [EFFECT-API.md](EFFECT-API.md) for the source and status contracts.
 
 ## Output correction
 

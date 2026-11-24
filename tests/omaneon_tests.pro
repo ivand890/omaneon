@@ -69,3 +69,11 @@ SOURCES += i18n_tests.cpp
 HEADERS += ../src/audioanalyzer.h ../src/audiosource.h
 SOURCES += ../src/audioanalyzer.cpp
 SOURCES += audio_tests.cpp
+
+HEADERS += ../src/screensource.h ../src/screenview.h
+SOURCES += ../src/screenview.cpp screen_tests.cpp
+
+CONFIG += link_pkgconfig
+PKGCONFIG += libpipewire-0.3
+HEADERS += ../src/portalscreenhelpers.h
+SOURCES += ../src/portalscreenhelpers.cpp

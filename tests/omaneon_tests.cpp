@@ -286,6 +286,7 @@ int runAsusTests(int argc, char **argv);
 
 int runEffectTests(int argc, char **argv);
 int runAudioTests(int argc, char **argv);
+int runScreenTests(int argc, char **argv);
 
 int runProductTests(int argc, char **argv);
 
@@ -315,8 +316,8 @@ int main(int argc, char **argv)
         {"PluginTests", runPluginTests}, {"DeviceTests", runDeviceTests},
         {"HidrawTests", runHidrawTests}, {"SmbusTests", runSmbusTests},
         {"NollieTests", runNollieTests}, {"MsiTests", runMsiTests}, {"AsusTests", runAsusTests},
-        {"AudioTests", runAudioTests}, {"EffectTests", runEffectTests}, {"InstallationTests", runInstallationTests},
-        {"ProductTests", runProductTests}
+        {"AudioTests", runAudioTests}, {"ScreenTests", runScreenTests}, {"EffectTests", runEffectTests},
+        {"InstallationTests", runInstallationTests}, {"ProductTests", runProductTests}
     };
     if (!testClass.isEmpty()) {
         if (!suites.contains(testClass)) {
@@ -335,6 +336,7 @@ int main(int argc, char **argv)
     result |= runAsusTests(argc, argv);
     result |= runEffectTests(argc, argv);
     result |= runAudioTests(argc, argv);
+    result |= runScreenTests(argc, argv);
     result |= runInstallationTests(argc, argv);
     return result | runProductTests(argc, argv);
 }

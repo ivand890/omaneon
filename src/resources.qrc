@@ -11,6 +11,7 @@
         <file alias="effects/solid.qml">../effects/solid.qml</file>
         <file alias="effects/breathe.qml">../effects/breathe.qml</file>
         <file alias="effects/spectrum.qml">../effects/spectrum.qml</file>
+        <file alias="effects/ambilight.qml">../effects/ambilight.qml</file>
         <file alias="effects/aurora.qml">../effects/aurora.qml</file>
     </qresource>
 </RCC>

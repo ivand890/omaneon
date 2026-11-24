@@ -23,7 +23,9 @@ public:
     bool loadFallback(QString *error, const QString &bundledPath = ":/effects/solid.qml");
     void setTheme(const QJsonObject &palette);
     QJsonArray catalog(const QJsonObject &remembered = {}) const;
-    QImage render(double timeSeconds, const AudioValues &audio = {});
+    QImage render(double timeSeconds, const AudioValues &audio = {}, const QImage &screen = {});
+    bool usesScreen() const;
+    void clearScreen();
     bool usesAudio() const;
     bool animated() const;
     QString backend() const;

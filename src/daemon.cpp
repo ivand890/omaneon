@@ -15,6 +15,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QPainter>
 #include <QPointer>
 #include <QRegularExpression>
 #include <sys/stat.h>
@@ -62,6 +63,27 @@ struct Daemon::AudioBuffer
         std::memcpy(pcm.data(), data + first * channels, (count - first) * channels * sizeof(float));
         next = (next + count) % Capacity;
         size += count;
+    }
+};
+
+struct Daemon::ScreenBuffer
+{
+    std::mutex mutex;
+    QImage latest;
+
+    void copy(const QImage &frame)
+    {
+        QImage canvas;
+        if (!frame.isNull()) {
+            // Copy borrowed pixels directly onto a canvas-sized image.
+            canvas = QImage(EffectRenderer::Width, EffectRenderer::Height, QImage::Format_RGB32);
+            canvas.fill(Qt::black);
+            QPainter painter(&canvas);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(canvas.rect(), frame, frame.rect());
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        latest = std::move(canvas);
     }
 };
 
@@ -182,6 +204,7 @@ Daemon::~Daemon()
     m_frames.stop();
     m_refresh.stop();
     stopAudio();
+    stopScreen();
     m_server.close();
     m_devices->shutdown();
     m_settings.flush();
@@ -246,8 +269,9 @@ bool Daemon::start(QString *error)
         qWarning().noquote() << tr("Cannot restore effect: %1").arg(*error);
         m_renderer.loadFallback(error);
         restartAudio();
+        restartScreen();
     }
-    m_canvas = m_renderer.render(0, audioValues());
+    m_canvas = m_renderer.render(0, audioValues(), screenFrame());
     m_uptime.start();
     m_frameRate.reset(0);
     m_devices->start();
@@ -411,6 +435,91 @@ void Daemon::setIdlePolicy(int settleFrames, int refreshMs)
     wake();
 }
 
+void Daemon::setScreenSource(std::unique_ptr<ScreenSource> source)
+{
+    stopScreen();
+    m_screenSource = std::move(source);
+    m_screenDenied = false;
+    restartScreen();
+    wake();
+}
+
+void Daemon::stopScreen()
+{
+    if (m_screenBuffer) {
+        m_screenSource->stop();
+        m_screenBuffer.reset();
+        m_renderer.clearScreen();
+    }
+    m_screenStartError.clear();
+}
+
+void Daemon::restartScreen()
+{
+    stopScreen();
+    if (!m_screenSource || !m_renderer.usesScreen() || m_sleeping || m_screenDenied) {
+        return;
+    }
+    auto buffer = std::make_shared<ScreenBuffer>();
+    // A retained callback cannot keep frames from a previous session alive.
+    const auto receive = [weak = std::weak_ptr<ScreenBuffer>(buffer)](const QImage &frame) {
+        if (const auto mailbox = weak.lock()) {
+            mailbox->copy(frame);
+        }
+    };
+    if (!m_screenSource->start(receive, &m_screenStartError)) {
+        m_screenSource->stop();
+        if (m_screenStartError.isEmpty()) {
+            m_screenStartError = tr("Screen capture could not start.");
+        }
+        return;
+    }
+    m_screenBuffer = std::move(buffer);
+}
+
+QImage Daemon::screenFrame()
+{
+    if (!m_screenBuffer) {
+        return {};
+    }
+    const auto state = m_screenSource->status().state;
+    std::lock_guard<std::mutex> lock(m_screenBuffer->mutex);
+    if (state == ScreenSource::State::Streaming) {
+        return m_screenBuffer->latest;
+    }
+    if (state == ScreenSource::State::Denied || state == ScreenSource::State::Unavailable) {
+        m_screenBuffer->latest = {};
+    }
+    return {};
+}
+
+QJsonObject Daemon::screenStatus() const
+{
+    if (!m_renderer.usesScreen() || m_sleeping) {
+        return {{"state", "inactive"}};
+    }
+    if (m_screenDenied) {
+        return {{"state", "denied"}};
+    }
+    if (!m_screenBuffer) {
+        return {{"state", "unavailable"}, {"error", m_screenStartError.isEmpty()
+            ? tr("No screen capture source is available.") : m_screenStartError}};
+    }
+    const auto status = m_screenSource->status();
+    switch (status.state) {
+    case ScreenSource::State::Requesting:
+        return {{"state", "requesting"}};
+    case ScreenSource::State::Streaming:
+        return {{"state", "capturing"}};
+    case ScreenSource::State::Denied:
+        return {{"state", "denied"}};
+    case ScreenSource::State::Unavailable:
+        break;
+    }
+    return {{"state", "unavailable"}, {"error", status.error.isEmpty()
+        ? tr("Screen capture is unavailable.") : status.error}};
+}
+
 void Daemon::setResumePolicy(int settleMs, const QList<int> &retryMs)
 {
     m_devices->setResumePolicy(settleMs, retryMs);
@@ -434,9 +543,10 @@ void Daemon::renderFrame()
     }
     const auto devices = m_devices->devices();
     const auto audio = m_frameSource ? AudioValues{} : audioValues();
+    const auto screen = m_frameSource ? QImage{} : screenFrame();
     QElapsedTimer renderTimer;
     renderTimer.start();
-    const auto image = m_frameSource ? QImage() : m_renderer.render(m_uptime.elapsed() / 1000.0, audio);
+    const auto image = m_frameSource ? QImage() : m_renderer.render(m_uptime.elapsed() / 1000.0, audio, screen);
     const double renderMs = renderTimer.nsecsElapsed() / 1e6;
     m_renderSamples = qMin(m_renderSamples + 1, 30);
     m_renderMs += (renderMs - m_renderMs) / m_renderSamples;
@@ -673,6 +783,7 @@ void Daemon::registerMethods()
                            {"devices", m_devices->devices().size()}, {"fps", m_targetFps},
                            {"measuredFps", m_frameRate.measured(m_uptime.elapsed())}, {"idle", m_idle},
                            {"theme", m_theme.name()}, {"effect", m_renderer.id()}, {"audio", audioStatus()},
+                           {"screen", screenStatus()},
                            {"renderBackend", m_renderer.backend()}, {"renderMs", m_renderMs}}, {}, {}});
     });
     m_methods.insert("devices.list", [this](const QJsonObject &, Reply reply) {
@@ -812,6 +923,7 @@ void Daemon::saveState()
 
 bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString *error)
 {
+    const bool editingActiveEffect = id == m_renderer.id() && !updates.isEmpty();
     auto values = m_effectValues.value(id).toObject();
     for (auto it = updates.begin(); it != updates.end(); ++it) {
         values.insert(it.key(), it.value());
@@ -820,6 +932,12 @@ bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString
         return false;
     }
     restartAudio();
+    // Parameter edits keep the grant and any denial. A reloaded effect can
+    // only keep capturing if it still declares the screen input.
+    if (!editingActiveEffect || !m_renderer.usesScreen()) {
+        m_screenDenied = false;
+        restartScreen();
+    }
     values = {};
     for (const auto &value : m_renderer.state().value("parameters").toArray()) {
         const auto spec = value.toObject();
@@ -886,6 +1004,10 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
         m_sleeping = sleeping;
         if (sleeping) {
             stopAudio();
+            if (m_screenBuffer && m_screenSource->status().state == ScreenSource::State::Denied) {
+                m_screenDenied = true;
+            }
+            stopScreen();
             m_frames.stop();
             m_refresh.stop();
             m_idle = false;
@@ -897,6 +1019,7 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
             // Discovery wakes rendering when the settle timer and worker cleanup are done.
             m_devices->resume();
             restartAudio();
+            restartScreen();
         }
     });
     notifier->inhibit();

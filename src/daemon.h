@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audiosource.h"
+#include "screensource.h"
 #include "devicemanager.h"
 #include "effectrenderer.h"
 #include "layout.h"
@@ -36,6 +37,7 @@ public:
     bool start(QString *error);
     void setFrameSource(FrameSource source);
     void setAudioSource(std::unique_ptr<AudioSource> source);
+    void setScreenSource(std::unique_ptr<ScreenSource> source);
     void setIdlePolicy(int settleFrames, int refreshMs);
     void setResumePolicy(int settleMs, const QList<int> &retryMs);
     void setConflictProcRoot(const QString &root) { m_conflicts.setProcRoot(root); }
@@ -44,6 +46,7 @@ public:
 private:
     friend class ProductTests;
     friend class AudioTests;
+    friend class ScreenTests;
     struct Result {
         QJsonValue value = QJsonObject{};
         QString code;
@@ -67,6 +70,16 @@ private:
     double m_audioQuietSeconds = 0;
     bool m_audioHasSignal = false;
     bool m_audioReceived = false;
+    void restartScreen();
+    void stopScreen();
+    QImage screenFrame();
+    QJsonObject screenStatus() const;
+    struct ScreenBuffer;
+    std::unique_ptr<ScreenSource> m_screenSource;
+    std::shared_ptr<ScreenBuffer> m_screenBuffer;
+    QString m_screenStartError;
+    // Keep a denial after suspend tears down the source, until a new selection.
+    bool m_screenDenied = false;
     void wake();
     void saveState();
     bool selectEffect(const QString &id, const QJsonObject &updates, QString *error);

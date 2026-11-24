@@ -1,5 +1,6 @@
 #include "effectrenderer.h"
 #include "parameters.h"
+#include "screenview.h"
 #include "theme.h"
 #include <QDir>
 #include <QFileInfo>
@@ -87,6 +88,16 @@ struct Effect
     QMap<QString, QString> links;
 
     QStringList audioInputs;
+    bool screenInput = false;
+    qint64 screenKey = 0;
+
+    void applyScreen(const QImage &frame)
+    {
+        if (screenInput && frame.cacheKey() != screenKey) {
+            screenKey = frame.cacheKey();
+            QQmlProperty(root.get(), "screen", &engine).write(QVariant::fromValue(frame));
+        }
+    }
 
     void applyAudio(const AudioValues &audio)
     {
@@ -167,7 +178,7 @@ struct Effect
                                  {"foreground", QColor(palette.value("foreground").toString())},
                                  {"palette", QVariantList{}}, {"audioLevel", 0.0}, {"audioBass", 0.0},
                                  {"audioMid", 0.0}, {"audioTreble", 0.0},
-                                 {"audioSpectrum", QVariantList{}}};
+                                 {"audioSpectrum", QVariantList{}}, {"screen", QVariant{}}};
         for (const auto &key : {"audioLevel", "audioBass", "audioMid", "audioTreble", "audioSpectrum"}) {
             const int index = root->metaObject()->indexOfProperty(key);
             if (index < 0) {
@@ -181,6 +192,16 @@ struct Effect
                 return false;
             }
             audioInputs.append(key);
+        }
+        const int screenIndex = root->metaObject()->indexOfProperty("screen");
+        if (screenIndex >= 0) {
+            const auto property = root->metaObject()->property(screenIndex);
+            if (!property.isWritable() || property.metaType().id() != QMetaType::QVariant) {
+                *error = QObject::tr("Invalid screen host input: %1").arg("screen");
+                return false;
+            }
+            screenInput = true;
+            QQmlProperty(root.get(), "screen", &engine).write(QVariant::fromValue(QImage{}));
         }
         applyAudio({});
         applyTheme(palette);
@@ -268,7 +289,11 @@ struct EffectRenderer::Private
     QImage image{Width, Height, QImage::Format_ARGB32_Premultiplied};
 };
 
-EffectRenderer::EffectRenderer() : d(std::make_unique<Private>()) {}
+EffectRenderer::EffectRenderer() : d(std::make_unique<Private>())
+{
+    static const int screenViewType = qmlRegisterType<ScreenView>("Omaneon.Effects", 1, 0, "ScreenView");
+    Q_UNUSED(screenViewType);
+}
 
 EffectRenderer::~EffectRenderer()
 {
@@ -458,7 +483,7 @@ bool EffectRenderer::loadFallback(QString *error, const QString &bundledPath)
 
 bool EffectRenderer::animated() const
 {
-    return usesAudio() || (d->active && d->active->root->metaObject()->indexOfProperty("time") >= 0);
+    return usesAudio() || usesScreen() || (d->active && d->active->root->metaObject()->indexOfProperty("time") >= 0);
 }
 
 bool EffectRenderer::usesAudio() const
@@ -466,7 +491,20 @@ bool EffectRenderer::usesAudio() const
     return d->active && !d->active->audioInputs.isEmpty();
 }
 
-QImage EffectRenderer::render(double timeSeconds, const AudioValues &audio)
+bool EffectRenderer::usesScreen() const
+{
+    return d->active && d->active->screenInput;
+}
+
+void EffectRenderer::clearScreen()
+{
+    if (usesScreen() && !d->active->engine.isInterrupted()) {
+        Budget::Guard guard(d->active->budget);
+        d->active->applyScreen({});
+    }
+}
+
+QImage EffectRenderer::render(double timeSeconds, const AudioValues &audio, const QImage &screen)
 {
     if (!d->active) {
         return {};
@@ -476,6 +514,7 @@ QImage EffectRenderer::render(double timeSeconds, const AudioValues &audio)
     }
     Budget::Guard guard(d->active->budget);
     d->active->applyAudio(audio);
+    d->active->applyScreen(screen);
     if (d->active->root->metaObject()->indexOfProperty("time") >= 0) {
         d->active->root->setProperty("time", timeSeconds);
     }

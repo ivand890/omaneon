@@ -45,6 +45,10 @@ For a build without installation, run `bin/package`; packages go in `build/pkg/`
 and the script prints their contents and runs `namcap` when available. `bin/build` builds just the binary and
 `bin/test` runs the offscreen virtual-device suite and packaging consistency check.
 
+Ambilight requires `xdg-desktop-portal`, a ScreenCast backend for your desktop
+(such as `xdg-desktop-portal-hyprland` on Omarchy), and a running PipeWire
+session. The desktop portal handles monitor selection and consent.
+
 The service follows `graphical-session.target`. Hyprland must activate that target
 and import `WAYLAND_DISPLAY` into the systemd user manager before starting it.
 The package loads `i2c-dev` at the next boot. For immediate use:

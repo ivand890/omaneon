@@ -24,12 +24,12 @@ to green, color3 to yellow, color4 to blue, color5 to magenta and color6 to cyan
 Absent orange is the RGB midpoint of red and yellow. Accent falls back to color4;
 background and foreground fall back to color0 and color7. Empty files keep defaults. The host updates these inputs on the running root
 when the theme changes, without reloading the effect. Derive all motion from
-`time`; do not use animations or timers. The same time, palette, parameters
-and audio inputs must produce the same image. An effect that never moves should
-not declare `time` or audio inputs: the host treats an effect without those
-properties as static and stops its frame loop once the devices show it, which
-brings the daemon's CPU use close to zero. An effect that declares `time` or any
-audio input is rendered every frame.
+`time`; do not use animations or timers. The same sequence of render times,
+palette, parameters, and host inputs must produce the same images. An effect
+that never moves should omit `time`, audio inputs, and `screen`. The host
+treats it as static and stops its frame loop once the devices show it, which
+brings the daemon's CPU use close to zero. An effect that declares `time`, any
+audio input, or `screen` is rendered every frame.
 
 ## Audio host inputs
 
@@ -123,6 +123,76 @@ smoothed levels. Sound resumes `capturing` immediately. Startup quiet PCM report
 connecting streams start with zero inputs. A PipeWire connection failure is
 reported without stopping the effect; reselecting the effect retries capture.
 
+## Screen host input
+
+Declare `property var screen: null` on the effect root to request the screen.
+The property must be writable and is reserved from parameter metadata. The
+host replaces its initializer with a null image and supplies the latest frame
+as an opaque Qt image value when it changes. Use `ScreenView` from
+`Omaneon.Effects 1.0` to draw the image on either renderer:
+
+```qml
+import QtQuick
+import Omaneon.Effects 1.0
+
+Item {
+    id: root
+    readonly property string name: qsTr("Screen mirror")
+    property var screen: null
+
+    ScreenView {
+        anchors.fill: parent
+        frame: root.screen
+    }
+}
+```
+
+Frames are stretched to fill the 320×200 canvas, preserving the full screen
+area. `ScreenView` paints black for a missing frame. Its optional `saturation`
+ranges from 0 (grayscale) through 1 (original colors, the default) to 2.
+Its optional `smoothing` is an exponential blend time constant of 0–1 seconds.
+The default, 0, shows new frames immediately. For smoothing, declare the
+root's `property real time: 0` and bind the view's `time` to it. Each changed
+frame blends from the previous rendered image using that clock. The first
+frame after loading or a missing frame is displayed immediately. Given the same
+sequence of inputs and render times, the blend produces the same images.
+
+The daemon owns an injectable `ScreenSource` (`src/screensource.h`).
+A source delivers borrowed CPU-readable frames in display orientation, with
+serialized callbacks that can run on a capture thread. A null image invalidates
+the latest frame. A callback copies the pixels directly into a canvas-sized
+image and replaces the previous image in a mutex-protected slot. No full-size
+images are retained. QML and Qt object calls stay on the daemon thread.
+`stop()` quiesces callbacks even after a failed `start()`.
+
+Capture starts after a screen effect loads successfully. Effect replacement
+clears the previous session and restarts capture if the new effect uses
+`screen`. Parameter edits to the active screen effect and failed effect loads
+preserve the session. Suspend and shutdown stop capture. Resume restarts capture
+for a screen effect that was active before suspend, unless its request was
+denied. A static or audio-only effect has no screen mailbox.
+
+The daemon asks the desktop's ScreenCast portal for one monitor with the cursor
+hidden. Once granted, it reads CPU-mapped PipeWire video at up to 30 fps. The
+portal may return a single-use restore token that lets it grant the same monitor
+on the next start. Omaneon stores it in a private file under the user's state
+directory and saves the replacement provided by the portal. If the portal
+cannot restore the grant, it prompts for consent during the request.
+
+`omaneon status` and `omaneon status --json` report `screen` with a `state`
+string and an `error` string when unavailable:
+
+| State | Meaning |
+|---|---|
+| `inactive` | The effect declares no screen input, or the daemon is suspended |
+| `requesting` | The source is connecting or waiting for permission |
+| `capturing` | The source is streaming |
+| `denied` | The screen capture request was cancelled or denied |
+| `unavailable` | No source is installed, or startup or streaming failed. `error` explains why |
+
+The effect continues rendering with an empty screen input while waiting for
+frames or after denial or failure. Reselecting the effect starts a new session.
+
 ## Parameters and loading
 
 Effect color defaults may be a hex color or one of `accent`, `background`,
@@ -138,6 +208,8 @@ Bundled solid links to accent; gradient links from accent to background.
 Theme breathe interpolates between linked first/second colors over period seconds;
 Aurora drifts soft bands using the full palette, controlled by speed, scale and intensity.
 Spectrum shows 32 audio bars in palette order, controlled by gain and vertical mirroring.
+Ambilight mirrors the screen across the canvas with saturation and smoothing
+controls. Its default blend time constant is 0.15 seconds.
 
 ```qml
 // Source: original work for Omaneon; no external effect sources.
@@ -183,7 +255,8 @@ creates a visible window. `OMANEON_RENDER_BACKEND=software|opengl` forces select
 a forced OpenGL failure is reported rather than hidden by software fallback.
 Headless offscreen startup defaults to software. Backend selection is fixed for
 the process. Plain rectangles work in both backends; GPU-specific effects should
-expect backend restrictions. Bundled effects need only `QtQuick`.
+expect backend restrictions. Ambilight also imports the host-provided
+`Omaneon.Effects` module.
 
 Minimum control socket methods:
 
@@ -193,7 +266,7 @@ Minimum control socket methods:
 - `effect.get` returns `{"id":"…","parameters":[spec with current value,…]}`.
 - Invalid IDs, parameters or QML return `invalid_params` and preserve active state.
 - `color.set` selects solid with the given color; `color.get` returns the last solid
-  color. `status` includes `effect`, `renderBackend` and `audio` (see above).
+  color. `status` includes `effect`, `renderBackend`, `audio` and `screen` (see above).
 
 `effects.list` returns all discovered effects, including rejected entries with their
 error, name, description and validated parameter specs. `canvas.get` returns an

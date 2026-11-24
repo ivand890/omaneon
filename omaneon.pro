@@ -61,3 +61,9 @@ SOURCES += src/audioanalyzer.cpp
 
 HEADERS += src/pipewireaudiosource.h
 SOURCES += src/pipewireaudiosource.cpp
+
+HEADERS += src/screensource.h src/screenview.h
+SOURCES += src/screenview.cpp
+
+HEADERS += src/portalscreensource.h src/portalscreenhelpers.h
+SOURCES += src/portalscreensource.cpp src/portalscreenhelpers.cpp

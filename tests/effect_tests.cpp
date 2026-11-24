@@ -459,7 +459,7 @@ private slots:
         QString error;
         QVERIFY2(renderer.initialize(&error), qPrintable(error));
         QCOMPARE(renderer.backend(), QString("software"));
-        QCOMPARE(renderer.discover({effects()}).size(), 6);
+        QCOMPARE(renderer.discover({effects()}).size(), 7);
         QVERIFY2(renderer.load("solid", {{"color", "#1234ab"}}, &error), qPrintable(error));
         const auto image = renderer.render(12.3);
         QCOMPARE(image.size(), QSize(320, 200));

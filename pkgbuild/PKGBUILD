@@ -7,7 +7,8 @@ url='https://github.com/ivand890/omaneon'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'libgcc' 'libstdc++' 'glibc' 'libglvnd' 'libxkbcommon' 'hicolor-icon-theme' 'systemd' 'libpipewire')
-optdepends=('i2c-tools: inspecting I2C buses when debugging GPU lighting')
+optdepends=('i2c-tools: inspecting I2C buses when debugging GPU lighting'
+            'xdg-desktop-portal: Ambilight monitor capture with a ScreenCast backend')
 install=omaneon.install
 makedepends=('gcc' 'make')
 source=()

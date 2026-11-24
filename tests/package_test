@@ -14,6 +14,8 @@ check() {
 }
 check build/omaneon usr/bin/omaneon
 check pkgbuild/omaneon.service usr/lib/systemd/user/omaneon.service
+grep -Fxq 'StateDirectory=omaneon' "$STAGE/usr/lib/systemd/user/omaneon.service"
+grep -Fxq 'StateDirectoryMode=0700' "$STAGE/usr/lib/systemd/user/omaneon.service"
 check pkgbuild/60-omaneon.rules usr/lib/udev/rules.d/60-omaneon.rules
 check pkgbuild/omaneon-i2c.conf usr/lib/modules-load.d/omaneon.conf
 check pkgbuild/omaneon.desktop usr/share/applications/omaneon.desktop
