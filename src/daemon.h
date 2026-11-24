@@ -37,6 +37,7 @@ public:
     void setFrameSource(FrameSource source);
     void setAudioSource(std::unique_ptr<AudioSource> source);
     void setIdlePolicy(int settleFrames, int refreshMs);
+    void setResumePolicy(int settleMs, const QList<int> &retryMs);
     void setConflictProcRoot(const QString &root) { m_conflicts.setProcRoot(root); }
     void setSleepNotifier(SleepNotifier *notifier);
 

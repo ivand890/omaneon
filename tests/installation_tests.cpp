@@ -140,6 +140,7 @@ private slots:
             return QList<QRgb>(4, qRgb(1, 2, 3));
         });
         daemon.setSleepNotifier(&sleep);
+        daemon.setResumePolicy(30, {});
         write(root.filePath("proc/321/comm"), "OpenRGB\n");
         daemon.setConflictProcRoot(root.filePath("proc"));
         QString error;

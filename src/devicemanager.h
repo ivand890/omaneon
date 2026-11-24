@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QSet>
+#include <QTimer>
 #include <functional>
 
 struct DevicePlugin
@@ -30,6 +31,7 @@ public:
     void shutdown();
     void suspend();
     void resume();
+    void setResumePolicy(int settleMs, const QList<int> &retryMs);
     QJsonArray devices() const;
     QJsonArray plugins() const;
     void setFrame(const QString &id, const QList<QRgb> &colors);
@@ -45,7 +47,10 @@ private:
         DeviceWorker *worker = nullptr;
         QJsonObject snapshot;
     };
-    void discover();
+    void discover(const QSet<QString> *retryIds = nullptr);
+    void finishResume();
+    void scheduleSmbusRetry();
+    void retrySmbus();
     void remove(const QString &id);
     void finishWorker(const QString &id, DeviceWorker *worker);
     void stopWorker(DeviceWorker *worker, bool suspending = false);
@@ -61,6 +66,11 @@ private:
     QSet<QString> m_smbusBlocked;
     QSet<QString> m_smbusSeen;
     QMap<QString, QVariantMap> m_smbusAdapters;
+    QTimer m_resumeSettle;
+    QTimer m_smbusRetry;
+    QList<int> m_smbusRetryMs{1000, 2000, 4000, 8000, 16000};
+    qsizetype m_nextSmbusRetry = 0;
+    QSet<QString> m_resumeMissing;
     struct PendingProperty {
         DeviceWorker *worker = nullptr;
         PropertyReply callback;
@@ -68,6 +78,7 @@ private:
     QMap<quint64, PendingProperty> m_replies;
     quint64 m_ticket = 0;
     bool m_resumePending = false;
+    bool m_rescanningSmbus = false;
     bool m_suspended = false;
     bool m_started = false;
     bool m_stopping = false;

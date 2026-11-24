@@ -284,10 +284,16 @@ cancelled; no subsequent payload is submitted by that helper. Adapter mutex
 waits are also bounded to 250 ms. EINTR is handled within the deadline.
 
 Suspend stops all sessions and waits asynchronously for their full thread exits.
-If resume arrives early, it remains pending. Once all workers have been joined,
-resume retires every cached SMBus connection, rescans routes, and only then
-allows fresh probes. The next probe opens a new backend lazily, including when
-the node number did not change; no pre-suspend descriptor is reused.
+Resume waits two seconds for adapters to settle and remains pending if any old
+worker still needs to be joined. The manager then retires the cached SMBus
+connections, rescans routes, and allows fresh probes. Each backend opens lazily
+on the next probe, even when its node number stayed the same.
+
+Previously identified SMBus devices missing after that first pass get up to five
+more read-only identification probes, with delays of 1, 2, 4, 8, and 16 seconds
+between rounds. A retry can reopen the backend on a route with no active worker
+to recover from a failed open or a timeout. A new suspend cancels both timers and
+preserves missing device IDs for the next resume.
 
 SMBus defaults to enabled. `OMANEON_SMBUS=0` or `{"smbus":false}` in
 `<config dir>/config.json` disables construction of the SMBus enumerator, so no
@@ -442,10 +448,10 @@ system-bus `PrepareForSleep(bool)` and asynchronously acquires a delay inhibitor
 Failure warns once and leaves the daemon operational. On sleep the frame timer
 stops and device mailboxes discard pending frames. Workers call `Shutdown(true)`
 on their own threads. The inhibitor is released after all workers complete or
-three seconds, whichever comes first. Resume reacquires the inhibitor, clears
-SMBus probe history and creates fresh plugin sessions from enumerated endpoints.
-Old workers finish before replacement writers start. Rendering resumes, and saved
-parameters are reapplied to initialized devices.
+three seconds, whichever comes first. Resume reacquires the inhibitor immediately.
+After the settle wait and worker cleanup, discovery starts fresh HID and SMBus
+sessions. Discovery wakes rendering as devices appear, including on an SMBus
+retry, and saved parameters are reapplied to initialized devices.
 
 `ConflictDetector` reads numeric `/proc` directories, checking `comm` and the
 basename of the `exe` symlink. The canonical case-insensitive list lives in

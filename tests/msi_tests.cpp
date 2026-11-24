@@ -38,13 +38,6 @@ QByteArray versionReply(int version)
     return reply;
 }
 
-void script(VirtualTransport &io, const QByteArray &state = stateImage())
-{
-    io.featureReplies.enqueue(state);
-    io.replies.enqueue(versionReply(0x12));
-    io.replies.enqueue(versionReply(0x34));
-}
-
 QByteArray expectedEntry()
 {
     // Independently transcribed from notes 5.2 as complete standard/ARGB/Corsair blocks.
@@ -69,6 +62,14 @@ QByteArray expectedEntry()
     const auto corsair = QByteArray::fromHex("0100000029000000820078");
     image.replace(53, corsair.size(), corsair);
     return image;
+}
+
+void script(VirtualTransport &io, const QByteArray &state = stateImage())
+{
+    io.featureReplies.enqueue(state);
+    io.featureReplies.enqueue(expectedEntry());
+    io.replies.enqueue(versionReply(0x12));
+    io.replies.enqueue(versionReply(0x34));
 }
 
 QList<QRgb> pattern(int count)
@@ -282,7 +283,7 @@ private slots:
         QCOMPARE(messages.size(), 2);
         QVERIFY(messages[0][0].toString().contains(timeout ? "timed out" : "1.2"));
         QVERIFY(messages[1][0].toString().contains(timeout ? "timed out" : "3.4"));
-        QCOMPARE(io.packets.size(), 6);
+        QCOMPARE(io.packets.size(), 7);
         QCOMPARE(io.packets[0].kind, VirtualTransport::Packet::GetFeature);
         QCOMPARE(io.packets[0].reportId, 0x52);
         QCOMPARE(io.packets[0].length, 186);
@@ -298,13 +299,83 @@ private slots:
         QCOMPARE(io.packets[5].length, 185);
         QCOMPARE(io.packets[5].bytes, expectedEntry());
         QCOMPARE(uchar(io.packets[5].bytes[184]), 0);
+        QCOMPARE(io.packets[6].kind, VirtualTransport::Packet::GetFeature);
+        QCOMPARE(io.packets[6].reportId, 0x52);
+        QCOMPARE(io.packets[6].length, 186);
         QVERIFY(io.featureReplies.isEmpty());
+    }
+
+    void initializeDirectReadback_data()
+    {
+        QTest::addColumn<QByteArray>("firstReadback");
+        QTest::addColumn<QByteArray>("secondReadback");
+        QTest::addColumn<QString>("error");
+        auto nonDirect = stateImage(91);
+        nonDirect[74] = char(0x01);
+        auto wrongId = expectedEntry();
+        wrongId[0] = char(0x53);
+        QTest::newRow("holds on retry") << nonDirect << expectedEntry() << QString();
+        QTest::newRow("fails twice") << nonDirect << nonDirect
+            << QString("direct mode did not hold after retry (master byte 0x01, expected 0x25)");
+        QTest::newRow("short readback") << expectedEntry().left(184) << QByteArray()
+            << QString("requires exactly 185 state bytes");
+        QTest::newRow("wrong readback report ID") << wrongId << QByteArray()
+            << QString("requires exactly 185 state bytes");
+    }
+
+    void initializeDirectReadback()
+    {
+        QFETCH(QByteArray, firstReadback);
+        QFETCH(QByteArray, secondReadback);
+        QFETCH(QString, error);
+        VirtualTransport io;
+        script(io);
+        io.featureReplies.last() = firstReadback;
+        const bool retry = !secondReadback.isEmpty();
+        if (retry) {
+            io.featureReplies.enqueue(secondReadback);
+        }
+        PluginHost host(&io);
+        QSignalSpy messages(&host, &PluginHost::messageLogged);
+        QVERIFY(host.load(pluginPath()));
+        QCOMPARE(host.initialize(), error.isEmpty());
+        QCOMPARE(host.failed(), !error.isEmpty());
+        const int operations = retry ? 9 : 7;
+        QCOMPARE(io.packets.size(), operations);
+        for (int i = 5; i < operations; i += 2) {
+            QCOMPARE(io.packets[i].kind, VirtualTransport::Packet::SendFeature);
+            QCOMPARE(io.packets[i].length, 185);
+            QCOMPARE(io.packets[i].bytes, expectedEntry());
+            QCOMPARE(uchar(io.packets[i].bytes[184]), 0);
+            QCOMPARE(io.packets[i + 1].kind, VirtualTransport::Packet::GetFeature);
+            QCOMPARE(io.packets[i + 1].reportId, 0x52);
+            QCOMPARE(io.packets[i + 1].length, 186);
+        }
+        QVERIFY(io.featureReplies.isEmpty());
+        QCOMPARE(messages.size(), retry ? 3 : 2);
+        if (retry) {
+            QVERIFY(messages.last()[0].toString().contains("Retrying entry"));
+        }
+        const auto colors = pattern(13);
+        if (error.isEmpty()) {
+            QVERIFY2(host.renderFrame(colors), qPrintable(host.error()));
+            QCOMPARE(io.packets.size(), operations + 1);
+            QCOMPARE(io.packets.last().kind, VirtualTransport::Packet::SendFeature);
+            QCOMPARE(io.packets.last().bytes, expectedFrame(colors, 0, 0, 0));
+        } else {
+            QVERIFY2(host.error().contains(error), qPrintable(host.error()));
+            QVERIFY(!host.renderFrame(colors));
+            QVERIFY(!module(host).property("Render").call().isError());
+            QVERIFY(!host.shutdown(false));
+            QVERIFY(!module(host).property("Shutdown").call({false}).isError());
+            QCOMPARE(io.packets.size(), operations);
+        }
     }
 
     void initializeTransferErrors_data()
     {
         QTest::addColumn<int>("operation");
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             QTest::newRow(qPrintable(QString("operation %1").arg(i))) << i;
         }
     }
@@ -552,11 +623,11 @@ private slots:
         } else if (failure == "wrong ID") {
             reply[0] = char(0x53);
         } else if (failure == "read error") {
-            transport.failAt = 6;
-        } else if (failure == "first error") {
             transport.failAt = 7;
-        } else if (failure == "second error") {
+        } else if (failure == "first error") {
             transport.failAt = 8;
+        } else if (failure == "second error") {
+            transport.failAt = 9;
         } else {
             if (failure == "second short write") {
                 io.featureResults.enqueue(185);
@@ -844,7 +915,7 @@ private slots:
         }
         const double milliseconds = timer.nsecsElapsed() / 1000000.0;
         qInfo("MSI 300 changing 213-LED frames: %.3f ms", milliseconds);
-        QCOMPARE(io.packets.size(), 106); // Six initialization operations, then 100 frame reports.
+        QCOMPARE(io.packets.size(), 107); // Seven initialization operations, then 100 frame reports.
     }
 
     void featureLengthSemantics()

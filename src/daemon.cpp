@@ -411,6 +411,11 @@ void Daemon::setIdlePolicy(int settleFrames, int refreshMs)
     wake();
 }
 
+void Daemon::setResumePolicy(int settleMs, const QList<int> &retryMs)
+{
+    m_devices->setResumePolicy(settleMs, retryMs);
+}
+
 void Daemon::wake()
 {
     m_quietFrames = 0;
@@ -889,9 +894,9 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
         } else {
             m_sleepDeadline.stop();
             m_sleep->inhibit();
+            // Discovery wakes rendering when the settle timer and worker cleanup are done.
             m_devices->resume();
             restartAudio();
-            wake();
         }
     });
     notifier->inhibit();

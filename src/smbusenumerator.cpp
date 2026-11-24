@@ -187,3 +187,13 @@ void SmbusEnumerator::invalidateBackends()
         adapter = std::move(fresh);
     }
 }
+
+void SmbusEnumerator::resetUnusedBackends(const QSet<QString> &paths)
+{
+    QMutexLocker lock(&m_mutex);
+    for (const auto &path : paths) {
+        if (auto adapter = m_adapters.value(path)) {
+            adapter->bus.reset();
+        }
+    }
+}

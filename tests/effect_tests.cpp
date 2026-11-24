@@ -1062,6 +1062,7 @@ Item {
         IdleSleep sleep;
         IdleRig rig;
         rig.daemon.setSleepNotifier(&sleep);
+        rig.daemon.setResumePolicy(30, {});
         QString error;
         QVERIFY2(rig.start(&error, 1200), qPrintable(error));
         QVERIFY(!rig.call("color.set", {{"color", "#00ff00"}}).contains("error"));

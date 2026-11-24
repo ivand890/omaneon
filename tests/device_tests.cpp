@@ -173,6 +173,43 @@ export function Validate(e) {
         QVERIFY(noSerial.id().endsWith(":fake-endpoint"));
     }
 
+    void resumeSettleCanBeCancelled()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), plugin({}, "hid", ids, "device.write([0xfa], 1);")));
+        VirtualEnumerator enumerator;
+        const auto endpoint = hidEndpoint();
+        enumerator.addEndpoint(endpoint);
+        DeviceManager manager(&enumerator, {dir.path()});
+        constexpr int settleMs = 160;
+        manager.setResumePolicy(settleMs, {});
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        manager.start();
+        QTRY_COMPARE(device(manager, endpoint.id()).value("state").toString(), QString("running"));
+        manager.suspend();
+        QTRY_COMPARE(suspended.size(), 1);
+        const auto before = enumerator.packets(endpoint.id()).size();
+        QCOMPARE(before, 2);
+
+        manager.resume();
+        // An enumerator notification must not reopen devices during the settle window.
+        emit enumerator.changed();
+        QCOMPARE(enumerator.packets(endpoint.id()).size(), before);
+        QVERIFY(manager.devices().isEmpty());
+        manager.suspend();
+        QTRY_COMPARE(suspended.size(), 2);
+        QTest::qWait(settleMs + 20);
+        QCOMPARE(enumerator.packets(endpoint.id()).size(), before);
+        QVERIFY(manager.devices().isEmpty());
+
+        manager.resume();
+        QTest::qWait(settleMs / 2);
+        QVERIFY(manager.devices().isEmpty());
+        QCOMPARE(enumerator.packets(endpoint.id()).size(), before);
+        QTRY_COMPARE(device(manager, endpoint.id()).value("state").toString(), QString("running"));
+        QCOMPARE(enumerator.packets(endpoint.id()).size(), before + 1);
+    }
+
     void latestFrameWins()
     {
         QTemporaryDir dir;

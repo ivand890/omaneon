@@ -434,6 +434,7 @@ private slots:
         FakeAudioSleep sleep;
         Daemon restored(m_root.filePath("daemon.sock"), &enumerator, {});
         restored.setSleepNotifier(&sleep);
+        restored.setResumePolicy(30, {});
         restored.setAudioSource(std::make_unique<FakeAudioSource>(state));
         QCOMPARE(state->starts, 0);
         QVERIFY2(restored.start(&error), qPrintable(error));
@@ -449,7 +450,8 @@ private slots:
         QCOMPARE(state->starts, 2);
         sleep.prepare(false);
         QCOMPARE(state->starts, 3);
-        QVERIFY(restored.m_frames.isActive());
+        // Rendering wakes once the resume settle wait has reopened the devices.
+        QTRY_VERIFY(restored.m_frames.isActive());
     }
 
     void absentFailedAndReplacedSource()

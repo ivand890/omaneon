@@ -3,6 +3,8 @@
 #include "pluginhost.h"
 #include "devicemanager.h"
 #include "compositeenumerator.h"
+#include "daemon.h"
+#include "daemonclient.h"
 #include "hostconfig.h"
 #include "virtualtransport.h"
 #include <QDir>
@@ -14,6 +16,7 @@
 #include <QtTest>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <linux/i2c.h>
@@ -38,6 +41,7 @@ struct Transaction {
     int value;
     QByteArray bytes;
     Qt::HANDLE thread;
+    std::chrono::steady_clock::time_point time = std::chrono::steady_clock::now();
 };
 
 class FakeSmbusBus final : public SmbusBus
@@ -1008,6 +1012,7 @@ private slots:
         auto *enumerator = new SmbusEnumerator(tree.sys, tree.dev, generations.factory(tree));
         CompositeEnumerator combined({enumerator});
         DeviceManager manager(&combined, {tree.temp.filePath("plugins")});
+        manager.setResumePolicy(20, {});
         QSignalSpy suspended(&manager, &DeviceManager::suspended);
         manager.start();
         QTRY_COMPARE(manager.devices().size(), 1);
@@ -1038,6 +1043,169 @@ private slots:
             {1, 0xa0}, {1, 1}, {1, 0xf0}, {1, 0xf1}, {2, 0xa0}}));
         QCOMPARE(generations.nodes.last(), tree.dev + (renumber ? "/i2c-9" : "/i2c-4"));
         manager.shutdown();
+    }
+
+    void resumeRetriesDiscovery_data()
+    {
+        QTest::addColumn<bool>("recovers");
+        QTest::addColumn<bool>("renumber");
+        QTest::newRow("recovers-on-second-retry") << true << false;
+        QTest::newRow("exhausts-five-retries") << false << false;
+        QTest::newRow("route-changes-before-retry") << true << true;
+    }
+
+    void resumeRetriesDiscovery()
+    {
+        QFETCH(bool, recovers);
+        QFETCH(bool, renumber);
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(tree.adapter("0000:01:00.0", 5, "NVIDIA i2c adapter 1 at 1:00.0"));
+        auto absent = std::make_shared<FakeSmbusBus>();
+        absent->replies.assign(8, {false, 0, "NACK"});
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1, 1);")).isEmpty());
+        SmbusEnumerator enumerator(tree.sys, tree.dev,
+            [&](const QString &node) { return node == tree.dev + "/i2c-5" ? absent : tree.factory()(node); });
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        const QList<int> intervals{15, 30, 60, 120, 240};
+        manager.setResumePolicy(20, intervals);
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(absent->transactions().size(), 1);
+        const auto id = manager.devices().first().toObject().value("id").toString();
+        manager.suspend();
+        QTRY_COMPARE(suspended.size(), 1);
+
+        const int retries = recovers ? 2 : intervals.size();
+        // The first post-resume probe fails. Each scripted NACK must be read-only.
+        tree.bus->replies.assign(recovers ? retries : retries + 1, {false, 0, "NACK"});
+        bool renumbered = false;
+        connect(&manager, &DeviceManager::changed, &manager, [&] {
+            if (renumber && !renumbered && tree.bus->transactions().size() == 3) {
+                renumbered = true;
+                QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
+                QVERIFY(tree.adapter("0000:01:00.0", 9, "NVIDIA i2c adapter 0 at 1:00.0"));
+            }
+        });
+        if (recovers) {
+            QTest::ignoreMessage(QtInfoMsg, qPrintable("SMBus device found on resume retry: " + id));
+        } else {
+            QTest::ignoreMessage(QtWarningMsg, qPrintable("SMBus resume retries exhausted: " + id));
+        }
+        manager.resume();
+        const int expectedTransactions = 2 + 1 + retries + (recovers ? 1 : 0);
+        QTRY_COMPARE(tree.bus->transactions().size(), expectedTransactions);
+        QTRY_COMPARE(manager.devices().size(), recovers ? 1 : 0);
+        QTest::qWait(intervals.last() + 20);
+        const auto log = tree.bus->transactions();
+        QCOMPARE(log.size(), expectedTransactions);
+        QCOMPARE(tree.opens.load(), 2 + retries);
+        QCOMPARE(absent->transactions().size(), 2);
+        QCOMPARE(renumbered, renumber);
+        for (int attempt = 0; attempt <= retries; ++attempt) {
+            const auto &probe = log[2 + attempt];
+            QCOMPARE(probe.address, 0x67);
+            QCOMPARE(probe.kind, 0);
+            QCOMPARE(probe.command, 0xa0);
+            if (attempt > 0) {
+                const auto gap = probe.time - log[1 + attempt].time;
+                QVERIFY(gap >= std::chrono::milliseconds(intervals[attempt - 1]));
+            }
+        }
+        if (recovers) {
+            QCOMPARE(log.last().kind, 1);
+            QCOMPARE(log.last().command, 1);
+            QCOMPARE(manager.devices().first().toObject().value("id").toString(), id);
+        }
+    }
+
+    void newSuspendCancelsSmbusRetries()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source()).isEmpty());
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        constexpr int retryMs = 200;
+        manager.setResumePolicy(20, {retryMs});
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        QSignalSpy changed(&manager, &DeviceManager::changed);
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        manager.suspend();
+        QTRY_COMPARE(suspended.size(), 1);
+
+        tree.bus->replies.assign(2, {false, 0, "NACK"});
+        changed.clear();
+        manager.resume();
+        QTRY_VERIFY(changed.size() >= 2);
+        QCOMPARE(tree.bus->transactions().size(), 2);
+        manager.suspend();
+        QTRY_COMPARE(suspended.size(), 2);
+        QTest::qWait(retryMs + 20);
+        QCOMPARE(tree.bus->transactions().size(), 2);
+
+        manager.resume();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QCOMPARE(tree.bus->transactions().size(), 4);
+    }
+
+    void smbusRetryWakesIdleDaemon()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        const auto previous = qgetenv("OMANEON_CONFIG_DIR");
+        const auto restoreConfig = qScopeGuard([&] {
+            if (previous.isNull()) {
+                qunsetenv("OMANEON_CONFIG_DIR");
+            } else {
+                qputenv("OMANEON_CONFIG_DIR", previous);
+            }
+        });
+        qputenv("OMANEON_CONFIG_DIR", tree.temp.filePath("config").toUtf8());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;", {},
+            "device.smbus.writeBlockData(1, device.colors());")).isEmpty());
+        class FakeSleep final : public SleepNotifier
+        {
+        public:
+            bool held = false;
+            void inhibit() override { held = true; }
+            void release() override { held = false; }
+            void prepare(bool sleeping) { emit preparingForSleep(sleeping); }
+        } sleep;
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        const auto socket = tree.temp.filePath("daemon.sock");
+        Daemon daemon(socket, &enumerator, {tree.temp.filePath("plugins")});
+        daemon.setSleepNotifier(&sleep);
+        daemon.setIdlePolicy(2, 60000);
+        daemon.setResumePolicy(20, {500});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        DaemonClient client(socket);
+        client.startMonitoring(20);
+        QTRY_VERIFY(client.connected());
+        client.setFillColor("#00ff00");
+        const auto lastBytes = [&] {
+            const auto log = tree.bus->transactions();
+            return log.isEmpty() ? QByteArray() : log.last().bytes;
+        };
+        QTRY_COMPARE(lastBytes(), QByteArray::fromHex("00ff00"));
+        QTRY_VERIFY(client.status().value("idle").toBool());
+
+        sleep.prepare(true);
+        QTRY_VERIFY(!sleep.held);
+        QTRY_VERIFY(!client.status().value("idle").toBool());
+        const auto before = tree.bus->transactions().size();
+        tree.bus->replies.push_back({false, 0, "NACK"});
+        client.setFillColor("#0000ff");
+        QTRY_COMPARE(client.fillColor(), QString("#0000ff"));
+        sleep.prepare(false);
+        QTRY_COMPARE(tree.bus->transactions().size(), before + 1);
+        QTRY_VERIFY(client.status().value("idle").toBool());
+        QTRY_COMPARE(lastBytes(), QByteArray::fromHex("0000ff"));
+        QTRY_VERIFY(client.status().value("idle").toBool());
     }
 
     void stuckOwnerBlocksReplacement()

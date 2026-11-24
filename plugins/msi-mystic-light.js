@@ -206,6 +206,13 @@ function directEntry() {
     sendFeature(packet);
 }
 
+function enterDirectModeAndReadMaster() {
+    directEntry();
+    // Give the controller time to apply the mode before reading it back.
+    device.pause(50);
+    return readState()[74];
+}
+
 function firmwareQuery(command, label) {
     integer(command, 0xb0, 0xb6);
     const packet = new Uint8Array(64).fill(0xcc);
@@ -240,7 +247,15 @@ export function Initialize() {
         firmwareQuery(0xb0, "application");
         firmwareQuery(0xb6, "loader");
         updateLayout(true);
-        directEntry();
+        if (enterDirectModeAndReadMaster() !== 0x25) {
+            device.log("Mystic Light direct mode did not hold. Retrying entry");
+            device.pause(250);
+            const master = enterDirectModeAndReadMaster();
+            if (master !== 0x25) {
+                throw new Error("Mystic Light direct mode did not hold after retry (master byte 0x"
+                                + master.toString(16).padStart(2, "0") + ", expected 0x25)");
+            }
+        }
         active = true;
     } catch (error) {
         poisoned = true;

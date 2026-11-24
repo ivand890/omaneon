@@ -5,6 +5,7 @@
 #include <QFileSystemWatcher>
 #include <QMap>
 #include <QMutex>
+#include <QSet>
 #include <QTimer>
 
 class SmbusEnumerator final : public DeviceEnumerator
@@ -21,6 +22,8 @@ public:
     quint64 connectionGeneration(const QString &path) const;
     // Call only after all pre-suspend workers have ended.
     void invalidateBackends();
+    // The manager has joined all workers on these routes.
+    void resetUnusedBackends(const QSet<QString> &paths);
 
 private:
     quint64 m_generation = 0;
