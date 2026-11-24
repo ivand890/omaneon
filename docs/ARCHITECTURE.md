@@ -64,7 +64,7 @@ FrameSource, never go idle.
 ## Screen input
 
 The daemon starts its screen source when the active effect requests `screen`.
-The source requests a monitor through the ScreenCast portal over asynchronous
+The source requests a monitor or window through the ScreenCast portal over asynchronous
 D-Bus calls. Only a successful grant can open the portal's PipeWire remote.
 The PipeWire loop delivers borrowed CPU images and returns every dequeued buffer
 after the callback. The callback copies each frame directly onto a canvas-sized

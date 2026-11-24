@@ -172,9 +172,10 @@ preserve the session. Suspend and shutdown stop capture. Resume restarts capture
 for a screen effect that was active before suspend, unless its request was
 denied. A static or audio-only effect has no screen mailbox.
 
-The daemon asks the desktop's ScreenCast portal for one monitor with the cursor
-hidden. Once granted, it reads CPU-mapped PipeWire video at up to 30 fps. The
-portal may return a single-use restore token that lets it grant the same monitor
+The daemon asks the desktop's ScreenCast portal for one source with the cursor
+hidden: a monitor, a window or a region, whichever the owner picks in the
+consent dialog. Once granted, it reads CPU-mapped PipeWire video at up to 30 fps. The
+portal may return a single-use restore token that lets it grant the same source
 on the next start. Omaneon stores it in a private file under the user's state
 directory and saves the replacement provided by the portal. If the portal
 cannot restore the grant, it prompts for consent during the request.

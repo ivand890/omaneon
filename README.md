@@ -47,7 +47,7 @@ and the script prints their contents and runs `namcap` when available. `bin/buil
 
 Ambilight requires `xdg-desktop-portal`, a ScreenCast backend for your desktop
 (such as `xdg-desktop-portal-hyprland` on Omarchy), and a running PipeWire
-session. The desktop portal handles monitor selection and consent.
+session. The desktop portal handles the choice of monitor, window or region and consent.
 
 The service follows `graphical-session.target`. Hyprland must activate that target
 and import `WAYLAND_DISPLAY` into the systemd user manager before starting it.

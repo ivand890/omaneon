@@ -19,7 +19,8 @@
 #include <unistd.h>
 
 namespace {
-constexpr uint Monitor = 1;
+// Monitors and windows. A region is a monitor source the portal crops.
+constexpr uint MonitorOrWindow = 1 | 2;
 constexpr uint HiddenCursor = 1;
 constexpr uint PersistUntilRevoked = 2;
 constexpr qsizetype MaxTokenBytes = 64 * 1024;
@@ -85,7 +86,7 @@ QVariantMap createOptions(const QString &requestToken, const QString &sessionTok
 QVariantMap selectOptions(const QString &requestToken, const QString &restoreToken)
 {
     auto options = requestOptions(requestToken);
-    options.insert("types", Monitor);
+    options.insert("types", MonitorOrWindow);
     options.insert("multiple", false);
     options.insert("cursor_mode", HiddenCursor);
     options.insert("persist_mode", PersistUntilRevoked);
@@ -125,9 +126,9 @@ StartResult startResult(uint response, const QVariantMap &results)
         return reply;
     }
     const auto &[node, properties] = entries.constFirst();
-    const auto source = properties.value("source_type");
-    if (node == 0 || node == std::numeric_limits<quint32>::max()
-        || (source.isValid() && (source.metaType().id() != QMetaType::UInt || source.toUInt() != Monitor))) {
+    // Whatever the owner picked in the consent dialog is accepted: a monitor,
+    // a window or a region.
+    if (node == 0 || node == std::numeric_limits<quint32>::max()) {
         return reply;
     }
     const auto serial = properties.value("pipewire-serial");

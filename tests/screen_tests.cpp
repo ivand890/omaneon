@@ -340,7 +340,7 @@ private slots:
         QCOMPARE(createOptions("request", "session"),
                  (QVariantMap{{"handle_token", "request"}, {"session_handle_token", "session"}}));
         QCOMPARE(requestOptions("start"), (QVariantMap{{"handle_token", "start"}}));
-        const QVariantMap options{{"handle_token", "select"}, {"types", 1u}, {"multiple", false},
+        const QVariantMap options{{"handle_token", "select"}, {"types", 3u}, {"multiple", false},
                                   {"cursor_mode", 1u}, {"persist_mode", 2u}};
         QCOMPARE(selectOptions("select", {}), options);
         auto withToken = options;
@@ -365,10 +365,11 @@ private slots:
         QVERIFY(!startResult(0, {{"streams", 42u}}).stream);
 
         for (const auto &invalid : {QList<StreamEntry>{}, QList<StreamEntry>{{0, {}}},
-                                   QList<StreamEntry>{{42, {{"source_type", 2u}}}},
                                    QList<StreamEntry>{{42, {}}, {43, {}}}}) {
             QVERIFY(!startResult(0, {{"streams", QVariant::fromValue(invalid)}}).stream);
         }
+        const auto window = QVariant::fromValue(QList<StreamEntry>{{42, {{"source_type", 2u}}}});
+        QVERIFY(startResult(0, {{"streams", window}}).stream);
         const auto legacy = QVariant::fromValue(QList<StreamEntry>{{42, {}}});
         grant = startResult(0, {{"streams", legacy}});
         QVERIFY(grant.stream);
