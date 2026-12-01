@@ -5,3 +5,5 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="7d30", TAG+="ua
 # ASUS Aura GPU plugin: NVIDIA GPU display adapters only.
 # PCI display ancestry is also required, matching the host's immutable deny policy.
 SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter*", ATTRS{class}=="0x03????", TAG+="uaccess"
+# Aula F75: interface 1 carries the vendor lighting collection; interface 0 is the boot keyboard.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="258a", ATTRS{idProduct}=="010c", IMPORT{builtin}="usb_id", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess"

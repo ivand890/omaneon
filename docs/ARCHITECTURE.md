@@ -61,6 +61,23 @@ loop runs, because device plugins use Render calls as their clock (see
 plus its slowest rate-limit interval. Animated effects, and daemons with a
 FrameSource, never go idle.
 
+A plugin may request a shorter device refresh cadence with the optional pure
+metadata export `RefreshInterval()`: an integer from 100 through 60000 milliseconds,
+validated once during loading (including probes). Invalid values or exceptions
+reject the plugin. For each requesting device, the worker arms one monotonic
+deadline after its first delivered frame. Its existing condition-variable wait
+also serves as the timer; no extra thread or main-thread timer is needed. When
+the interval since the last successful Render completion expires, it repeats
+Render with the last delivered colors. Pending mailbox frames take precedence
+and reset the deadline on completion, so active frame delivery adds no redundant
+calls. A changed LED count waits for a matching new frame. Refresh completions
+are excluded from `renderedFrames`: repeating an old frame must not advance the
+daemon's settle count for new colors. The deadline is stopped and destroyed on
+the worker before Shutdown, including suspend, and failed hosts never refresh.
+This does not render or sample the canvas: `status.idle` stays true and the
+daemon's 60-second refresh timer is unchanged. Plugins without the export keep
+the existing cadence.
+
 ## Screen input
 
 The daemon starts its screen source when the active effect requests `screen`.
@@ -385,6 +402,7 @@ ones; `fps` is the configured frame-loop target. `measuredFps` counts completed
 frames over the last two seconds using a monotonic clock (or elapsed time since
 startup during the first two seconds). It decays to zero when rendering stops,
 which is the normal state on a static effect: `idle` is then true.
+Worker-only device refreshes do not contribute to `measuredFps` or clear `idle`.
 
 `devices.list` returns compact device summaries: id, name, plugin, type, state,
 error, size, ledCount and parameters, without per-LED metadata. `devices.get {"id":"…"}`

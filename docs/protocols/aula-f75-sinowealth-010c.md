@@ -76,7 +76,8 @@ Source facts (O):
    | 6 | `0x06` |
    | 7–519 | `0x00` |
 
-2. Read a **520-byte feature report** with report ID `0x06` (GET_FEATURE).
+2. Request a feature report with report ID `0x06` (GET_FEATURE) using a
+   **520-byte buffer**.
 3. The byte at **offset 13** of the reply is the model ID. The Aula F75 is
    **`0xCD`** (205).
 
@@ -90,21 +91,28 @@ anything else.
 **Important: identification is not read-only.** The request in step 1 is a
 feature *write*. O offers no way to learn the model without it.
 
-Unknown: the meaning of every reply byte other than offset 13, the meaning of
-the request bytes at offsets 1–6, and what a board with different firmware on
-the same USB ID does with this request. Derived, unconfirmed: `0x82` looks
-like a read variant of a command family in which frames use `0x08`.
+Source fact (H, the owner's keyboard, see section 8): the successful reads
+returned 14 bytes. Offset 0 was `0x06`, offsets 1–6 echoed the request, and
+offset 13 was `0xCD`.
+
+Unknown: the meaning of reply offsets 7–12, the meaning of the request bytes
+at offsets 1–6, and what a board with different firmware on the same USB ID
+does with this request. Derived, unconfirmed: `0x82` looks like a read
+variant of a command family in which frames use `0x08`.
 
 Recommendation:
 
 - Before any write, require everything that can be checked passively: vendor
   and product ID, interface 1, and (once the host can report it, open point 1)
   a 520-byte feature report with ID `0x06`.
-- Then send the identification request once, and treat anything other than a
-  full 520-byte reply with `0xCD` at offset 13 as "not this device": send
-  nothing more, ever, to that endpoint.
-- The first time this request is sent to the owner's keyboard is a manual,
-  owner-approved hardware step, and the reply is recorded (see section 8).
+- Latch the identification attempt before any I/O and send the request once
+  per session. Wait 50 ms before the first read. On a read error or an empty
+  reply, wait another 100 ms and try one more read. These are Omaneon’s
+  chosen delays, totaling at most 150 ms of pauses within the 1000 ms
+  initialization budget. The device’s minimum delay is unknown.
+- Request 521 bytes so an oversized reply can be detected. Accept 14–520
+  bytes with `0x06` at offset 0 and `0xCD` at offset 13. A malformed
+  reply or two unsuccessful reads ends the session without further writes.
 
 ## 5. Direct color frame
 
@@ -143,7 +151,8 @@ feature report** (SET_FEATURE) carries the whole keyboard.
 - Source fact (O): O sends no command to leave direct mode. It simply stops.
 - Derived: stopping the stream is the way out, and the keyboard goes back to
   its own stored effect. That matches the scope the owner set.
-- Unknown: the exact timeout before the keyboard reverts.
+- Source fact (H, 2026-11-30): the keyboard reverts 1 to 2 seconds after
+  the last frame (section 8, step 3), so a 500 ms refresh keeps it in direct mode.
 
 **Consequence for Omaneon (design point, not settled here).** The daemon's
 frame loop stops on a static effect and then wakes only every 60 seconds
@@ -180,11 +189,11 @@ F75 uses 80 indices between 0 and 89; the frame still has room for 126.
 "*key* → *n*" in row 1 means the digit key has index *n*. A dash is an index
 the F75 does not use (6, 23, 29, 41, 47, 65, 71, 75, 76, 84).
 
-- Not verified: a web search summary of the OpenRGB merge request that added
-  F75 support says it had not been tested on an F75 when it was filed; the
-  merge request itself was not read. Treat every index as unverified until
-  section 8, step 4.
-- Unknown: whether the knob, or any LED not under a key, has an index.
+- Source fact (H, 2026-11-30): every index in the table is verified on the
+  owner's F75 (section 8, step 4).
+- Source fact (H, 2026-11-30): white on every unused index (the ten dashes
+  and 90–125), with the keys dark, lit nothing on the owner's F75, so the
+  knob and the case have no LED reachable through this frame.
 
 ## 8. Hardware checks owed, in order
 
@@ -194,17 +203,41 @@ and Hypercolor must be stopped first.
 
 1. **Passive.** Confirm interface 1 and the 520-byte feature report `0x06`
    from the report descriptor. (Done for these notes from sysfs: section 3.)
-2. **Identification only.** Send the request of section 4 once and read the
-   reply. Expected: 520 bytes with `0xCD` at offset 13. Record the reply here
-   with anything that looks like a serial number removed, and note whether the
-   lighting changed (it should not).
+2. **Identification only.** Source fact (H, hardware observation on the
+   owner's Aula F75, **2026-11-24**, after the initial research): the
+   520-byte SET_FEATURE from section 4 returned 520. A GET_FEATURE for
+   report `0x06` issued immediately afterward without a pause, with a
+   capacity of 521 bytes, failed with `EPIPE` (stalled control transfer).
+   A read a few seconds later succeeded. Reads succeeded repeatedly with
+   capacities of both 520 and 521 bytes and each returned these 14 bytes:
+   `06 82 01 00 01 00 06 00 03 00 00 00 00 cd`. The minimum delay
+   between the write and the read is unknown. The owner confirmed by eye
+   that the lighting (the stock rainbow effect) did not change.
 3. **One frame, one color.** With the stream kept alive, send a single color
    to every index for at least six seconds; then stop and time how long the
    keyboard takes to return to its own effect.
+   Source fact (H, hardware observation on the owner's Aula F75,
+   **2026-11-30**): the plugin from issue #14 (identification with its
+   50 ms + 100 ms read waits, then a 500 ms refresh interval) identified
+   model `0xCD` and drove 80 LEDs with the static solid effect at `#7aa2f7`
+   for about 40 seconds, with the frame loop idle after the effect settled.
+   The owner confirmed by eye that every key stayed steady blue, with no
+   flicker and no dark or wrong-colored key. After the daemon stopped, the
+   owner timed the return to the stock rainbow effect at 1 to 2 seconds.
 4. **Index map.** Light the indices one column at a time and compare with
    section 7.
+   Source fact (H, 2026-11-30): with temporary copies of the plugin that
+   replaced only the frame colors, the owner checked two patterns by eye.
+   Coloring each index by its row (index mod 6) gave one uniform color per
+   physical row, the right-hand column and arrows included. Coloring each
+   index by its column (index / 6, cycling red, green, blue) matched the
+   expected color on every key, including the gaps around Enter, Up, the
+   function row and the bottom row. No key stayed dark. See section 7 for
+   the unused indices.
 5. **After stopping.** Unplug and replug: the keyboard must show the effect it
    had before, proving nothing was stored.
+   Source fact (H, 2026-11-30): after the tests above, the owner unplugged
+   and replugged the keyboard and it came back with its stock rainbow.
 
 ## 9. Open points for the plugin issue
 

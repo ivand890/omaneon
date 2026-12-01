@@ -236,6 +236,183 @@ export function Validate(e) {
         QCOMPARE(packets[3].bytes, QByteArray::fromHex("fe0708"));
     }
 
+    void refreshLastDeliveredFrame()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), plugin("device.write(device.colors(), 3);", "virtual",
+                                               "export function RefreshInterval() { return 100; }")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        QTest::qWait(350);
+        QVERIFY(enumerator.packets("virtual:0").isEmpty());
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3)});
+        QTRY_COMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() >= 4);
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+        for (const auto &packet : enumerator.packets("virtual:0")) {
+            QCOMPARE(packet.bytes, QByteArray::fromHex("010203"));
+        }
+        manager.setFrame("virtual:0", {qRgb(4, 5, 6)});
+        QTRY_COMPARE(manager.renderedFrames("virtual:0"), quint64(2));
+        const auto before = enumerator.packets("virtual:0").size();
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() >= before + 3);
+        const auto packets = enumerator.packets("virtual:0");
+        for (qsizetype i = before; i < packets.size(); ++i) {
+            QCOMPARE(packets[i].bytes, QByteArray::fromHex("040506"));
+        }
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(2));
+        // A rejected mailbox frame must not replace the last delivered colors or disarm refresh.
+        manager.setFrame("virtual:0", {qRgb(7, 8, 9), qRgb(10, 11, 12)});
+        const auto afterInvalid = enumerator.packets("virtual:0").size();
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() >= afterInvalid + 3);
+        QCOMPARE(enumerator.packets("virtual:0").last().bytes, QByteArray::fromHex("040506"));
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(2));
+        QCOMPARE(device(manager).value("state").toString(), QString("running"));
+    }
+
+    void refreshDoesNotDuplicateMailboxFrames()
+    {
+        QTemporaryDir dir;
+        // The first packet acknowledges entry into a slow Render. Its successor
+        // is already in the mailbox when that Render finishes, even past the old deadline.
+        QVERIFY(writePlugin(dir.path(), plugin("device.write(device.colors(), 3); device.pause(400);",
+                                               "virtual",
+                                               "export function RefreshInterval() { return 100; }")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        for (int i = 1; i <= 3; ++i) {
+            manager.setFrame("virtual:0", {qRgb(i, 0, 0)});
+            QTRY_VERIFY(enumerator.packets("virtual:0").size() >= i);
+        }
+        manager.shutdown();
+        const auto packets = enumerator.packets("virtual:0");
+        QCOMPARE(packets.size(), 4);
+        for (int i = 1; i <= 3; ++i) {
+            QByteArray expected(3, '\0');
+            expected[0] = char(i);
+            QCOMPARE(packets[i - 1].bytes, expected);
+        }
+        QCOMPARE(packets.last().bytes, QByteArray::fromHex("fe"));
+    }
+
+    void refreshActiveCadence()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), plugin("device.write(device.colors(), 3);", "virtual",
+                                               "export function RefreshInterval() { return 1000; }")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        // Span the initial deadline while completing frames far more often than
+        // requested. A timer that was not rearmed would insert an extra packet.
+        for (int i = 1; i <= 25; ++i) {
+            manager.setFrame("virtual:0", {qRgb(i, 0, 0)});
+            QTRY_COMPARE(manager.renderedFrames("virtual:0"), quint64(i));
+            QTest::qWait(50);
+        }
+        manager.shutdown();
+        const auto packets = enumerator.packets("virtual:0");
+        QCOMPARE(packets.size(), 26);
+        for (int i = 1; i <= 25; ++i) {
+            QByteArray expected(3, '\0');
+            expected[0] = char(i);
+            QCOMPARE(packets[i - 1].bytes, expected);
+        }
+        QCOMPARE(packets.last().bytes, QByteArray::fromHex("fe"));
+    }
+
+    void refreshSuspendAndShutdown()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), plugin("device.write(device.colors(), 3);", "virtual",
+            "export function RefreshInterval() { return 100; }", {},
+            "device.write([0xfe, arguments[0] ? 1 : 0], 2);")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3)});
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() >= 3);
+        manager.suspend();
+        QTRY_COMPARE(suspended.size(), 1);
+        QCOMPARE(enumerator.packets("virtual:0").last().bytes, QByteArray::fromHex("fe01"));
+        auto stopped = enumerator.packets("virtual:0").size();
+        QTest::qWait(350);
+        QCOMPARE(enumerator.packets("virtual:0").size(), stopped);
+        manager.resume();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        QTest::qWait(350);
+        QCOMPARE(enumerator.packets("virtual:0").size(), stopped);
+        manager.setFrame("virtual:0", {qRgb(4, 5, 6)});
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() >= stopped + 3);
+        manager.shutdown();
+        QCOMPARE(enumerator.packets("virtual:0").last().bytes, QByteArray::fromHex("fe00"));
+        stopped = enumerator.packets("virtual:0").size();
+        QTest::qWait(350);
+        QCOMPARE(enumerator.packets("virtual:0").size(), stopped);
+    }
+
+    void refreshFailureStopsWorker()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), "let calls = 0;\n" + plugin("device.write(device.colors(), 3); "
+            "if (++calls === 2) throw new Error('refresh failed');", "virtual",
+            "export function RefreshInterval() { return 100; }")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3)});
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("failed"));
+        QVERIFY(device(manager).value("error").toString().contains("refresh failed"));
+        QTest::qWait(350);
+        manager.shutdown();
+        QCOMPARE(enumerator.packets("virtual:0").size(), 2);
+    }
+
+    void refreshWaitsForMatchingLayout()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), "let first = true;\n" + plugin("device.write(device.colors(), device.colors().length); "
+            "if (first) { first = false; device.setLeds(['A', 'B'], [[0, 0], [0, 0]]); }",
+            "virtual", "export function RefreshInterval() { return 100; }")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3)});
+        QTRY_COMPARE(device(manager).value("leds").toArray().size(), 2);
+        QTest::qWait(350);
+        QCOMPARE(enumerator.packets("virtual:0").size(), 1);
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+        manager.setFrame("virtual:0", {qRgb(4, 5, 6), qRgb(7, 8, 9)});
+        QTRY_VERIFY(enumerator.packets("virtual:0").size() >= 4);
+        QCOMPARE(enumerator.packets("virtual:0").last().bytes, QByteArray::fromHex("040506070809"));
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(2));
+        QCOMPARE(device(manager).value("state").toString(), QString("running"));
+    }
+
+    void noRefreshWithoutExport()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), plugin()));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3)});
+        QTRY_COMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+        QTest::qWait(350);
+        QCOMPARE(enumerator.packets("virtual:0").size(), 1);
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+    }
+
     void failureIsIsolated()
     {
         QTemporaryDir dir;

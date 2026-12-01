@@ -282,6 +282,7 @@ int runHidrawTests(int argc, char **argv);
 
 int runNollieTests(int argc, char **argv);
 int runMsiTests(int argc, char **argv);
+int runAulaTests(int argc, char **argv);
 int runAsusTests(int argc, char **argv);
 
 int runEffectTests(int argc, char **argv);
@@ -315,7 +316,7 @@ int main(int argc, char **argv)
         {"OmaneonTests", [&](int count, char **args) { return QTest::qExec(&tests, count, args); }},
         {"PluginTests", runPluginTests}, {"DeviceTests", runDeviceTests},
         {"HidrawTests", runHidrawTests}, {"SmbusTests", runSmbusTests},
-        {"NollieTests", runNollieTests}, {"MsiTests", runMsiTests}, {"AsusTests", runAsusTests},
+        {"NollieTests", runNollieTests}, {"MsiTests", runMsiTests}, {"AulaTests", runAulaTests}, {"AsusTests", runAsusTests},
         {"AudioTests", runAudioTests}, {"ScreenTests", runScreenTests}, {"EffectTests", runEffectTests},
         {"InstallationTests", runInstallationTests}, {"ProductTests", runProductTests}
     };
@@ -333,6 +334,7 @@ int main(int argc, char **argv)
     result |= runSmbusTests(argc, argv);
     result |= runNollieTests(argc, argv);
     result |= runMsiTests(argc, argv);
+    result |= runAulaTests(argc, argv);
     result |= runAsusTests(argc, argv);
     result |= runEffectTests(argc, argv);
     result |= runAudioTests(argc, argv);

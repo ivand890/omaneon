@@ -89,6 +89,10 @@ struct Tree {
             && put(device + "/report_descriptor", QByteArray::fromHex("06abff0902a101c0"))
             && QDir().mkpath(entry) && QFile::link(device, entry + "/device");
     }
+    QString descriptorPath(int node) const
+    {
+        return sys + QString("/class/hidraw/hidraw%1/device/report_descriptor").arg(node);
+    }
     void remove(int node)
     {
         QDir(sys + QString("/class/hidraw/hidraw%1").arg(node)).removeRecursively();
@@ -123,6 +127,18 @@ public:
         return std::make_unique<HidrawTransport>(sockets[0]);
     }
 };
+
+QByteArray multiCollectionDescriptor()
+{
+    QByteArray bytes;
+    for (int i = 0; i < 5; ++i) {
+        bytes += QByteArray::fromHex("05010906a101c0");
+    }
+    // The sixth collection models the F75's separate input and feature sizes.
+    bytes += QByteArray::fromHex("0600ff0901a1018506750895078102960702b102c0");
+    bytes += QByteArray::fromHex("0600ff0902a101850275039502b102c0");
+    return bytes;
+}
 
 QByteArray plugin()
 {
@@ -208,6 +224,110 @@ private slots:
         QFETCH(int, page);
         QFETCH(int, usage);
         QCOMPARE(HidrawEnumerator::collectionUsage(bytes), qMakePair(page, usage));
+    }
+
+    void featureDescriptors_data()
+    {
+        QTest::addColumn<QByteArray>("bytes");
+        QTest::addColumn<QVariantList>("reports");
+        const auto report = [](int id, int length) {
+            return QVariantList{QVariantMap{{"id", id}, {"length", length}}};
+        };
+        QTest::newRow("seven-collections") << multiCollectionDescriptor()
+            << QVariantList{QVariantMap{{"id", 2}, {"length", 2}},
+                            QVariantMap{{"id", 6}, {"length", 520}}};
+        QTest::newRow("unnumbered") << QByteArray::fromHex("05010906a10175039503b102c0")
+            << report(0, 3);
+        QTest::newRow("sum-before-rounding")
+            << QByteArray::fromHex("05010906a101850675039501b102b102c0") << report(6, 2);
+        QTest::newRow("same-id-across-collections")
+            << QByteArray::fromHex("05010906a101850675089502b102c00902a1019503b102c0")
+            << report(6, 6);
+        QTest::newRow("push-pop-all-globals")
+            << QByteArray::fromHex("05010906a101850675089502a4850275039503b102b4b102c0")
+            << QVariantList{QVariantMap{{"id", 2}, {"length", 3}},
+                            QVariantMap{{"id", 6}, {"length", 3}}};
+        QTest::newRow("long-item")
+            << QByteArray::fromHex("05010906a10175089501fe0277aabbb102c0") << report(0, 2);
+        QTest::newRow("empty") << QByteArray() << QVariantList{};
+        QTest::newRow("input-output-only")
+            << QByteArray::fromHex("05010906a10185067508950781029102c0") << QVariantList{};
+        const auto valid = multiCollectionDescriptor();
+        QTest::newRow("truncated-after-feature") << (valid + QByteArray::fromHex("77ab")) << QVariantList{};
+        QTest::newRow("truncated-long-after-feature") << (valid + QByteArray::fromHex("fe0577aa")) << QVariantList{};
+        QTest::newRow("missing-long-header") << (valid + QByteArray::fromHex("fe05")) << QVariantList{};
+        QTest::newRow("pop-underflow") << (valid + QByteArray::fromHex("b4")) << QVariantList{};
+        QTest::newRow("unclosed-push") << (valid + QByteArray::fromHex("a4")) << QVariantList{};
+        QTest::newRow("unclosed-collection") << valid.chopped(1) << QVariantList{};
+        QTest::newRow("end-underflow") << (valid + QByteArray::fromHex("c0")) << QVariantList{};
+        QTest::newRow("invalid-id-zero")
+            << QByteArray::fromHex("05010906a101850075089501b102c0") << QVariantList{};
+        QTest::newRow("missing-size-count")
+            << QByteArray::fromHex("05010906a1018506b102c0") << QVariantList{};
+        QTest::newRow("empty-size-item")
+            << QByteArray::fromHex("05010906a101749501b102c0") << QVariantList{};
+        QTest::newRow("overflow")
+            << QByteArray::fromHex("05010906a10177ffffffff97ffffffffb102c0") << QVariantList{};
+    }
+
+    void featureDescriptors()
+    {
+        QFETCH(QByteArray, bytes);
+        QFETCH(QVariantList, reports);
+        Tree tree;
+        QVERIFY(tree.add(0, 1));
+        QVERIFY(put(tree.descriptorPath(0), bytes));
+        HidrawEnumerator enumerator(tree.sys, tree.dev);
+        const auto endpoint = enumerator.endpoints().first();
+        QCOMPARE(endpoint.featureReports, reports);
+        QCOMPARE(endpoint.properties().value("featureReports").toList(), reports);
+        const auto usage = HidrawEnumerator::collectionUsage(bytes);
+        QCOMPARE(endpoint.usagePage, usage.first);
+        QCOMPARE(endpoint.usage, usage.second);
+        // Even a malformed tail preserves the legacy first-collection result.
+        if (!bytes.isEmpty()) {
+            QCOMPARE(endpoint.usagePage, 1);
+            QCOMPARE(endpoint.usage, 6);
+        }
+    }
+
+    void featureDiscoveryAndValidate()
+    {
+        Tree tree;
+        QVERIFY(tree.add(0, 1));
+        QVERIFY(put(tree.descriptorPath(0), multiCollectionDescriptor()));
+        auto source = plugin();
+        source.replace("return e.interface === 0 && e.usagePage === 0xffab && e.usage === 2 && e.collection === 0;",
+                       "return e.interface === 1 && Array.isArray(e.featureReports) && "
+                       "e.featureReports.some(r => r.id === 6 && r.length === 520);");
+        QTemporaryDir plugins;
+        const auto path = plugins.filePath("test.js");
+        QVERIFY(put(path, source));
+        HidrawEnumerator enumerator(tree.sys, tree.dev);
+        const auto endpoint = enumerator.endpoints().first();
+        PluginMetadata metadata;
+        QString error;
+        bool accepted = false;
+        QVERIFY2(PluginHost::probe(path, &metadata, &error, endpoint.properties(), &accepted), qPrintable(error));
+        QVERIFY(accepted);
+        QSignalSpy changes(&enumerator, &DeviceEnumerator::changed);
+        QVERIFY(put(tree.descriptorPath(0), multiCollectionDescriptor() + QByteArray::fromHex("77ab")));
+        enumerator.rescan();
+        QCOMPARE(changes.size(), 1);
+        const auto malformed = enumerator.endpoints().first();
+        QCOMPARE(malformed.id(), endpoint.id());
+        QCOMPARE(malformed.usage, endpoint.usage);
+        QCOMPARE(malformed.usagePage, endpoint.usagePage);
+        QVERIFY2(PluginHost::probe(path, &metadata, &error, malformed.properties(), &accepted), qPrintable(error));
+        QVERIFY(!accepted);
+        QVERIFY(QFile::remove(tree.descriptorPath(0)));
+        enumerator.rescan();
+        QVERIFY(enumerator.endpoints().first().featureReports.isEmpty());
+        for (const auto &bus : {"virtual", "smbus"}) {
+            DeviceEndpoint other;
+            other.bus = bus;
+            QCOMPARE(other.properties().value("featureReports").toList(), QVariantList{});
+        }
     }
 
     void hotplug()
@@ -508,6 +628,11 @@ private slots:
             QVERIFY(line.contains("SUBSYSTEM==\"hidraw\""));
             QVERIFY(line.contains("TAG+=\"uaccess\""));
             const auto id = match.captured(1) + ':' + match.captured(2);
+            if (id == "258a:010c") {
+                // The shared USB ID must never grant access to the boot keyboard interface.
+                QVERIFY(line.contains("IMPORT{builtin}=\"usb_id\""));
+                QVERIFY(line.contains("ENV{ID_USB_INTERFACE_NUM}==\"01\""));
+            }
             QVERIFY(!rules.contains(id));
             rules.insert(id);
         }

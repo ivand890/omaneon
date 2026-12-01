@@ -291,6 +291,16 @@ bool PluginHost::loadMetadata(const QString &path)
     if (!QStringList({"hid", "smbus", "virtual"}).contains(m_metadata.type)) {
         return fail(tr("Type must be hid, smbus or virtual"));
     }
+    if (!m_module.property("RefreshInterval").isUndefined()) {
+        if (!call("RefreshInterval", &value)) {
+            m_error = tr("RefreshInterval: %1").arg(m_error);
+            return false;
+        }
+        if (!integer(value, 100, 60000)) {
+            return fail(tr("RefreshInterval must return an integer number of milliseconds (100..60000)"));
+        }
+        m_metadata.refreshIntervalMs = value.toInt();
+    }
     if (m_metadata.type == "hid") {
         for (const QString &key : {QStringLiteral("VendorId"), QStringLiteral("ProductId")}) {
             if (!call(key, &value)) {
@@ -508,7 +518,15 @@ bool PluginHost::validateEndpoint(const QVariantMap &endpoint, bool *accepted)
     QJSValue value;
     if (!guarded([&] {
         QJSValue result;
-        return call("Validate", &result, {m_engine->toScriptValue(endpoint)}) ? result : QJSValue();
+        auto properties = m_engine->toScriptValue(endpoint);
+        const auto reports = endpoint.value("featureReports").toList();
+        // QVariantList otherwise becomes a Qt sequence wrapper, not a JS array.
+        auto featureReports = m_engine->newArray(uint(reports.size()));
+        for (qsizetype i = 0; i < reports.size(); ++i) {
+            featureReports.setProperty(uint(i), m_engine->toScriptValue(reports[i].toMap()));
+        }
+        properties.setProperty("featureReports", featureReports);
+        return call("Validate", &result, {properties}) ? result : QJSValue();
     }, &value) || m_failed) {
         return false;
     }

@@ -16,6 +16,7 @@ struct DeviceEndpoint
     int usage = 0;
     int usagePage = 0;
     int collection = 0;
+    QVariantList featureReports;
     QString path;
     QString serial;
     QString name;

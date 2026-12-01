@@ -73,22 +73,28 @@ struct IdleRig
         restore("OMANEON_THEME_DIR", previousTheme);
     }
 
-    bool start(QString *error, int refreshMs = 60000, bool slowPlugin = false)
+    bool start(QString *error, int refreshMs = 60000, bool slowPlugin = false, int deviceRefreshMs = 0)
     {
         QDir().mkpath(root.filePath("plugins"));
         if (!QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), root.filePath("plugins/virtual.js"))) {
             return false;
         }
-        if (slowPlugin) {
+        if (slowPlugin || deviceRefreshMs) {
             QFile plugin(root.filePath("plugins/virtual.js"));
             if (!plugin.open(QIODevice::ReadWrite)) {
                 return false;
             }
             auto source = plugin.readAll();
-            source.replace("return [\n        {property:",
-                           "return [\n        {property: \"renderDelay\", label: \"Render delay\", "
-                           "type: \"number\", default: 0, min: 0, max: 500, step: 1},\n        {property:");
-            source.replace("export function Render() {", "export function Render() {\n    device.pause(renderDelay);");
+            if (slowPlugin) {
+                source.replace("return [\n        {property:",
+                               "return [\n        {property: \"renderDelay\", label: \"Render delay\", "
+                               "type: \"number\", default: 0, min: 0, max: 500, step: 1},\n        {property:");
+                source.replace("export function Render() {", "export function Render() {\n    device.pause(renderDelay);");
+            }
+            if (deviceRefreshMs) {
+                source += QString("\nexport function RefreshInterval() { return %1; }\n")
+                              .arg(deviceRefreshMs).toUtf8();
+            }
             if (!plugin.resize(0) || !plugin.seek(0) || plugin.write(source) != source.size()) {
                 return false;
             }
@@ -839,6 +845,64 @@ Item {
         }
         QTRY_VERIFY(rig.stablePackets());
         QVERIFY(rig.idle());
+    }
+
+    void idleDeviceRefresh()
+    {
+        IdleRig rig;
+        // A second plugin without the export shares the idle daemon with refreshed devices.
+        QVERIFY(QDir().mkpath(rig.root.filePath("plugins")));
+        write(rig.root.filePath("plugins/quiet.js"), R"JS(
+// Source: original test protocol for Omaneon; no external protocol.
+export function Name() { return 'Quiet'; }
+export function Type() { return 'hid'; }
+export function VendorId() { return 1; }
+export function ProductId() { return 2; }
+export function Size() { return [1, 1]; }
+export function LedNames() { return ['A']; }
+export function LedPositions() { return [[0, 0]]; }
+export function Initialize() {}
+export function Render() { device.write(device.colors(), 3); }
+export function Shutdown() {}
+)JS");
+        DeviceEndpoint quiet;
+        quiet.bus = "hid";
+        quiet.path = "quiet";
+        quiet.vendorId = 1;
+        quiet.productId = 2;
+        rig.enumerator.addEndpoint(quiet);
+        QString error;
+        QVERIFY2(rig.start(&error, 60000, false, 100), qPrintable(error));
+        QVERIFY(!rig.call("output.set", {{"gamma", 1}}).contains("error"));
+        QVERIFY(!rig.call("color.set", {{"color", "#123456"}}).contains("error"));
+        QTRY_VERIFY(rig.idle());
+        // Allow the final mailbox frame to finish before measuring the quiet device.
+        QTest::qWait(250);
+        const auto quietCount = rig.enumerator.packets(quiet.id()).size();
+        QVERIFY(quietCount >= IdleRig::SettleFrames);
+        const auto before = QList<qsizetype>{rig.count(), rig.count(1)};
+        QTRY_VERIFY(rig.count() >= before[0] + 3 && rig.count(1) >= before[1] + 3);
+        QVERIFY(rig.idle());
+        // measuredFps covers two seconds. Refresh traffic must not record canvas frames.
+        QTest::qWait(2200);
+        const auto status = rig.call("status")["result"].toObject();
+        QVERIFY(status["idle"].toBool());
+        QCOMPARE(status["measuredFps"].toDouble(), 0.0);
+        QCOMPARE(rig.enumerator.packets(quiet.id()).size(), quietCount);
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY(rig.count(i) > before[i] + 3);
+            QCOMPARE(rig.last(i), IdleRig::solid(qRgb(0x12, 0x34, 0x56)));
+        }
+        const auto changedAt = rig.count();
+        QVERIFY(!rig.call("color.set", {{"color", "#654321"}}).contains("error"));
+        QTRY_VERIFY(rig.idle());
+        const auto packets = rig.enumerator.packets("virtual:0");
+        int matching = 0;
+        for (qsizetype i = changedAt; i < packets.size(); ++i) {
+            matching += packets[i].bytes == IdleRig::solid(qRgb(0x65, 0x43, 0x21));
+        }
+        QVERIFY(matching >= IdleRig::SettleFrames);
+        QTRY_COMPARE(rig.last(), IdleRig::solid(qRgb(0x65, 0x43, 0x21)));
     }
 
     void idleSlowDevice()

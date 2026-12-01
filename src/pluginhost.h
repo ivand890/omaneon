@@ -20,6 +20,7 @@ struct PluginMetadata
     QList<int> addresses;
     int vendorId = 0;
     int productId = 0;
+    int refreshIntervalMs = 0;
     QSize size;
     QStringList ledNames;
     QList<QPoint> ledPositions;

@@ -22,16 +22,23 @@ parameter globals before initialization.
 | `LedNames()` | Array of nonempty strings, at most 65536 entries; may be empty. |
 | `LedPositions()` | Array of `[x, y]` integer cells inside Size, matching LedNames length. |
 | `ControllableParameters()` | Optional array of parameter specs, at most 256; absent means `[]`. |
+| `RefreshInterval()` | Optional integer milliseconds, 100–60000 inclusive; absent means no worker refresh. Read once at load time, including probes; a wrong type, out-of-range value or exception fails loading. |
 | `Validate(endpoint)` | Optional, hid only: boolean indicating whether to open this endpoint. |
 | `Initialize()` | Required; called once before rendering. |
-| `Render()` | Required; called once per frame. |
+| `Render()` | Required; called once per delivered frame, plus requested worker refreshes. |
 | `Shutdown(systemSuspending)` | Required; called once after successful initialization, with a boolean (SMBus cleanup exception below). |
 
 Repeated LED positions and names are allowed. `device.color` returns the first
 LED at a repeated position. Coordinates are device cells, not normalized canvas
 coordinates. Discovery supplies `Validate` with an object containing `bus`, `vendorId`,
 `productId`, `interface`, `usage`, `usagePage`, `collection`, `path`, `serial`,
-and `name`. For real USB HID endpoints, interface is the USB interface number;
+`name`, and `featureReports`. `featureReports` is an array of `{id, length}` objects,
+ordered by report ID, covering all feature reports across the interface's top-level
+collections. Each length is the sum of its Feature items' Report Size × Report Count
+bits, rounded up to bytes, plus one for the report ID. Unnumbered reports use ID 0
+and include hidraw's leading zero byte in that length. Missing or malformed report
+descriptors and non-hidraw endpoints give an empty array. For real USB HID
+endpoints, interface is the USB interface number;
 usage and usagePage describe the first top-level HID collection, and collection
 is zero. Path identifies the USB topology and interface, name comes from
 HID_NAME, and serial is always empty (HID_UNIQ is discarded). Without Validate, endpoints are accepted.
@@ -132,11 +139,22 @@ did not change, so a plugin may count calls to pace itself. On a static effect
 the daemon stops the loop only after the plugin has completed at least 100
 Render calls with the same colors, and calls Render again in runs of at least
 100 completed calls: whenever something changes, and every 60 seconds
-otherwise. Completed calls are counted per device, so a plugin slower than the
+otherwise. Completed mailbox calls are counted per device, so a plugin slower than the
 frame rate, whose mailbox drops frames, still gets its full run. A plugin
 must therefore have written everything it holds back (rate-limited or
-sub-perceptible changes, a periodic full rewrite) within 100 calls, and must
-not rely on Render being called to keep a device alive for longer than that.
+sub-perceptible changes, a periodic full rewrite) within 100 calls. A device
+that needs Render calls between those runs may export the pure metadata function
+`RefreshInterval()`. After its first delivered frame, its worker waits up to that
+many milliseconds after each successful Render completion before calling Render
+again with the last delivered colors. A pending mailbox frame takes precedence;
+normal completions reset the deadline, so a sufficiently fast frame loop adds no
+refresh calls. Refreshes use the same execution budget and failure rules, stop
+before Shutdown and throughout suspend, and do not run for failed hosts. An LED
+count change requires a matching new frame before refreshing can continue.
+Refresh calls do not count toward the 100-call settle run: an old-color repeat
+must not advance settling for newly submitted colors. These calls never render
+or sample the canvas, wake the daemon, change `status.idle`, or alter its 60-second
+refresh cadence. Without the export, Render cadence is unchanged.
 
 After successful load, call initialize once, render repeatedly, then shutdown
 once. Shutdown is explicit, never invoked by the destructor. Failed HID/virtual hosts do not

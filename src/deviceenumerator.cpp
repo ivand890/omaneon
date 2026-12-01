@@ -16,5 +16,5 @@ QVariantMap DeviceEndpoint::properties() const
 {
     return {{"bus", bus}, {"adapter", adapter}, {"address", address}, {"vendorId", vendorId}, {"productId", productId},
             {"interface", interface}, {"usage", usage}, {"usagePage", usagePage},
-            {"collection", collection}, {"path", path}, {"serial", serial}, {"name", name}};
+            {"collection", collection}, {"featureReports", featureReports}, {"path", path}, {"serial", serial}, {"name", name}};
 }

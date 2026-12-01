@@ -11,6 +11,7 @@
 #include <QScopedValueRollback>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -206,22 +207,38 @@ protected:
             }
         };
         publish();
+        // This worker has no Qt event loop. A timed mailbox wait is its one
+        // refresh timer, armed only after a delivered frame and reset on completion.
+        using Clock = std::chrono::steady_clock;
+        std::optional<Clock::time_point> refreshDeadline;
+        QList<QRgb> lastColors;
+        const auto refreshInterval = std::chrono::milliseconds(device.metadata().refreshIntervalMs);
         while (ok) {
             std::optional<QList<QRgb>> colors;
             std::optional<Property> property;
+            bool refreshing = false;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
-                m_ready.wait(lock, [this] {
+                const auto ready = [this] {
                     return m_stopping || m_frame || !m_properties.empty();
-                });
+                };
+                if (refreshDeadline) {
+                    m_ready.wait_until(lock, *refreshDeadline, ready);
+                } else {
+                    m_ready.wait(lock, ready);
+                }
                 if (m_stopping) {
                     break;
                 }
                 if (!m_properties.empty()) {
                     property = std::move(m_properties.front());
                     m_properties.pop_front();
-                } else {
+                } else if (m_frame) {
+                    // Even at the deadline, deliver a waiting frame only once.
                     colors.swap(m_frame);
+                } else {
+                    colors = lastColors;
+                    refreshing = true;
                 }
             }
             if (property) {
@@ -234,12 +251,24 @@ protected:
                 if (colors->size() == device.metadata().ledNames.size()) {
                     ok = device.renderFrame(*colors);
                     if (ok) {
-                        m_renderedFrames.fetch_add(1, std::memory_order_relaxed);
+                        // Settle counts only mailbox completions: repeating old colors
+                        // must not advance the daemon's run for a newly submitted frame.
+                        if (!refreshing) {
+                            m_renderedFrames.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (refreshInterval.count() > 0) {
+                            lastColors = *colors;
+                            refreshDeadline = Clock::now() + refreshInterval;
+                        }
                     }
+                } else if (lastColors.size() != device.metadata().ledNames.size()) {
+                    // A changed LED count needs a fresh sample, not an old-layout refresh.
+                    refreshDeadline.reset();
                 }
                 publish();
             }
         }
+        refreshDeadline.reset();
         bool suspending;
         {
             std::lock_guard<std::mutex> lock(m_mutex);

@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 
 namespace {
 QByteArray contents(const QString &path)
@@ -15,6 +16,101 @@ QByteArray contents(const QString &path)
     QFile file(path);
     return file.open(QIODevice::ReadOnly) ? file.read(65536) : QByteArray();
 }
+
+QVariantList featureReports(const QByteArray &descriptor)
+{
+    struct Globals {
+        quint32 id = 0;
+        quint32 size = 0;
+        quint32 count = 0;
+    } state;
+    QList<Globals> stack;
+    QMap<int, quint64> bits;
+    int depth = 0;
+    // Keep the entire descriptor transactional: a partial parse must never
+    // advertise a report that a plugin could use to authorize a write.
+    const quint64 maxBits = quint64(std::numeric_limits<int>::max() - 1) * 8;
+    for (qsizetype offset = 0; offset < descriptor.size();) {
+        const quint8 prefix = quint8(descriptor[offset++]);
+        if (prefix == 0xfe) {
+            if (descriptor.size() - offset < 2) {
+                return {};
+            }
+            const int length = quint8(descriptor[offset]);
+            offset += 2;
+            if (descriptor.size() - offset < length) {
+                return {};
+            }
+            offset += length;
+            continue;
+        }
+        const int size = (prefix & 3) == 3 ? 4 : prefix & 3;
+        if (descriptor.size() - offset < size) {
+            return {};
+        }
+        quint32 data = 0;
+        for (int i = 0; i < size; ++i) {
+            data |= quint32(quint8(descriptor[offset++])) << (8 * i);
+        }
+        const int type = (prefix >> 2) & 3;
+        const int tag = prefix >> 4;
+        if (type == 1) {
+            if (tag == 7) {
+                if (size == 0) {
+                    return {};
+                }
+                state.size = data;
+            } else if (tag == 8) {
+                if (size != 1 || data == 0) {
+                    return {};
+                }
+                state.id = data;
+            } else if (tag == 9) {
+                if (size == 0) {
+                    return {};
+                }
+                state.count = data;
+            } else if (tag == 10) {
+                if (size != 0) {
+                    return {};
+                }
+                stack.append(state);
+            } else if (tag == 11) {
+                if (size != 0 || stack.isEmpty()) {
+                    return {};
+                }
+                state = stack.takeLast();
+            }
+        } else if (type == 0) {
+            if (tag == 10) {
+                if (size != 1) {
+                    return {};
+                }
+                ++depth;
+            } else if (tag == 12) {
+                if (size != 0 || depth == 0) {
+                    return {};
+                }
+                --depth;
+            } else if (tag == 11) {
+                const quint64 added = quint64(state.size) * state.count;
+                if (depth == 0 || size == 0 || added == 0 || added > maxBits - bits.value(int(state.id))) {
+                    return {};
+                }
+                bits[int(state.id)] += added;
+            }
+        }
+    }
+    if (depth != 0 || !stack.isEmpty()) {
+        return {};
+    }
+    QVariantList reports;
+    for (auto it = bits.cbegin(); it != bits.cend(); ++it) {
+        reports.append(QVariantMap{{"id", it.key()}, {"length", int((it.value() + 7) / 8 + 1)}});
+    }
+    return reports;
+}
+
 }
 
 HidrawEnumerator::HidrawEnumerator(const QString &sysRoot, const QString &devRoot, QObject *parent)
@@ -168,7 +264,9 @@ void HidrawEnumerator::rescan()
                 + QString(":1.%1").arg(endpoint.interface);
         }
         endpoint.path = interfacePath;
-        const auto usage = collectionUsage(contents(devicePath + "/report_descriptor"));
+        const auto descriptor = contents(devicePath + "/report_descriptor");
+        const auto usage = collectionUsage(descriptor);
+        endpoint.featureReports = featureReports(descriptor);
         endpoint.usagePage = usage.first;
         endpoint.usage = usage.second;
         if (!nodes.contains(endpoint.id())) {

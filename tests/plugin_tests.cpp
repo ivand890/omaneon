@@ -37,6 +37,58 @@ export function Shutdown(suspending) { }
     }
 
 private slots:
+    void refreshIntervalMetadata_data()
+    {
+        QTest::addColumn<QString>("extra");
+        QTest::addColumn<int>("interval");
+        QTest::newRow("absent") << QString() << 0;
+        QTest::newRow("minimum") << QString("export function RefreshInterval() { return 100; }") << 100;
+        QTest::newRow("maximum") << QString("export function RefreshInterval() { return 60000; }") << 60000;
+        for (const auto &value : {"99", "60001", "0", "-100", "100.5", "NaN", "Infinity",
+                                  "'100'", "true", "null", "undefined", "[]", "({})"}) {
+            QTest::newRow(value) << QString("export function RefreshInterval() { return %1; }").arg(value)
+                                << -1;
+        }
+        QTest::newRow("not-function") << QString("export const RefreshInterval = 100;") << -1;
+        QTest::newRow("throw-error")
+            << QString("export function RefreshInterval() { throw new Error('bad interval'); }") << -1;
+        QTest::newRow("throw-primitive")
+            << QString("export function RefreshInterval() { throw 100; }") << -1;
+    }
+
+    void refreshIntervalMetadata()
+    {
+        QFETCH(QString, extra);
+        QFETCH(int, interval);
+        const QString path = plugin(extra);
+        PluginHost host;
+        QCOMPARE(host.load(path), interval >= 0);
+        PluginMetadata metadata;
+        QString error;
+        QCOMPARE(PluginHost::probe(path, &metadata, &error), interval >= 0);
+        if (interval >= 0) {
+            QCOMPARE(host.metadata().refreshIntervalMs, interval);
+            QCOMPARE(metadata.refreshIntervalMs, interval);
+        } else {
+            QVERIFY(host.failed());
+            QVERIFY2(host.error().contains("RefreshInterval"), qPrintable(host.error()));
+            QVERIFY2(error.contains("RefreshInterval"), qPrintable(error));
+        }
+    }
+
+    void refreshIntervalReadOnce()
+    {
+        PluginHost host;
+        QVERIFY(host.load(plugin("let reads = 0; export function RefreshInterval() { "
+                                 "if (++reads !== 1) throw new Error('read twice'); return 100; }")));
+        QVERIFY(host.initialize());
+        for (int i = 0; i < 3; ++i) {
+            QVERIFY(host.renderFrame({qRgb(1, 2, 3), qRgb(4, 5, 6)}));
+            QCOMPARE(host.metadata().refreshIntervalMs, 100);
+        }
+        QVERIFY(host.shutdown(false));
+    }
+
     void virtualPlugin()
     {
         VirtualTransport transport;
