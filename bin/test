@@ -9,3 +9,4 @@ qmake6 "$ROOT/tests/omaneon_tests.pro"
 make -j"$(nproc)"
 QT_QPA_PLATFORM=offscreen ./omaneon_tests
 "$ROOT/tests/package_test"
+"$ROOT/tests/scan_history_test"

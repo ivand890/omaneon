@@ -106,3 +106,40 @@ git ls-tree -r --name-only "$base" | rg -i '\.(pcapng|pcap|cap|zip)(\.|$)'
   decision on crediting published captures.
 - The tracked filename search found no capture files under the searched
   extensions.
+
+## Scanning the history
+
+Before making the repository public, refresh the local tracking refs and
+tags, then run the read-only scan from the repository root.
+
+```sh
+git fetch --prune --tags origin '+refs/heads/*:refs/remotes/origin/*'
+bin/scan-history
+```
+
+The scan runs offline and checks tracked file contents and names, full
+commit messages including trailers, and author and committer names in
+commits reachable from local `refs/remotes/origin/*` and `refs/tags/*`.
+It also checks annotated tag messages reachable from `refs/tags/*`.
+An optional repository path selects a different repository. Supply private
+values as comma-separated `SCAN_HISTORY_HOSTNAMES`, `SCAN_HISTORY_USERNAMES`, and
+`SCAN_HISTORY_SERIALS` environment variables, or put one `hostname=`,
+`username=`, or `serial=` entry per line in the ignored
+`.scan-history.local` at the repository root. The scan matches these values
+as case-insensitive literal substrings. The scan checks author and
+committer names only for supplied values. It excludes commit author and
+committer addresses from email findings, including in trailers.
+
+Each metadata location produces one row per kind. Each tab-separated row
+has five columns.
+
+| Column | Meaning |
+| --- | --- |
+| Commit | First 12 characters of the commit ID, or of the tag object ID for a tag message. File findings use the first occurrence of that kind at that path in the parent-before-child walk. |
+| Path | Repository-relative path, with Git quoting for special characters or redaction when the name contains a detected private value. Metadata uses `(commit message)`, `(commit identity)` for author or committer names, or `(tag message)`. |
+| Kind | Category of the finding. Binary blobs and firmware-like extensions are flagged for manual review. |
+| `in-tree` | `yes` if the same kind occurs at the same path in `origin/HEAD`, or `origin/main` if `origin/HEAD` is unavailable. Metadata always uses `no`. With neither ref, every finding is `no`. |
+| `rewrite` | `yes` for every finding. Removing committed data from reachable history requires rewriting that history. |
+
+The summary count goes to stderr. Keep findings and private values out of
+the repository. The owner decides whether to rewrite history in issue #16.

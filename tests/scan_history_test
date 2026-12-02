@@ -1,0 +1,170 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+trap 'exit 1' HUP INT TERM
+export LC_ALL=C
+export GIT_ALLOW_PROTOCOL=file
+
+git init -q --template= --bare -b main "$fixture/origin"
+git init -q --template= -b main "$fixture/work"
+cd "$fixture/work"
+author=$(printf '%s@%s' scan-author example.invalid)
+committer=$(printf '%s@%s' scan-committer example.invalid)
+git config user.name 'History Scan Test'
+git config user.email "$committer"
+git config commit.gpgsign false
+git config tag.gpgsign false
+git remote add origin "$fixture/origin"
+
+# Build realistic examples without adding matching literals to this history.
+email=$(printf '%s@%s' private-mail example.invalid)
+home=$(printf '/%s/%s/' Users scan-private-home)
+trailer_email=$(printf '%s@%s' private-collaborator example.invalid)
+message_home=$(printf '/%s/%s/' home scan-message-home)
+hostname='test[box].example'
+username='scan-private-user'
+serial='scan-private-unit-9876'
+assigned_serial='assigned-unit-1001'
+unit_id='assigned-unit-1002'
+local_serial='local-file-unit-123'
+token=$(printf '%s%s' ghp_ ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789)
+tag_token=$(printf '%s%s' ghp_ 9876543210ZYXWVUTSRQPONMLKJIHGFEDCBA)
+password='fake-password-1b56c'
+capture=$(printf '%s %s %s %s' ffff880012345678 123456 S Ci:1:002:0)
+quoted_path=$(printf 'unusual\tpath.pcapng')
+
+printf '%s\n' "$email" > retired.txt
+printf '%s\n' "$author" "$committer" '/home/user/' > allowed.txt
+printf '%s\n' "$home" > location.txt
+printf '%s\n' 'TEST[BOX].EXAMPLE' "$username" 'SCAN-PRIVATE-UNIT-9876' > supplied.txt
+printf '%s\n' 'testb.example' > regex-decoy.txt
+printf '%s\n' "$token" > credentials.txt
+printf '%s=%s' password "$password" > assignment.txt
+printf '%s\n' "$capture" > trace.txt
+printf '%s\n' 'capture name only' > "$quoted_path"
+printf '%s="%s"\n' iSerial "$assigned_serial" > serial.txt
+printf '%s: %s\n' 'Unit ID' "$unit_id" > unit.txt
+printf '%s\n' "$local_serial" > local.txt
+printf '\000\001\002' > raw.dat
+printf '%s\n' 'text firmware candidate' > image.HEX
+: > empty
+printf 'plain content\n' > "$assigned_serial.pcap"
+printf 'plain content\n' > "$email"
+git add .
+git commit -qm 'Add private examples' \
+  -m "$(printf '%s\n%s\n\nCo-Authored-By: Fixture Collaborator <%s>\n' "$message_home" "$username" "$trailer_email")" \
+  --author "Fixture Author <$author>"
+first=$(git rev-parse --short=12 HEAD)
+
+git switch -qc side
+cp credentials.txt second-path.txt
+git add second-path.txt
+git -c user.name="Fixture $serial" commit -qm 'Reuse an existing blob at a new path' \
+  -m "$(printf '%s\n\nCo-Authored-By: Fixture Author <%s>\n' "$username" "$author")" \
+  --author "Fixture $username $tag_token <$author>"
+side=$(git rev-parse --short=12 HEAD)
+
+git switch -qc tag-only
+printf '%s\n' 'tagged firmware candidate' > tagged.fw
+git add tagged.fw
+git commit -qm 'Add tag-only example'
+tagged=$(git rev-parse --short=12 HEAD)
+git tag -am 'Retain this commit after deleting the branch' -m "$tag_token" archived
+tag_message=$(git rev-parse --short=12 refs/tags/archived)
+
+git switch -q main
+git rm -q retired.txt "$assigned_serial.pcap"
+printf '%s\n' 'placeholder replacing the token' > credentials.txt
+git add credentials.txt
+git commit -qm 'Remove two examples and replace credentials'
+git branch -D tag-only > "$fixture/deleted-branch"
+git push -q origin main side refs/tags/archived
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/side
+
+printf '%s=%s\n' serial "$local_serial" > .scan-history.local
+export SCAN_HISTORY_HOSTNAMES="$hostname, missing.example"
+export SCAN_HISTORY_USERNAMES="$username"
+export SCAN_HISTORY_SERIALS="$serial"
+
+assert_report() {
+  sort "$fixture/expected" > "$fixture/expected-sorted"
+  sort "$fixture/out" > "$fixture/out-sorted"
+  cmp -s "$fixture/expected-sorted" "$fixture/out-sorted" || {
+    echo 'History scan findings differ from the expected commit, path, kind or status' >&2
+    exit 1
+  }
+  for report in expected out; do
+    awk -F '\t' '$2 ~ /^\((commit (message|identity)|tag message)\)$/' \
+      "$fixture/$report" > "$fixture/$report-metadata"
+  done
+  cmp -s "$fixture/expected-metadata" "$fixture/out-metadata" || {
+    echo 'History scan metadata findings are out of order' >&2
+    exit 1
+  }
+  count=$(awk 'END { print NR }' "$fixture/expected")
+  printf 'scan-history: %s finding(s)\n' "$count" > "$fixture/expected-summary"
+  cmp -s "$fixture/expected-summary" "$fixture/err"
+  for private in "$author" "$committer" "$email" "${home%/}" "$trailer_email" "${message_home%/}" \
+      "$hostname" "$username" "$serial" "$assigned_serial" "$unit_id" "$local_serial" \
+      "$token" "$tag_token" "$password" "$capture"; do
+    if grep -Fiq -- "$private" "$fixture/out" "$fixture/err"; then
+      echo 'History scan disclosed a private fixture value' >&2
+      exit 1
+    fi
+  done
+}
+
+finding() {
+  printf '%s\t%s\t%s\tin-tree=%s\trewrite=yes\n' "$1" "$2" "$3" "$4"
+}
+{
+  finding "$first" '(commit message)' email no
+  finding "$first" '(commit message)' home-path no
+  finding "$first" '(commit message)' username no
+  finding "$first" retired.txt email yes
+  finding "$first" location.txt home-path yes
+  finding "$first" supplied.txt hostname yes
+  finding "$first" supplied.txt username yes
+  finding "$first" supplied.txt serial yes
+  finding "$first" credentials.txt token yes
+  finding "$first" assignment.txt token yes
+  finding "$first" trace.txt usb-capture yes
+  finding "$first" '"unusual\tpath.pcapng"' usb-capture yes
+  finding "$first" '[redacted path]' usb-capture yes
+  finding "$first" '[redacted path]' email yes
+  finding "$first" serial.txt serial yes
+  finding "$first" unit.txt serial yes
+  finding "$first" local.txt serial yes
+  finding "$first" raw.dat binary yes
+  finding "$first" image.HEX firmware-candidate yes
+  finding "$side" '(commit message)' username no
+  finding "$side" '(commit identity)' username no
+  finding "$side" '(commit identity)' serial no
+  finding "$side" second-path.txt token yes
+  finding "$tagged" tagged.fw firmware-candidate no
+  finding "$tag_message" '(tag message)' token no
+} > "$fixture/expected"
+"$root/bin/scan-history" "$fixture/work" > "$fixture/out" 2> "$fixture/err"
+assert_report
+
+git symbolic-ref --delete refs/remotes/origin/HEAD
+awk 'BEGIN { FS = OFS = "\t" }
+  $2 == "retired.txt" || $2 == "credentials.txt" || $2 == "second-path.txt" { $4 = "in-tree=no" }
+  $2 == "[redacted path]" && $3 == "usb-capture" { $4 = "in-tree=no" }
+  { print }
+' "$fixture/expected" > "$fixture/main-expected"
+mv "$fixture/main-expected" "$fixture/expected"
+"$root/bin/scan-history" "$fixture/work" > "$fixture/out" 2> "$fixture/err"
+assert_report
+
+git init -q --template= -b main "$fixture/no-refs"
+if "$root/bin/scan-history" "$fixture/no-refs" > "$fixture/out" 2> "$fixture/err"; then
+  echo 'History scan accepted a repository without origin refs or tags' >&2
+  exit 1
+fi
+[ ! -s "$fixture/out" ]
+grep -Fq 'no refs under refs/remotes/origin/ or refs/tags/' "$fixture/err"
+echo 'History scan: file and metadata detection, redaction, reachability, and current-tree status'

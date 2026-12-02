@@ -1,0 +1,378 @@
+#!/bin/sh
+set +x
+set -eu
+
+usage() {
+  cat <<'USAGE'
+Usage: bin/scan-history [repository]
+
+Scan tracked files, commit messages and names, and annotated tag messages
+reachable from local refs/remotes/origin/* and refs/tags/*. The default
+repository is the one containing this script.
+Compare each finding with origin/HEAD, falling back to origin/main.
+
+Supply private values as comma-separated SCAN_HISTORY_HOSTNAMES,
+SCAN_HISTORY_USERNAMES and SCAN_HISTORY_SERIALS, or in an untracked
+.scan-history.local at the repository root (hostname=, username=, serial=).
+USAGE
+}
+
+# Raw Git and tool diagnostics may include repository paths or values.
+exec 3>&2 2>/dev/null
+fail() {
+  printf 'scan-history: %s\n' "$1" >&3
+  exit 1
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+[ "$#" -le 1 ] || fail 'expected at most one repository path'
+repo=${1:-"$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"} ||
+  fail 'could not locate the default repository'
+
+LC_ALL=C
+GIT_ALLOW_PROTOCOL=
+GIT_NO_LAZY_FETCH=1
+GIT_NO_REPLACE_OBJECTS=1
+export LC_ALL GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_NO_REPLACE_OBJECTS
+export GIT_TRACE=0 GIT_TRACE_SETUP=0 GIT_TRACE2=0 GIT_TRACE2_EVENT=0 GIT_TRACE2_PERF=0
+git_repo() {
+  git --no-optional-locks -C "$repo" -c core.quotePath=true -c core.fsmonitor=false "$@"
+}
+git_repo rev-parse --git-dir > /dev/null || fail 'could not open the repository'
+
+umask 077
+scratch=$(mktemp -d) || fail 'could not create a temporary directory'
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 1' HUP INT TERM
+
+git_repo for-each-ref --format='%(objectname) %(objecttype) %(refname)' \
+  refs/remotes/origin/ refs/tags/ > "$scratch/refs" ||
+  fail 'could not read repository refs'
+[ -s "$scratch/refs" ] || fail 'no refs under refs/remotes/origin/ or refs/tags/'
+shallow=$(git_repo rev-parse --is-shallow-repository) || fail 'could not check repository depth'
+[ "$shallow" = false ] || fail 'a shallow repository is missing history'
+awk '{ print $1 }' "$scratch/refs" > "$scratch/tips" || fail 'could not collect history tips'
+git_repo rev-list --reverse --topo-order --stdin < "$scratch/tips" > "$scratch/commits" ||
+  fail 'could not enumerate reachable commits'
+
+awk '$2 == "tag" && $3 ~ /^refs\/tags\// { print $1 }' "$scratch/refs" > "$scratch/tag-tips" ||
+  fail 'could not collect annotated tag refs'
+: > "$scratch/tags"
+if [ -s "$scratch/tag-tips" ]; then
+  # Include inner tag objects when an annotated tag points to another tag.
+  git_repo rev-list --objects --no-object-names --no-walk=unsorted \
+    --filter=object:type=tag --filter-provided-objects --stdin \
+    < "$scratch/tag-tips" > "$scratch/tags" || fail 'could not enumerate annotated tags'
+fi
+
+: > "$scratch/log"
+if [ -s "$scratch/commits" ]; then
+  # Every blob/path pair is introduced at a root or differs from the first
+  # parent somewhere in the walk. Walking all parents includes side branches.
+  git_repo log --stdin --no-walk=unsorted --root --diff-merges=first-parent \
+    --raw --no-renames --no-relative --ignore-submodules=none --no-abbrev \
+    --no-color --no-notes --no-show-signature \
+    --format='commit %H%nidentity %ae%nidentity %ce%nname %an%nname %cn' \
+    < "$scratch/commits" > "$scratch/log" || fail 'could not read commit changes'
+fi
+awk -F '\t' -v OFS='\t' '
+  /^commit / { commit = substr($0, 8); print "commit", commit }
+  /^identity / { print "identity", substr($0, 10) }
+  /^name / { print "name", substr($0, 6) }
+  /^:/ {
+    split($1, raw, " ")
+    if (raw[2] != "000000" && raw[2] != "160000")
+      print commit, raw[4], $2
+  }
+' "$scratch/log" > "$scratch/history" || fail 'could not index commit changes'
+
+: > "$scratch/tip"
+if tip=$(git_repo rev-parse --verify 'refs/remotes/origin/HEAD^{commit}') ||
+   tip=$(git_repo rev-parse --verify 'refs/remotes/origin/main^{commit}'); then
+  git_repo ls-tree -r --full-tree "$tip" > "$scratch/tree" || fail 'could not read the default branch tree'
+  awk -F '\t' -v OFS='\t' '
+    { split($1, entry, " "); if (entry[2] == "blob") print entry[3], $2 }
+  ' "$scratch/tree" > "$scratch/tip" || fail 'could not index the default branch tree'
+fi
+
+awk -F '\t' '
+  FILENAME == ARGV[1] { if ($1 !~ /^(commit|identity|name)$/) print $2; next }
+  { print $1 }
+' "$scratch/history" "$scratch/tip" > "$scratch/objects" || fail 'could not collect blob IDs'
+sort -u "$scratch/objects" > "$scratch/blobs" || fail 'could not sort blob IDs'
+
+# Git grep with -I skips binary blobs. Empty blobs also have no matching line,
+# so handle their size separately when reading the object stream.
+: > "$scratch/text-blobs"
+if [ -s "$scratch/blobs" ]; then
+  xargs -n 512 sh -c '
+    repo=$1
+    shift
+    git --no-optional-locks -C "$repo" grep --no-color -I -l -e "" "$@" -- || [ "$?" -eq 1 ]
+  ' scan-grep "$repo" < "$scratch/blobs" > "$scratch/text-blobs" ||
+    fail 'could not classify Git blobs'
+fi
+
+: > "$scratch/private"
+private_file=$scratch/private
+if worktree=$(git_repo rev-parse --show-toplevel); then
+  candidate=$worktree/.scan-history.local
+  if [ -f "$candidate" ] && [ ! -L "$candidate" ]; then
+    tracked=$(git_repo -C "$worktree" ls-files -- .scan-history.local) ||
+      fail 'could not check the private values file'
+    if [ -z "$tracked" ]; then
+      private_file=$candidate
+    fi
+  fi
+fi
+
+cat > "$scratch/scan.awk" <<'AWK' || fail 'could not prepare the scanner'
+BEGIN {
+  FS = OFS = "\t"
+  add_list("hostname", ENVIRON["SCAN_HISTORY_HOSTNAMES"])
+  add_list("username", ENVIRON["SCAN_HISTORY_USERNAMES"])
+  add_list("serial", ENVIRON["SCAN_HISTORY_SERIALS"])
+  boundary = "(^|[^[:alnum:]_])"
+  separator = "[\"\047]?[[:space:]]*[:=][[:space:]]*[\"\047]?"
+  email_pattern = "[[:alnum:]._%+!#$&*=?^`{|}~\047-]+@[[:alnum:]-]+([.][[:alnum:]-]+)+"
+  token_pattern = "-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----" \
+    "|(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}" \
+    "|sk-[A-Za-z0-9_-]{20,}|(AKIA|ASIA)[A-Z0-9]{16}|xox[bpas]-[A-Za-z0-9-]{10,}"
+  usbmon_pattern = "[[:xdigit:]]{8,}[[:space:]]+[0-9]+[[:space:]]+[SCE]" \
+    "[[:space:]]+[BCIZ][io]:[0-9]+:[0-9]+:[0-9]+([[:space:]]|$)"
+  # These lists also set the order for findings at the same path.
+  kind_count = split("email home-path hostname username token usb-capture serial binary firmware-candidate", kinds, " ")
+  split("user username example placeholder yourname your-user your-username", names, " ")
+  for (name in names)
+    example[names[name]] = 1
+}
+
+function add_value(kind, value) {
+  sub(/^[[:space:]]+/, "", value)
+  sub(/[[:space:]]+$/, "", value)
+  if (value != "")
+    supplied[kind, tolower(value)] = 1
+}
+
+function add_list(kind, list,    values, count, i) {
+  count = split(list, values, ",")
+  for (i = 1; i <= count; i++)
+    add_value(kind, values[i])
+}
+
+function mark(target, kind, value) {
+  matches[target, kind] = 1
+  sensitive[target] = 1
+  if (value != "")
+    redactions[tolower(value)] = 1
+}
+
+function match_pattern(target, kind, text, pattern, value_prefix,    value) {
+  while (match(text, pattern)) {
+    value = substr(text, RSTART, RLENGTH)
+    text = substr(text, RSTART + RLENGTH)
+    if (value_prefix != "") {
+      sub(/^[^[:alnum:]_]/, "", value)
+      sub(value_prefix, "", value)
+    }
+    mark(target, kind, value)
+  }
+}
+
+function inspect_supplied(target, lower,    parts, key) {
+  for (key in supplied) {
+    split(key, parts, SUBSEP)
+    if (index(lower, parts[2]))
+      mark(target, parts[1], parts[2])
+  }
+}
+
+function inspect(target, text, is_path,    lower, rest, value, parts) {
+  lower = tolower(text)
+  inspect_supplied(target, lower)
+  rest = lower
+  while (match(rest, email_pattern)) {
+    value = substr(rest, RSTART, RLENGTH)
+    rest = substr(rest, RSTART + RLENGTH)
+    if (!(value in identities))
+      mark(target, "email", value)
+  }
+
+  rest = text
+  while (match(rest, /\/(home|Users)\/[[:alnum:]_.-]+/)) {
+    value = substr(rest, RSTART, RLENGTH)
+    rest = substr(rest, RSTART + RLENGTH)
+    split(value, parts, "/")
+    if (!(tolower(parts[3]) in example))
+      mark(target, "home-path", value)
+  }
+  if (lower ~ /\/root(\/|$)/)
+    mark(target, "home-path", "")
+
+  match_pattern(target, "token", text, token_pattern, "")
+  match_pattern(target, "token", lower,
+    boundary "([[:alnum:]_]+_)?(password|secret|token)" separator "[[:alnum:]_./+=@!-]{12,}",
+    "^[^:=]*[:=][[:space:]]*[\"\047]?")
+  if (text ~ ((is_path ? boundary : "^[[:space:]]*") usbmon_pattern))
+    mark(target, "usb-capture", "")
+
+  match_pattern(target, "serial", lower,
+    boundary "(iserial|serial([_ -]?number)?|unit[_ -]?id)" separator "[[:alnum:]][[:alnum:]_.:-]*",
+    "^[^:=]*[:=][[:space:]]*[\"\047]?")
+  match_pattern(target, "serial", lower,
+    boundary "iserial[[:space:]]+[0-9]+[[:space:]]+[[:alnum:]][[:alnum:]_.:-]*",
+    "^iserial[[:space:]]+[0-9]+[[:space:]]+")
+}
+
+# Keep Git's quoted spelling for display, but scan the original filename.
+function unquote(path,    decoded, i, byte) {
+  if (substr(path, 1, 1) != "\"")
+    return path
+  for (i = 2; i < length(path); i++) {
+    byte = substr(path, i, 1)
+    if (byte == "\\") {
+      byte = substr(path, ++i, 1)
+      if (byte ~ /[0-7]/) {
+        byte = sprintf("%c", 64 * byte + 8 * substr(path, i+1, 1) + substr(path, i+2, 1))
+        i += 2
+      } else if (byte == "t") byte = "\t"
+      else if (byte == "n") byte = "\n"
+      else if (byte == "r") byte = "\r"
+      else if (byte == "a") byte = "\a"
+      else if (byte == "b") byte = "\b"
+      else if (byte == "f") byte = "\f"
+      else if (byte == "v") byte = "\v"
+    }
+    decoded = decoded byte
+  }
+  return decoded
+}
+
+function inspect_path(path,    target, name) {
+  if (path in filenames)
+    return
+  name = filenames[path] = unquote(path)
+  target = "path:" path
+  inspect(target, name, 1)
+  if (tolower(name) ~ /\.pcap(ng)?$/)
+    matches[target, "usb-capture"] = 1
+  if (tolower(name) ~ /\.(bin|hex|dfu|fw|img)$/)
+    matches[target, "firmware-candidate"] = 1
+}
+
+function display_path(path,    value, name, quoted) {
+  if (("path:" path) in sensitive)
+    return "[redacted path]"
+  name = tolower(filenames[path])
+  quoted = tolower(path)
+  for (value in redactions)
+    if (index(name, value) || index(quoted, value))
+      return "[redacted path]"
+  return path
+}
+
+function report_metadata(oid, path, target,    j, kind) {
+  for (j = 1; j <= kind_count; j++) {
+    kind = kinds[j]
+    if ((target, kind) in matches)
+      print substr(oid, 1, 12), path, kind, "in-tree=no", "rewrite=yes"
+  }
+}
+
+FILENAME == ARGV[1] {
+  equals = index($0, "=")
+  if (equals) {
+    kind = substr($0, 1, equals - 1)
+    if (kind == "hostname" || kind == "username" || kind == "serial")
+      add_value(kind, substr($0, equals + 1))
+  }
+  next
+}
+FILENAME == ARGV[2] {
+  if ($1 == "commit") {
+    commit = $2
+    commits[++entries] = commit
+  } else if ($1 == "identity") {
+    identities[tolower($2)] = 1
+  } else if ($1 == "name") {
+    inspect_supplied("identity:" commit, tolower(substr($0, 6)))
+  } else if (!(($3, $2) in revisions)) {
+    revisions[$3, $2] = 1
+    commits[++entries] = $1
+    blobs[entries] = $2
+    paths[entries] = $3
+  }
+  next
+}
+FILENAME == ARGV[3] { tip_blob[$2] = $1; next }
+FILENAME == ARGV[4] { text_blob[$1] = 1; next }
+
+# cat-file emits the byte size, followed by the content and one separator LF.
+# The input filter replaces NULs one-for-one to keep awk byte counts portable.
+$0 == "scan complete" { complete = 1; next }
+{
+  if (split($0, header, " ") != 3 || header[2] !~ /^(blob|commit|tag)$/ || header[3] !~ /^[0-9]+$/)
+    exit 1
+  oid = header[1]
+  object_type = header[2]
+  remaining = header[3] + 0
+  if (object_type == "tag")
+    tags[++tag_count] = oid
+  if (object_type == "blob" && remaining > 0 && !(oid in text_blob))
+    matches[oid, "binary"] = 1
+  # The first blank line separates a commit or tag message from its headers.
+  scan_content = (object_type == "blob")
+  while (remaining > 0) {
+    if (getline != 1 || length($0) > remaining)
+      exit 1
+    if (scan_content)
+      inspect(oid, $0, 0)
+    else if ($0 == "")
+      scan_content = 1
+    remaining -= length($0) + 1
+  }
+  if (remaining == 0 && (getline != 1 || $0 != ""))
+    exit 1
+}
+
+END {
+  if (!complete)
+    exit 1
+  for (i = 1; i <= entries; i++)
+    if (i in paths)
+      inspect_path(paths[i])
+  for (path in tip_blob)
+    inspect_path(path)
+  for (i = 1; i <= entries; i++) {
+    if (!(i in paths)) {
+      report_metadata(commits[i], "(commit message)", commits[i])
+      report_metadata(commits[i], "(commit identity)", "identity:" commits[i])
+      continue
+    }
+    path = paths[i]
+    target = "path:" path
+    for (j = 1; j <= kind_count; j++) {
+      kind = kinds[j]
+      if ((path, kind) in reported || !((blobs[i], kind) in matches || (target, kind) in matches))
+        continue
+      reported[path, kind] = 1
+      in_tree = (path in tip_blob && ((tip_blob[path], kind) in matches || (target, kind) in matches))
+      print substr(commits[i], 1, 12), display_path(path), kind, "in-tree=" (in_tree ? "yes" : "no"), "rewrite=yes"
+    }
+  }
+  for (i = 1; i <= tag_count; i++)
+    report_metadata(tags[i], "(tag message)", tags[i])
+}
+AWK
+
+cat "$scratch/commits" "$scratch/tags" "$scratch/blobs" > "$scratch/scan-objects" ||
+  fail 'could not collect Git objects to scan'
+{ git_repo cat-file --batch < "$scratch/scan-objects" && printf 'scan complete\n'; } |
+  tr '\000' '\001' |
+  awk -f "$scratch/scan.awk" "$private_file" "$scratch/history" "$scratch/tip" "$scratch/text-blobs" - \
+    > "$scratch/report" || fail 'could not scan Git objects'
+cat "$scratch/report" || fail 'could not write the report'
+count=$(awk 'END { print NR }' "$scratch/report") || fail 'could not count findings'
+printf 'scan-history: %s finding(s)\n' "$count" >&3
