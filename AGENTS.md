@@ -19,17 +19,20 @@ bin/test
   clearly needs folders.
 - C++ owns logic and anything that can fail; QML owns layout and keys.
 - Every visible string goes through `qsTr()` / `tr()`.
+- Interface, docs, code and comments in English. Comments explain why.
+- Commits use `feat:` / `fix:` / `docs:` / `test:` / `chore:` in English.
+
+## Standing limits for delegates
+
+These hold for every delegated task, whatever the brief says.
+
 - Tests use virtual devices and temp directories. No test may write to real
   hardware; hardware checks are manual and listed in the PR.
 - Never write to an SMBus address a plugin has not positively identified.
 - The daemon never runs as root; device access comes from udev rules.
-- Interface, docs, code and comments in English. Comments explain why.
-- Commits use `feat:` / `fix:` / `docs:` / `test:` / `chore:` in English.
 - Do not add OpenRGB, Hypercolor or SignalRGB as a dependency.
-
-## Hardware on the owner's machine
-
-Nollie 8 v2, MSI Mystic Light (`1462:7d30`), ASUS Aura GPU (SMBus `0x67`),
-Aula F75 (`258a:010c`), Logitech G502 HERO (`046d:c08b`), Logitech G733
-(`046d:0ab5`). Stop SignalRGB, OpenRGB and Hypercolor before testing: two
-programs driving one device corrupt each other's packets.
+- Hardware attached to the owner's machine: Nollie 8 v2, MSI Mystic Light
+  (`1462:7d30`), ASUS Aura GPU (SMBus `0x67`), Aula F75 (`258a:010c`),
+  Logitech G502 HERO (`046d:c08b`), Logitech G733 (`046d:0ab5`).
+- Stop SignalRGB, OpenRGB and Hypercolor before testing: two programs driving
+  one device corrupt each other's packets.
