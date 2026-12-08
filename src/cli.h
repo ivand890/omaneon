@@ -29,6 +29,9 @@ bool typedValues(const QStringList &assignments, const QJsonArray &specs,
 QString resolveDevice(const QString &prefix, const QStringList &ids, QString *error);
 void requestDevice(DaemonClient *client, const Options &options,
                    std::function<void(const QJsonObject &, const QString &)> reply);
+QString deviceStateLabel(const QString &state);
+QString humanStatus(const QJsonObject &status);
+QString humanDevices(const QJsonArray &devices);
 QString humanOutput(const QJsonObject &output);
 QString humanDevice(const QJsonObject &device);
 QString humanEffect(const QJsonValue &value);

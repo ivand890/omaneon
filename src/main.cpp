@@ -80,50 +80,7 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
         if (options.json) {
             out << QJsonDocument(status).toJson(QJsonDocument::Compact) << Qt::endl;
         } else {
-            out << QObject::tr("Daemon is running. Version: %1, PID: %2, uptime: %3 seconds")
-                .arg(status.value("version").toString()).arg(status.value("pid").toInteger())
-                .arg(status.value("uptimeSeconds").toInteger()) << Qt::endl;
-            for (const auto &value : status.value("conflicts").toArray()) {
-                const auto conflict = value.toObject();
-                out << QObject::tr("Warning: %1 (PID %2) may conflict with lighting.")
-                    .arg(conflict.value("name").toString()).arg(conflict.value("pid").toInteger())
-                    << Qt::endl;
-            }
-            if (status.value("idle").toBool()) {
-                out << QObject::tr("Frame rate: idle on a static effect") << Qt::endl;
-            } else {
-                out << QObject::tr("Frame rate: target %1 fps, measured %2 fps")
-                    .arg(status.value("fps").toInt())
-                    .arg(status.value("measuredFps").toDouble(), 0, 'f', 1) << Qt::endl;
-            }
-            out << QObject::tr("Render: %1 ms").arg(status.value("renderMs").toDouble(), 0, 'f', 2)
-                << Qt::endl;
-            out << QObject::tr("Theme: %1").arg(status.value("theme").toString()) << Qt::endl;
-            out << QObject::tr("Effect: %1, render backend: %2")
-                .arg(status.value("effect").toString(), status.value("renderBackend").toString()) << Qt::endl;
-            const auto audio = status.value("audio").toObject();
-            const auto state = audio.value("state").toString();
-            const QHash<QString, QString> audioLabels{
-                {"inactive", QObject::tr("inactive")}, {"connecting", QObject::tr("connecting")},
-                {"capturing", QObject::tr("capturing")}, {"silent", QObject::tr("silent")},
-                {"no-sink", QObject::tr("no sink")}, {"unavailable", QObject::tr("unavailable")}};
-            out << QObject::tr("Audio: %1").arg(audioLabels.value(state, state));
-            if (!audio.value("error").toString().isEmpty()) {
-                out << QObject::tr(" (%1)").arg(audio.value("error").toString());
-            }
-            out << Qt::endl;
-            const auto screen = status.value("screen").toObject();
-            const auto screenState = screen.value("state").toString();
-            const QHash<QString, QString> screenLabels{
-                {"inactive", QObject::tr("inactive")}, {"requesting", QObject::tr("requesting")},
-                {"capturing", QObject::tr("capturing")}, {"denied", QObject::tr("denied")},
-                {"unavailable", QObject::tr("unavailable")}};
-            out << QObject::tr("Screen: %1").arg(screenLabels.value(screenState, screenState));
-            const auto screenError = screen.value("error").toString();
-            if (!screenError.isEmpty()) {
-                out << QObject::tr(" (%1)").arg(screenError);
-            }
-            out << Qt::endl;
+            out << Cli::humanStatus(status) << Qt::flush;
         }
     });
 }
@@ -136,13 +93,7 @@ int devicesCommand(QCoreApplication &app, const Cli::Options &options)
             out << QJsonDocument(value.toArray()).toJson(QJsonDocument::Compact) << Qt::endl;
             return;
         }
-        out << QObject::tr("ID\tNAME\tSTATE\tLEDS\tERROR") << Qt::endl;
-        for (const auto &item : value.toArray()) {
-            const auto device = item.toObject();
-            out << device.value("id").toString() << '\t' << device.value("name").toString() << '\t'
-                << device.value("state").toString() << '\t' << device.value("ledCount").toInt()
-                << '\t' << device.value("error").toString() << Qt::endl;
-        }
+        out << Cli::humanDevices(value.toArray()) << Qt::flush;
     });
 }
 

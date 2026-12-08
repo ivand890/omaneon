@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QJSEngine>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QThread>
 #include <cmath>
@@ -92,6 +93,7 @@ PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
                                        'color', 'colors', 'setLeds', 'setSize', 'pause', 'log', 'property']) {
                         device[key] = function(...args) { return bridge[key](...args); };
                     }
+                    device.setAbsent = absent => bridge.setAbsent(absent);
                     const smbus = freeze({
                         readByteData: command => bridge.smbusOperation(0, command, undefined),
                         writeByteData: (command, value) => bridge.smbusOperation(1, command, value),
@@ -215,6 +217,8 @@ bool PluginHost::call(const QString &exportName, QJSValue *result, const QJSValu
         for (qsizetype i = 0; i < args.size(); ++i) {
             arguments.setProperty(uint(i), args[i]);
         }
+        const QScopedValueRollback allowAbsent(m_canSetAbsent,
+                                               exportName == "Initialize" || exportName == "Render");
         return invoke.call({function, arguments});
     }, result);
 }
@@ -646,6 +650,11 @@ bool PluginHost::failed() const
     return m_failed;
 }
 
+bool PluginHost::absent() const
+{
+    return !m_failed && m_absent;
+}
+
 QString PluginHost::name() const
 {
     return m_name;
@@ -803,6 +812,19 @@ void PluginHost::setSize(QJSValue size)
     if (!layout(size, names, positions, &m_metadata)) {
         jsError(m_error);
     }
+}
+
+void PluginHost::setAbsent(QJSValue absent)
+{
+    if (!m_canSetAbsent) {
+        jsError(tr("setAbsent is only available during Initialize and Render"));
+        return;
+    }
+    if (!absent.isBool()) {
+        jsError(tr("setAbsent requires a boolean"));
+        return;
+    }
+    m_absent = absent.toBool();
 }
 
 void PluginHost::pause(QJSValue ms)

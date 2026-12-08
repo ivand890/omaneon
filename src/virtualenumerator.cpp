@@ -60,3 +60,15 @@ QList<VirtualTransport::Packet> VirtualEnumerator::packets(const QString &id) co
     QMutexLocker lock(&recording->mutex);
     return recording->packets;
 }
+
+bool VirtualEnumerator::queueReadReply(const QString &id, const QByteArray &reply)
+{
+    QMutexLocker lock(&m_mutex);
+    if (!m_endpoints.contains(id)) {
+        return false;
+    }
+    const auto recording = m_recordings.value(id);
+    QMutexLocker recordingLock(&recording->mutex);
+    recording->replies.enqueue(reply);
+    return true;
+}

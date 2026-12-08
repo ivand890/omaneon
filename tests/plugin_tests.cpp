@@ -302,6 +302,113 @@ export function Shutdown(suspending) {
         QVERIFY(transport.packets.isEmpty());
     }
 
+    void absentRequiresBoolean_data()
+    {
+        QTest::addColumn<QString>("argument");
+        for (const auto *value : {"0", "1", "'true'", "null", "undefined", "[]", "{}", "new Boolean(true)"}) {
+            QTest::newRow(value) << QString(value);
+        }
+        QTest::newRow("omitted") << QString();
+    }
+
+    void absentRequiresBoolean()
+    {
+        QFETCH(QString, argument);
+        VirtualTransport transport;
+        PluginHost host(&transport);
+        QVERIFY(host.load(plugin({}, "export function Initialize() { }",
+                                 QString("export function Initialize() { device.setAbsent(%1); }").arg(argument))));
+        QVERIFY(!host.initialize());
+        QVERIFY(host.failed());
+        QVERIFY(!host.absent());
+        QVERIFY2(host.error().contains("Error: setAbsent requires a boolean"), qPrintable(host.error()));
+    }
+
+    void absentChangesDuringRender()
+    {
+        PluginHost host;
+        QVERIFY(host.load(plugin("let calls = 0;\n", "export function Render() { }", R"JS(
+export function Render() {
+    const values = [true, false, false, true, true, 'true'];
+    device.setAbsent(values[calls++]);
+}
+)JS")));
+        QVERIFY(host.initialize());
+        QVERIFY(!host.absent());
+        const QList<QRgb> colors = {qRgb(0, 0, 0), qRgb(0, 0, 0)};
+        for (bool absent : {true, false, false, true, true}) {
+            QVERIFY2(host.renderFrame(colors), qPrintable(host.error()));
+            QCOMPARE(host.absent(), absent);
+            QVERIFY(!host.failed());
+        }
+        QVERIFY(!host.renderFrame(colors));
+        QVERIFY(host.failed());
+        QVERIFY(!host.absent());
+        QVERIFY2(host.error().contains("Error: setAbsent requires a boolean"), qPrintable(host.error()));
+    }
+
+    void failedHostIsNeverAbsent_data()
+    {
+        QTest::addColumn<bool>("failInInitialize");
+        QTest::newRow("initialize") << true;
+        QTest::newRow("render") << false;
+    }
+
+    void failedHostIsNeverAbsent()
+    {
+        QFETCH(bool, failInInitialize);
+        const QString function = failInInitialize ? "Initialize" : "Render";
+        const QString signature = "export function " + function + "()";
+        PluginHost host;
+        QVERIFY(host.load(plugin({}, signature + " { }",
+            signature + " { device.setAbsent(true); throw new Error('lifecycle failed'); }")));
+        QCOMPARE(host.initialize(), !failInInitialize);
+        if (!failInInitialize) {
+            QVERIFY(!host.renderFrame({qRgb(0, 0, 0), qRgb(0, 0, 0)}));
+        }
+        QVERIFY(host.failed());
+        QVERIFY(!host.absent());
+        QVERIFY2(host.error().contains("Error: lifecycle failed"), qPrintable(host.error()));
+    }
+
+    void absentOnlyInInitializeAndRender()
+    {
+        const QString diagnostic = "setAbsent is only available during Initialize and Render";
+        VirtualTransport transport;
+        PluginHost module(&transport);
+        QVERIFY(!module.load(plugin("device.setAbsent(true);")));
+        QVERIFY2(module.error().contains(diagnostic), qPrintable(module.error()));
+
+        const auto metadataPath = plugin({}, "return 'Test'", "device.setAbsent(true); return 'Test'");
+        PluginHost metadata(&transport);
+        QVERIFY(!metadata.load(metadataPath));
+        QVERIFY2(metadata.error().contains(diagnostic), qPrintable(metadata.error()));
+        QString error;
+        QVERIFY(!PluginHost::probe(metadataPath, nullptr, &error));
+        QVERIFY2(error.contains(diagnostic), qPrintable(error));
+
+        const auto validatePath = plugin(
+            "export function VendorId() { return 1; }\n"
+            "export function ProductId() { return 2; }\n"
+            "export function Validate() { device.setAbsent(true); return true; }",
+            "return 'virtual'", "return 'hid'");
+        PluginHost validate(&transport);
+        QVERIFY(validate.load(validatePath));
+        bool accepted = false;
+        QVERIFY(!validate.validateEndpoint({}, &accepted));
+        QVERIFY2(validate.error().contains(diagnostic), qPrintable(validate.error()));
+        QVERIFY(!PluginHost::probe(validatePath, nullptr, &error, {}, &accepted));
+        QVERIFY2(error.contains(diagnostic), qPrintable(error));
+
+        PluginHost shutdown(&transport);
+        QVERIFY(shutdown.load(plugin({}, "Shutdown(suspending) { }",
+                                     "Shutdown(suspending) { device.setAbsent(true); }")));
+        QVERIFY(shutdown.initialize());
+        QVERIFY(!shutdown.shutdown(false));
+        QVERIFY2(shutdown.error().contains(diagnostic), qPrintable(shutdown.error()));
+        QVERIFY(!shutdown.absent());
+    }
+
     void runtimeLayoutAndCaughtTransport()
     {
         VirtualTransport transport;

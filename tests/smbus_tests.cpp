@@ -718,6 +718,37 @@ private slots:
         QVERIFY(timed.error().contains("budget"));
     }
 
+    void cannotSetAbsentDuringIdentification_data()
+    {
+        QTest::addColumn<bool>("inMatchAdapter");
+        QTest::newRow("MatchAdapter") << true;
+        QTest::newRow("Probe") << false;
+    }
+
+    void cannotSetAbsentDuringIdentification()
+    {
+        QFETCH(bool, inMatchAdapter);
+        Tree tree;
+        const QString allowed = "return true;";
+        const QString refused = "device.setAbsent(true); return true;";
+        SmbusTransport transport(adapter(tree.bus), 0x67);
+        PluginHost host;
+        QVERIFY(host.load(plugin(tree, source(inMatchAdapter ? allowed : refused,
+            {}, {}, {}, inMatchAdapter ? refused : allowed))));
+        bool accepted = false;
+        QCOMPARE(host.matchAdapter({}, &accepted), !inMatchAdapter);
+        QCOMPARE(accepted, !inMatchAdapter);
+        if (!inMatchAdapter) {
+            host.attachTransport(&transport);
+            QVERIFY(!host.probeSmbus());
+        }
+        QVERIFY(host.failed());
+        QVERIFY(!host.absent());
+        QVERIFY2(host.error().contains("setAbsent is only available during Initialize and Render"),
+                 qPrintable(host.error()));
+        QVERIFY(tree.bus->transactions().isEmpty());
+    }
+
     void hostHelperIntrinsics_data()
     {
         QTest::addColumn<QString>("builtin");

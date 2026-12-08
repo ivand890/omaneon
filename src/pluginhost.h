@@ -53,6 +53,7 @@ public:
     const PluginMetadata &metadata() const;
     QString error() const;
     bool failed() const;
+    bool absent() const;
     QString name() const;
     void setName(const QString &name);
 
@@ -66,6 +67,7 @@ public:
     Q_INVOKABLE QJSValue colors();
     Q_INVOKABLE void setLeds(QJSValue names, QJSValue positions);
     Q_INVOKABLE void setSize(QJSValue size);
+    Q_INVOKABLE void setAbsent(QJSValue absent);
     Q_INVOKABLE void pause(QJSValue ms);
     Q_INVOKABLE void log(const QString &message);
     Q_INVOKABLE QJSValue property(const QString &name);
@@ -97,6 +99,8 @@ private:
     bool m_initialized = false;
     bool m_stopped = false;
     bool m_failed = false;
+    bool m_canSetAbsent = false;
+    bool m_absent = false;
 
     bool loadMetadata(const QString &path);
     bool fail(const QString &message);

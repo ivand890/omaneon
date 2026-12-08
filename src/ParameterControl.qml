@@ -6,8 +6,18 @@ ColumnLayout {
     id: control
     required property var spec
     property string deviceId: ""
+    objectName: "parameterControl-" + control.deviceId + "-" + control.spec.property
     Layout.fillWidth: true
     spacing: 4
+    onEnabledChanged: {
+        if (!enabled) {
+            // Discard pending hex input before closing so focus loss cannot submit it.
+            hex.synchronize()
+            picker.close()
+            if (comboBox.popup)
+                comboBox.popup.close()
+        }
+    }
 
     function dynamicText(source) {
         const language = translator.language
@@ -15,6 +25,8 @@ ColumnLayout {
     }
 
     function apply(value) {
+        if (!enabled)
+            return
         daemonClient.setParameter(deviceId, spec.property, value)
     }
 
@@ -46,6 +58,8 @@ ColumnLayout {
         onToggled: control.apply(checked)
     }
     ComboBox {
+        id: comboBox
+        objectName: "parameterCombo-" + control.deviceId + "-" + control.spec.property
         visible: control.spec.type === "combobox"
         Layout.fillWidth: true
         model: control.spec.values ?? []
@@ -54,6 +68,7 @@ ColumnLayout {
         displayText: control.dynamicText(model[currentIndex])
         delegate: ItemDelegate {
             required property string modelData
+            enabled: control.enabled
             width: parent ? parent.width : implicitWidth
             text: control.dynamicText(modelData)
         }
@@ -63,6 +78,7 @@ ColumnLayout {
         visible: control.spec.type === "color"
         Layout.fillWidth: true
         Button {
+            objectName: "parameterColor-" + control.deviceId + "-" + control.spec.property
             flat: true
             Layout.fillWidth: true
             text: control.spec.value ?? control.spec.default
@@ -104,6 +120,7 @@ ColumnLayout {
     }
     Popup {
         id: picker
+        objectName: "parameterPicker-" + control.deviceId + "-" + control.spec.property
         padding: 16
         modal: true
         focus: true
@@ -134,6 +151,7 @@ ColumnLayout {
             }
             ModelTextField {
                 id: hex
+                objectName: "parameterHex-" + control.deviceId + "-" + control.spec.property
                 modelText: control.spec.value ?? control.spec.default
                 validator: RegularExpressionValidator { regularExpression: /#[0-9a-fA-F]{6}/ }
                 Accessible.name: qsTr("Hex color")

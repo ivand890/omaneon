@@ -72,7 +72,7 @@ service with `systemctl --user restart omaneon`.
 | `omaneon` | Open the window |
 | `omaneon daemon` | Run the daemon in the foreground within the graphical session |
 | `omaneon doctor [--json]` | Diagnose installation without device transactions; exit 0 if all checks are ok, 1 otherwise |
-| `omaneon status [--json]` | Version, uptime, rendering, theme, effect and competing RGB processes |
+| `omaneon status [--json]` | Version, uptime, device states, rendering, theme, effect and competing RGB processes |
 | `omaneon devices [--json]` | List connected devices and their state |
 | `omaneon device <id> [name=value ...] [--json]` | Inspect or update typed plugin parameters |
 | `omaneon effects [--json]` | List effects and rejected effects with errors |

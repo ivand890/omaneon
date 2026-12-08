@@ -777,10 +777,19 @@ void Daemon::registerMethods()
     });
     m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });
     m_methods.insert("status", [this](const QJsonObject &, Reply reply) {
+        const auto devices = m_devices->devices();
+        QJsonObject deviceStates;
+        for (const auto &value : devices) {
+            const auto state = value.toObject().value("state").toString();
+            if (!state.isEmpty()) {
+                deviceStates.insert(state, deviceStates.value(state).toInt() + 1);
+            }
+        }
         reply({QJsonObject{{"conflicts", m_conflicts.conflicts()}, {"version", Cli::Version}, {"protocol", 1},
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
-                           {"devices", m_devices->devices().size()}, {"fps", m_targetFps},
+                           {"devices", devices.size()}, {"deviceStates", deviceStates},
+                           {"fps", m_targetFps},
                            {"measuredFps", m_frameRate.measured(m_uptime.elapsed())}, {"idle", m_idle},
                            {"theme", m_theme.name()}, {"effect", m_renderer.id()}, {"audio", audioStatus()},
                            {"screen", screenStatus()},

@@ -23,3 +23,4 @@ Settled with the owner on 2026-11-13. Change one only by asking the owner.
 | 17 | Effect rendering | The daemon renders QML/shader effects offscreen on the GPU with `QQuickRenderControl`, so it starts inside the graphical session. |
 | 18 | Protocol sources | Port from Hypercolor (Apache-2.0/MIT, attribution kept) where it covers a device; otherwise read OpenRGB, write notes in `docs/protocols/`, and code from the notes. See [CLEAN-ROOM.md](CLEAN-ROOM.md). |
 | 19 | Delivery | One branch and one pull request per roadmap milestone, pushed once build, tests and review pass. |
+| 20 | Temporarily absent devices | A plugin may report that its device is temporarily absent, for example when a receiver is connected and the device is off. The host keeps it listed in its own `absent` state with no frame delivery or error. The plugin identifies the device again before writing when it returns. Decided with the owner on 2026-12-02. |

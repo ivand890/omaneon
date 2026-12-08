@@ -16,6 +16,7 @@ public:
     void addEndpoint(const DeviceEndpoint &endpoint);
     void removeEndpoint(const QString &id);
     QList<VirtualTransport::Packet> packets(const QString &id) const;
+    bool queueReadReply(const QString &id, const QByteArray &reply);
 
 private:
     mutable QMutex m_mutex;

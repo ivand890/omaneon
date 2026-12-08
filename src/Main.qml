@@ -25,6 +25,18 @@ ApplicationWindow {
         const message = dynamicText(parts.message)
         return parts.file ? qsTr("%1 (%2:%3)").arg(message).arg(parts.file).arg(parts.line) : message
     }
+    function deviceStateText(state) {
+        const language = translator.language
+        if (state === "running")
+            return qsTr("Running")
+        if (state === "starting")
+            return qsTr("Starting")
+        if (state === "absent")
+            return qsTr("Device off (receiver connected)")
+        if (state === "failed")
+            return qsTr("Failed")
+        return state || ""
+    }
     property bool conflictsDismissed: false
     property bool helpVisible: false
     Binding {
@@ -373,6 +385,9 @@ ApplicationWindow {
                                 id: deviceFrame
                                 required property int index
                                 property var modelData: daemonClient.devices[index]
+                                readonly property bool absent: modelData ? modelData.state === "absent" : false
+                                objectName: "deviceCard-" + deviceFrame.modelData.id
+                                opacity: absent ? 0.55 : 1.0
                                 Layout.fillWidth: true
                                 Layout.maximumWidth: 420
                                 Layout.alignment: Qt.AlignTop
@@ -381,8 +396,7 @@ ApplicationWindow {
                                     Label {
                                         objectName: "deviceName-" + deviceFrame.modelData.id
                                         text: qsTr("%1 · %2 · %3 LEDs").arg(win.dynamicText(modelData.name))
-                                            .arg(modelData.state === "running" ? qsTr("Running")
-                                                : modelData.state === "starting" ? qsTr("Starting") : qsTr("Failed"))
+                                            .arg(win.deviceStateText(modelData.state))
                                             .arg(modelData.leds.length)
                                         font.bold: true
                                         Layout.fillWidth: true
@@ -397,6 +411,8 @@ ApplicationWindow {
                                         wrapMode: Text.Wrap
                                     }
                                     ColumnLayout {
+                                        objectName: "deviceParameters-" + deviceFrame.modelData.id
+                                        enabled: !deviceFrame.absent
                                         Repeater {
                                             model: deviceFrame.modelData.parameters.length
                                             ParameterControl {
@@ -452,6 +468,7 @@ ApplicationWindow {
                     }
                 }
                 Label {
+                    objectName: "daemonError"
                     visible: daemonClient.error.length > 0
                     text: win.errorText(daemonClient.error)
                     color: "#ff9999"

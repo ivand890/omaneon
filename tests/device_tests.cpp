@@ -74,6 +74,17 @@ QJsonObject device(const DeviceManager &manager, const QString &id = "virtual:0"
     return {};
 }
 
+QList<QByteArray> writes(const VirtualEnumerator &enumerator)
+{
+    QList<QByteArray> bytes;
+    for (const auto &packet : enumerator.packets("virtual:0")) {
+        if (packet.kind == VirtualTransport::Packet::Write) {
+            bytes.append(packet.bytes);
+        }
+    }
+    return bytes;
+}
+
 QJsonObject request(QLocalSocket &socket, const QString &method, const QJsonValue &params = QJsonObject{})
 {
     socket.write(QJsonDocument(QJsonObject{{"id", 42}, {"method", method}, {"params", params}})
@@ -270,6 +281,267 @@ export function Validate(e) {
         QCOMPARE(enumerator.packets("virtual:0").last().bytes, QByteArray::fromHex("040506"));
         QCOMPARE(manager.renderedFrames("virtual:0"), quint64(2));
         QCOMPARE(device(manager).value("state").toString(), QString("running"));
+    }
+
+    void absentPollCadence_data()
+    {
+        QTest::addColumn<int>("interval");
+        QTest::addColumn<bool>("suspending");
+        QTest::newRow("exported-interval") << 250 << false;
+        QTest::newRow("default-interval") << 1000 << true;
+    }
+
+    void absentPollCadence()
+    {
+        QFETCH(int, interval);
+        QFETCH(bool, suspending);
+        QTemporaryDir dir;
+        const QString refresh = interval == 1000 ? QString()
+            : QString("export function RefreshInterval() { return %1; }").arg(interval);
+        // Measure inside the plugin so delivery of the snapshot and scheduling of
+        // the test thread do not affect the lower bound for the next call.
+        QVERIFY(writePlugin(dir.path(), "let completedAt;\n" + plugin(QString(R"JS(
+            if (Date.now() - completedAt < %1) throw new Error('Poll arrived early');
+            device.pause(150);
+            device.write(device.colors(), 3);
+            device.setAbsent(true);
+            completedAt = Date.now();
+        )JS").arg(interval - 40), "virtual", refresh,
+            "device.setAbsent(true); completedAt = Date.now();",
+            "device.write([0xfe, arguments[0] ? 1 : 0], 2);")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("absent"));
+        QSignalSpy changes(&manager, &DeviceManager::changed);
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3)});
+        QTRY_VERIFY_WITH_TIMEOUT(enumerator.packets("virtual:0").size() >= 2, 2 * interval + 1500);
+        QCOMPARE(device(manager).value("state").toString(), QString("absent"));
+        QCOMPARE(device(manager).value("error").toString(), QString());
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(0));
+        QCOMPARE(changes.size(), 0);
+
+        if (suspending) {
+            manager.suspend();
+            QTRY_COMPARE(suspended.size(), 1);
+        }
+        manager.shutdown();
+        const auto packets = enumerator.packets("virtual:0");
+        for (qsizetype i = 0; i < packets.size() - 1; ++i) {
+            QCOMPARE(packets[i].bytes, QByteArray(3, '\0'));
+        }
+        QCOMPARE(packets.last().bytes, QByteArray::fromHex(suspending ? "fe01" : "fe00"));
+    }
+
+    void absentDeviceCycle()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), "let present = false; let polls = 0;\n" + plugin(R"JS(
+            device.write([present ? 0xa5 : 0xb0].concat(device.colors()), 4);
+            if (present) {
+                device.pause(400);
+                present = false;
+                device.setAbsent(true);
+            } else if (++polls % 3 === 0) {
+                present = true;
+                device.setAbsent(false);
+            }
+        )JS", "virtual", R"JS(
+            export function RefreshInterval() { return 200; }
+            export function ControllableParameters() {
+                return [{property: 'enabled', label: 'Enabled', type: 'boolean', default: true}];
+            }
+        )JS", "device.setAbsent(true);")));
+        VirtualEnumerator enumerator(1);
+        QString code;
+        QString message;
+        DeviceManager manager(&enumerator, {dir.path()});
+        const auto state = [&] { return device(manager).value("state").toString(); };
+        const auto packets = [&] { return enumerator.packets("virtual:0"); };
+        const auto setOffProperty = [&] {
+            manager.setProperty("virtual:0", "enabled", false, [&](const QString &c, const QString &m) {
+                code = c;
+                message = m;
+            });
+        };
+        manager.start();
+        QTRY_COMPARE(state(), QString("absent"));
+        QCOMPARE(manager.devices().size(), 1);
+        QCOMPARE(device(manager).value("error").toString(), QString());
+        setOffProperty();
+        QCOMPARE(code, QString("device_unavailable"));
+        QCOMPARE(message, DeviceManager::tr("Device is off."));
+        manager.setFrame("virtual:0", {qRgb(7, 8, 9)});
+
+        QTRY_COMPARE(state(), QString("running"));
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(0));
+        QCOMPARE(packets().size(), 3);
+        for (const auto &packet : packets()) {
+            QCOMPARE(packet.bytes, QByteArray::fromHex("b0000000"));
+        }
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3)});
+        QTRY_COMPARE(packets().size(), 4);
+        // This frame and parameter can be queued while the last present Render is in flight.
+        manager.setFrame("virtual:0", {qRgb(4, 5, 6)});
+        code.clear();
+        setOffProperty();
+        QTRY_COMPARE(state(), QString("absent"));
+        QCOMPARE(device(manager).value("error").toString(), QString());
+        QTRY_COMPARE(code, QString("device_unavailable"));
+        QCOMPARE(message, DeviceManager::tr("Device is off."));
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(0));
+        manager.setFrame("virtual:0", {qRgb(10, 11, 12)});
+
+        QTRY_COMPARE(state(), QString("running"));
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+        QTest::qWait(450);
+        const auto rendered = packets();
+        QCOMPARE(rendered.size(), 7);
+        QCOMPARE(rendered[3].bytes, QByteArray::fromHex("a5010203"));
+        for (qsizetype i = 4; i < rendered.size(); ++i) {
+            QCOMPARE(rendered[i].bytes, QByteArray::fromHex("b0010203"));
+        }
+        QCOMPARE(device(manager).value("parameters").toArray().first().toObject().value("value"), QJsonValue(true));
+    }
+
+    void failedStateWinsOverAbsent_data()
+    {
+        QTest::addColumn<bool>("failInInitialize");
+        QTest::newRow("initialize") << true;
+        QTest::newRow("poll") << false;
+    }
+
+    void failedStateWinsOverAbsent()
+    {
+        QFETCH(bool, failInInitialize);
+        QTemporaryDir dir;
+        const QString failure = "throw new Error('lifecycle failed');";
+        const QString initialize = "device.setAbsent(true);" + (failInInitialize ? failure : QString());
+        QVERIFY(writePlugin(dir.path(), plugin(failInInitialize ? QString() : failure, "virtual",
+            "export function RefreshInterval() { return 250; }", initialize)));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("failed"));
+        QVERIFY(device(manager).value("error").toString().contains("lifecycle failed"));
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(0));
+    }
+
+    void absentPollsFollowLayoutChanges()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), "let calls = 0;\n" + plugin(R"JS(
+            const colors = device.colors();
+            switch (++calls) {
+            case 1:
+                device.setAbsent(true);
+                break;
+            case 2:
+                device.setLeds(['A', 'B', 'C'], [[0, 0], [1, 0], [2, 0]]);
+                break;
+            case 3:
+                device.setLeds(['New'], [[2, 0]]);
+                break;
+            }
+            if (device.read(1, 0)[0] === 1) {
+                device.setAbsent(false);
+            }
+            device.write(colors, colors.length);
+        )JS", "virtual", "export function RefreshInterval() { return 150; }", R"JS(
+            device.setSize([3, 1]);
+            device.setLeds(['A', 'B'], [[0, 0], [1, 0]]);
+        )JS")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        const auto originalLeds = device(manager).value("leds").toArray();
+        QCOMPARE(originalLeds.size(), 2);
+        manager.setFrame("virtual:0", {qRgb(1, 2, 3), qRgb(4, 5, 6)});
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("absent"));
+        QTRY_VERIFY(writes(enumerator).size() >= 4);
+        const auto written = writes(enumerator);
+        QCOMPARE(written[0], QByteArray::fromHex("010203040506"));
+        QCOMPARE(written[1], QByteArray::fromHex("010203040506"));
+        QCOMPARE(written[2], QByteArray::fromHex("010203040506000000"));
+        QCOMPARE(written[3], QByteArray::fromHex("010203"));
+        QCOMPARE(device(manager).value("state").toString(), QString("absent"));
+        QCOMPARE(device(manager).value("leds").toArray(), originalLeds);
+
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("01")));
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        const QJsonArray expectedLeds{QJsonObject{{"name", "New"}, {"x", 2}, {"y", 0}}};
+        QCOMPARE(device(manager).value("leds").toArray(), expectedLeds);
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+    }
+
+    void refreshResumesAfterRecoveryAndCanReportAbsent()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), "let present = false;\n" + plugin(R"JS(
+            const reply = device.read(1, 0)[0];
+            const marker = !present ? 0xb0 : reply === 0 ? 0xc0 : 0xa5;
+            if (reply !== undefined) {
+                present = reply === 1;
+                device.setAbsent(!present);
+            }
+            device.write([marker].concat(device.colors()), 4);
+        )JS", "virtual", "export function RefreshInterval() { return 150; }", "device.setAbsent(true);")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        const auto state = [&] { return device(manager).value("state").toString(); };
+        QTRY_COMPARE(state(), QString("absent"));
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("01")));
+        QTRY_COMPARE(state(), QString("running"));
+
+        QTest::qWait(350);
+        for (const auto &packet : writes(enumerator)) {
+            QCOMPARE(packet, QByteArray::fromHex("b0000000"));
+        }
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(0));
+
+        manager.setFrame("virtual:0", {qRgb(4, 5, 6)});
+        const auto frame = QByteArray::fromHex("a5040506");
+        QTRY_VERIFY(writes(enumerator).count(frame) >= 3);
+        QCOMPARE(manager.renderedFrames("virtual:0"), quint64(1));
+        QCOMPARE(state(), QString("running"));
+
+        // Only a worker refresh can consume this reply because no more frames are submitted.
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("00")));
+        QTRY_COMPARE(state(), QString("absent"));
+        QTRY_VERIFY(writes(enumerator).count(QByteArray::fromHex("b0040506")) >= 2);
+        QCOMPARE(writes(enumerator).count(QByteArray::fromHex("c0040506")), 1);
+        QCOMPARE(device(manager).value("error").toString(), QString());
+    }
+
+    void suspendInterruptsAbsentPollWait()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), plugin("device.write([0xb0], 1);", "virtual",
+            "export function RefreshInterval() { return 5000; }", "device.setAbsent(true);",
+            "device.write([0xfe, arguments[0] ? 1 : 0], 2);")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("absent"));
+        QTRY_VERIFY_WITH_TIMEOUT(writes(enumerator).contains(QByteArray::fromHex("b0")), 10000);
+
+        QElapsedTimer elapsed;
+        elapsed.start();
+        manager.suspend();
+        QTRY_COMPARE_WITH_TIMEOUT(suspended.size(), 1, 8000);
+        const auto elapsedMs = elapsed.elapsed();
+        QVERIFY2(elapsedMs < 1000, qPrintable(QString("Suspend took %1 ms").arg(elapsedMs)));
+
+        const auto stopped = writes(enumerator);
+        const auto shutdown = QByteArray::fromHex("fe01");
+        QCOMPARE(stopped.last(), shutdown);
+        QCOMPARE(stopped.count(shutdown), 1);
+        manager.shutdown();
+        QCOMPARE(writes(enumerator), stopped);
     }
 
     void refreshDoesNotDuplicateMailboxFrames()
@@ -688,6 +960,160 @@ export function Validate(e) {
                                     {"property", "x"}, {"value", 1}});
         QCOMPARE(reply.value("error").toObject().value("code").toString(), QString("device_unavailable"));
         QCOMPARE(request(socket, "status").value("result").toObject().value("devices").toInt(), 1);
+    }
+
+    void daemonSettlesAfterAbsentDeviceReturns()
+    {
+        QTemporaryDir dir;
+        qputenv("OMANEON_CONFIG_DIR", dir.path().toUtf8());
+        QFile config(dir.filePath("config.json"));
+        QVERIFY(config.open(QIODevice::WriteOnly));
+        const QByteArray fps = R"({"fps":60})";
+        QCOMPARE(config.write(fps), fps.size());
+        config.close();
+
+        QVERIFY(writePlugin(dir.path(), "let present = false;\n" + plugin(R"JS(
+            const colors = device.colors();
+            const marker = present ? 0xa5 : 0xb0;
+            if (!present) {
+                present = device.read(1, 0)[0] === 1;
+                if (!present) {
+                    device.name = 'Recovered strip';
+                }
+                device.setAbsent(!present);
+            } else if (colors[0] === 0x65) {
+                present = false;
+                device.setAbsent(true);
+            }
+            device.write([marker].concat(colors), 4);
+        )JS", "virtual", "export function RefreshInterval() { return 150; }", "device.setAbsent(true);")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(dir.filePath("daemon.sock"), &enumerator, {dir.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(dir.filePath("daemon.sock"));
+        QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
+        const auto list = [&] { return request(socket, "devices.list").value("result").toArray(); };
+        const auto status = [&] { return request(socket, "status").value("result").toObject(); };
+        QJsonArray devices;
+        QTRY_VERIFY((devices = list()).size() == 1 && devices.first().toObject().value("state") == "absent");
+        QCOMPARE(devices.first().toObject().value("id").toString(), QString("virtual:0"));
+        QCOMPARE(devices.first().toObject().value("error").toString(), QString());
+        QVERIFY(request(socket, "output.set", QJsonObject{{"gamma", 1}}).contains("result"));
+        QVERIFY(request(socket, "color.set", QJsonObject{{"color", "#123456"}}).contains("result"));
+
+        QTRY_VERIFY_WITH_TIMEOUT(status().value("idle").toBool(), 15000);
+        const auto before = writes(enumerator).size();
+        QTRY_VERIFY(writes(enumerator).size() > before);
+        QVERIFY(status().value("idle").toBool());
+        const auto absent = list().at(0).toObject();
+        QCOMPARE(absent.value("state").toString(), QString("absent"));
+        QCOMPARE(absent.value("name").toString(), QString("Test strip"));
+
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("01")));
+        QTRY_COMPARE(list().at(0).toObject().value("state").toString(), QString("running"));
+        QCOMPARE(list().at(0).toObject().value("name").toString(), QString("Recovered strip"));
+        QTRY_VERIFY_WITH_TIMEOUT(status().value("idle").toBool(), 15000);
+        int frames = 0;
+        for (const auto &packet : writes(enumerator)) {
+            if (packet.startsWith(char(0xb0))) {
+                QCOMPARE(packet, QByteArray::fromHex("b0000000"));
+            } else {
+                QCOMPARE(packet, QByteArray::fromHex("a5123456"));
+                ++frames;
+            }
+        }
+        QVERIFY2(frames >= 100, qPrintable(QString("Only %1 completed frames after recovery").arg(frames)));
+
+        QVERIFY(request(socket, "color.set", QJsonObject{{"color", "#654321"}}).contains("result"));
+        QTRY_COMPARE(list().first().toObject().value("state").toString(), QString("absent"));
+        QCOMPARE(list().first().toObject().value("error").toString(), QString());
+    }
+
+    void daemonStatusDeviceStatesAbsentCycle()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), "let present = false;\n" + plugin(R"JS(
+            const reply = device.read(1, 0);
+            if (reply.length > 0) {
+                if (reply[0] === 1) {
+                    present = true;
+                    device.setAbsent(false);
+                } else if (reply[0] === 2) {
+                    present = false;
+                    device.setAbsent(true);
+                }
+            }
+            if (present) {
+                device.write([0xa5].concat(device.colors()), 4);
+            }
+        )JS", "virtual", "export function RefreshInterval() { return 100; }", "device.setAbsent(true);")));
+        VirtualEnumerator enumerator(0);
+        Daemon daemon(dir.filePath("daemon.sock"), &enumerator, {dir.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(dir.filePath("daemon.sock"));
+        QTRY_COMPARE_WITH_TIMEOUT(socket.state(), QLocalSocket::ConnectedState, 10000);
+
+        const auto list = [&] { return request(socket, "devices.list").value("result").toArray(); };
+        const auto status = [&] { return request(socket, "status").value("result").toObject(); };
+
+        // Zero devices: empty deviceStates and "Devices: none".
+        const auto emptyStatus = status();
+        QCOMPARE(emptyStatus.value("devices").toInt(), 0);
+        QCOMPARE(emptyStatus.value("deviceStates").toObject(), QJsonObject{});
+        QVERIFY(Cli::humanStatus(emptyStatus).contains("\nDevices: none\n"));
+
+        const auto endpoints = VirtualEnumerator(2).endpoints();
+        enumerator.addEndpoint(endpoints[0]);
+
+        // Initial absent state.
+        QTRY_COMPARE_WITH_TIMEOUT(status().value("deviceStates").toObject(),
+                                  (QJsonObject{{"absent", 1}}), 10000);
+        auto current = status();
+        QCOMPARE(current.value("devices").toInt(), 1);
+        QCOMPARE(current.value("deviceStates").toObject(), (QJsonObject{{"absent", 1}}));
+        QVERIFY(Cli::humanStatus(current).contains("\nDevices: 1 device off (receiver connected)\n"));
+        const auto absentDevices = list();
+        QCOMPARE(absentDevices.size(), 1);
+        QCOMPARE(absentDevices.first().toObject().value("state").toString(), QString("absent"));
+        QCOMPARE(absentDevices.first().toObject().value("error").toString(), QString());
+        const auto absentHuman = Cli::humanDevices(absentDevices);
+        QVERIFY(absentHuman.contains("virtual:0\tTest strip\tdevice off (receiver connected)\t1\t\n"));
+        QVERIFY(!absentHuman.contains("\trunning\t"));
+        QVERIFY(!absentHuman.contains("\tfailed\t"));
+
+        // Absent -> present.
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("01")));
+        QTRY_COMPARE_WITH_TIMEOUT(status().value("deviceStates").toObject(),
+                                  (QJsonObject{{"running", 1}}), 10000);
+        current = status();
+        QCOMPARE(current.value("devices").toInt(), 1);
+        QVERIFY(Cli::humanStatus(current).contains("\nDevices: 1 running\n"));
+        QVERIFY(Cli::humanDevices(list()).contains("virtual:0\tTest strip\trunning\t1\t\n"));
+
+        // Mixed running + absent when a second absent device connects.
+        enumerator.addEndpoint(endpoints[1]);
+        QTRY_COMPARE_WITH_TIMEOUT(status().value("deviceStates").toObject(),
+                                  (QJsonObject{{"absent", 1}, {"running", 1}}), 10000);
+        current = status();
+        QCOMPARE(current.value("devices").toInt(), 2);
+        QVERIFY(Cli::humanStatus(current).contains(
+            "\nDevices: 1 running, 1 device off (receiver connected)\n"));
+
+        // Present -> absent.
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("02")));
+        QTRY_COMPARE_WITH_TIMEOUT(status().value("deviceStates").toObject(),
+                                  (QJsonObject{{"absent", 2}}), 10000);
+        current = status();
+        QCOMPARE(current.value("devices").toInt(), 2);
+        QVERIFY(Cli::humanStatus(current).contains("\nDevices: 2 device off (receiver connected)\n"));
+        for (const auto &entry : list()) {
+            QCOMPARE(entry.toObject().value("state").toString(), QString("absent"));
+            QCOMPARE(entry.toObject().value("error").toString(), QString());
+        }
     }
 
     void disconnectedPropertyReplyIsSafe()

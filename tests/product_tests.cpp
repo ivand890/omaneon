@@ -1490,6 +1490,282 @@ private slots:
         }
         QVERIFY(warnings.isEmpty());
     }
+
+    void windowAbsentDevice()
+    {
+        QTemporaryDir runtime("/tmp/oma.XXXXXX");
+        QTemporaryDir plugins;
+        write(plugins.filePath("absent.js"), R"JS(
+// Source: original test protocol for Omaneon; no external protocol.
+export function Name() { return "Omaneon Virtual Strip"; }
+export function Publisher() { return "Omaneon"; }
+export function Type() { return "virtual"; }
+export function Size() { return [4, 1]; }
+export function LedNames() { return ["LED 1", "LED 2", "LED 3", "LED 4"]; }
+export function LedPositions() { return [[0, 0], [1, 0], [2, 0], [3, 0]]; }
+export function RefreshInterval() { return 100; }
+export function ControllableParameters() {
+    return [
+        {property: "ledCount", label: "LED count", type: "number", default: 4, min: 1, max: 16, step: 1},
+        {property: "enabled", label: "Enabled", type: "boolean", default: true},
+        {property: "accent", label: "Accent", type: "color", default: '#ff4040'},
+        {property: "mode", label: "Mode", type: "combobox", default: "Direct", values: ["Direct", "Hardware"]}
+    ];
+}
+let present = false;
+export function Initialize() {
+    device.setAbsent(true);
+}
+export function Render() {
+    const reply = device.read(1, 0);
+    if (reply.length > 0) {
+        if (reply[0] === 1) {
+            present = true;
+            device.setAbsent(false);
+        } else if (reply[0] === 2) {
+            present = false;
+            device.setAbsent(true);
+        }
+    }
+    if (present) {
+        const rgb = device.colors();
+        device.write([0xa5].concat(rgb), rgb.length + 1);
+    }
+}
+export function Shutdown() {}
+)JS");
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+        Translator translator(runtime.filePath("language"), runtime.path());
+        qApp->installTranslator(&translator);
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(100);
+        QQmlApplicationEngine engine;
+        connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QList<QQmlError> warnings;
+        connect(&engine, &QQmlEngine::warnings, this,
+                [&](const QList<QQmlError> &errors) { warnings.append(errors); });
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QTRY_VERIFY_WITH_TIMEOUT(client.devices().size() == 1
+            && client.devices().first().toMap().value("state") == "absent", 10000);
+
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = findItem(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+
+        auto *card = findItem(window->contentItem(), "deviceCard-virtual:0");
+        auto *name = findItem(window->contentItem(), "deviceName-virtual:0");
+        auto *deviceError = findItem(window->contentItem(), "deviceError-virtual:0");
+        auto *parameters = findItem(window->contentItem(), "deviceParameters-virtual:0");
+        auto *ledLabel = findItem(window->contentItem(), "parameterLabel-virtual:0-ledCount");
+        QVERIFY(card);
+        QVERIFY(name);
+        QVERIFY(deviceError);
+        QVERIFY(parameters);
+        QVERIFY(ledLabel);
+
+        // Absent state: explicit label, greyed out, controls disabled, error hidden.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            name->property("text").toString().contains("Device off (receiver connected)"), 10000);
+        QVERIFY(!name->property("text").toString().contains("Running"));
+        QVERIFY(!name->property("text").toString().contains("Failed"));
+        QVERIFY(!deviceError->isVisible());
+        QVERIFY(qFuzzyCompare(card->opacity(), 0.55));
+        QVERIFY(!parameters->isEnabled());
+        QVERIFY(!ledLabel->isEnabled());
+
+        // Live translation of the absent state label.
+        write(runtime.filePath("fr.json"), R"JSON({
+            "Device off (receiver connected)": "Appareil eteint (recepteur connecte)"
+        })JSON");
+        write(runtime.filePath("language"), "fr\n");
+        QTRY_COMPARE_WITH_TIMEOUT(translator.language(), QString("fr"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            name->property("text").toString().contains("Appareil eteint (recepteur connecte)"), 10000);
+        write(runtime.filePath("language"), "en\n");
+        QTRY_COMPARE_WITH_TIMEOUT(translator.language(), QString("en"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            name->property("text").toString().contains("Device off (receiver connected)"), 10000);
+
+        // Absent -> present: normal label, full opacity, controls re-enabled.
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("01")));
+        QTRY_VERIFY_WITH_TIMEOUT(name->property("text").toString().contains("Running"), 10000);
+        QVERIFY(!name->property("text").toString().contains("Device off"));
+        QVERIFY(!name->property("text").toString().contains("Failed"));
+        QVERIFY(!deviceError->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(qFuzzyCompare(card->opacity(), 1.0), 10000);
+        QVERIFY(parameters->isEnabled());
+        QVERIFY(ledLabel->isEnabled());
+
+        // Present -> absent with color picker open and an uncommitted valid hex edit:
+        // closing the picker on disable must discard the pending edit instead of submitting it.
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        auto deviceParam = [&](const QString &property) -> QJsonValue {
+            const auto devices = call(socket, "devices.list").value("result").toArray();
+            for (const auto &entry : devices) {
+                const auto dev = entry.toObject();
+                if (dev.value("id").toString() == "virtual:0") {
+                    return parameter(dev, property);
+                }
+            }
+            return {};
+        };
+        QCOMPARE(deviceParam("accent").toString(), QString("#ff4040"));
+        QCOMPARE(deviceParam("mode").toString(), QString("Direct"));
+
+        window->setHeight(1500);
+        QTest::qWait(150);
+        auto *daemonError = findItem(window->contentItem(), "daemonError");
+        auto *colorControl = findItem(window->contentItem(), "parameterControl-virtual:0-accent");
+        auto *colorButton = findItem(window->contentItem(), "parameterColor-virtual:0-accent");
+        auto *picker = colorControl ? colorControl->findChild<QObject *>("parameterPicker-virtual:0-accent") : nullptr;
+        auto *pickerContent = picker ? picker->property("contentItem").value<QQuickItem *>() : nullptr;
+        auto *hexField = pickerContent ? findItem(pickerContent, "parameterHex-virtual:0-accent") : nullptr;
+        auto *comboControl = findItem(window->contentItem(), "parameterControl-virtual:0-mode");
+        auto *comboBox = findItem(window->contentItem(), "parameterCombo-virtual:0-mode");
+        auto *comboPopup = comboBox ? comboBox->property("popup").value<QObject *>() : nullptr;
+        QVERIFY(daemonError);
+        QVERIFY(colorControl);
+        QVERIFY(colorButton);
+        QVERIFY(picker);
+        QVERIFY(hexField);
+        QVERIFY(comboControl);
+        QVERIFY(comboBox);
+        QVERIFY(comboPopup);
+
+        const auto colorPoint = colorButton->mapToScene(QPointF(colorButton->width() / 2, colorButton->height() / 2));
+        QVERIFY(colorPoint.y() > 0 && colorPoint.y() < window->height());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, colorPoint.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(picker->property("opened").toBool(), 10000);
+        hexField->forceActiveFocus();
+        QTRY_VERIFY_WITH_TIMEOUT(hexField->hasActiveFocus(), 10000);
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto ch : QByteArray("#00ff00")) {
+            QTest::keyClick(window, ch);
+        }
+        QCOMPARE(hexField->property("text").toString(), QString("#00ff00"));
+        QVERIFY(hexField->property("dirty").toBool());
+        QVERIFY(hexField->property("acceptableInput").toBool());
+
+        // Present -> absent: greyed out, picker closed, pending hex discarded, no daemon error.
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("02")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            name->property("text").toString().contains("Device off (receiver connected)"), 10000);
+        QVERIFY(!name->property("text").toString().contains("Running"));
+        QVERIFY(!name->property("text").toString().contains("Failed"));
+        QVERIFY(!deviceError->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(qFuzzyCompare(card->opacity(), 0.55), 10000);
+        QVERIFY(!parameters->isEnabled());
+        QVERIFY(!ledLabel->isEnabled());
+        QTRY_VERIFY_WITH_TIMEOUT(!picker->property("opened").toBool(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!picker->property("visible").toBool(), 10000);
+        QCOMPARE(hexField->property("text").toString(), QString("#ff4040"));
+        QVERIFY(!hexField->property("dirty").toBool());
+        // Direct apply() while disabled must also be ignored.
+        QVERIFY(QMetaObject::invokeMethod(colorControl, "apply", Q_ARG(QVariant, QString("#00ff00"))));
+        // Wait past DaemonClient's 60 ms edit debounce to be sure no request reached the daemon.
+        QTest::qWait(250);
+        QVERIFY2(client.error().isEmpty(), qPrintable(client.error()));
+        QVERIFY(!daemonError->isVisible());
+        QVERIFY(daemonError->property("text").toString().isEmpty());
+
+        // Absent -> present: picker stays closed and nothing is submitted on return.
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("01")));
+        QTRY_VERIFY_WITH_TIMEOUT(name->property("text").toString().contains("Running"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(parameters->isEnabled(), 10000);
+        QTest::qWait(250);
+        QVERIFY(!picker->property("opened").toBool());
+        QVERIFY(!picker->property("visible").toBool());
+        QVERIFY2(client.error().isEmpty(), qPrintable(client.error()));
+        QVERIFY(!daemonError->isVisible());
+        QCOMPARE(deviceParam("accent").toString(), QString("#ff4040"));
+        QCOMPARE(hexField->property("text").toString(), QString("#ff4040"));
+
+        // Present -> absent with combo box popup open: popup must close and submit nothing.
+        const auto comboPoint = comboBox->mapToScene(QPointF(comboBox->width() / 2, comboBox->height() / 2));
+        QVERIFY(comboPoint.y() > 0 && comboPoint.y() < window->height());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, comboPoint.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(comboPopup->property("opened").toBool(), 10000);
+        QVERIFY(comboPopup->property("visible").toBool());
+
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("02")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            name->property("text").toString().contains("Device off (receiver connected)"), 10000);
+        QVERIFY(!parameters->isEnabled());
+        QTRY_VERIFY_WITH_TIMEOUT(!comboPopup->property("opened").toBool(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!comboPopup->property("visible").toBool(), 10000);
+        // Guarded apply() must ignore late activations while disabled.
+        QVERIFY(QMetaObject::invokeMethod(comboControl, "apply", Q_ARG(QVariant, QString("Hardware"))));
+        QVERIFY(QMetaObject::invokeMethod(comboBox, "activated", Q_ARG(int, 1)));
+        QTest::qWait(250);
+        QVERIFY2(client.error().isEmpty(), qPrintable(client.error()));
+        QVERIFY(!daemonError->isVisible());
+        QVERIFY(daemonError->property("text").toString().isEmpty());
+        QVERIFY(!deviceError->isVisible());
+
+        // Absent -> present: combo popup stays closed and parameter values remain unchanged.
+        QVERIFY(enumerator.queueReadReply("virtual:0", QByteArray::fromHex("01")));
+        QTRY_VERIFY_WITH_TIMEOUT(name->property("text").toString().contains("Running"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(parameters->isEnabled(), 10000);
+        QTest::qWait(250);
+        QVERIFY(!comboPopup->property("opened").toBool());
+        QVERIFY(!comboPopup->property("visible").toBool());
+        QVERIFY2(client.error().isEmpty(), qPrintable(client.error()));
+        QVERIFY(!daemonError->isVisible());
+        QCOMPARE(deviceParam("mode").toString(), QString("Direct"));
+        QCOMPARE(deviceParam("accent").toString(), QString("#ff4040"));
+        QCOMPARE(comboBox->property("currentIndex").toInt(), 0);
+
+        // Controls still submit edits normally while the device is present.
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, colorPoint.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(picker->property("opened").toBool(), 10000);
+        hexField->forceActiveFocus();
+        QTRY_VERIFY_WITH_TIMEOUT(hexField->hasActiveFocus(), 10000);
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        for (const auto ch : QByteArray("#112233")) {
+            QTest::keyClick(window, ch);
+        }
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(deviceParam("accent").toString(), QString("#112233"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!picker->property("opened").toBool(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!picker->property("visible").toBool(), 10000);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, comboPoint.toPoint());
+        QTRY_VERIFY_WITH_TIMEOUT(comboPopup->property("opened").toBool(), 10000);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE_WITH_TIMEOUT(deviceParam("mode").toString(), QString("Hardware"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!comboPopup->property("opened").toBool(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!comboPopup->property("visible").toBool(), 10000);
+        QVERIFY2(client.error().isEmpty(), qPrintable(client.error()));
+        QVERIFY(!daemonError->isVisible());
+
+        qApp->removeTranslator(&translator);
+        for (const auto &warning : warnings) {
+            qDebug().noquote() << warning.toString();
+        }
+        QVERIFY(warnings.isEmpty());
+    }
 };
 
 int runI18nTests(int argc, char **argv);

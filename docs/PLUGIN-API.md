@@ -22,10 +22,10 @@ parameter globals before initialization.
 | `LedNames()` | Array of nonempty strings, at most 65536 entries; may be empty. |
 | `LedPositions()` | Array of `[x, y]` integer cells inside Size, matching LedNames length. |
 | `ControllableParameters()` | Optional array of parameter specs, at most 256; absent means `[]`. |
-| `RefreshInterval()` | Optional integer milliseconds, 100–60000 inclusive; absent means no worker refresh. Read once at load time, including probes; a wrong type, out-of-range value or exception fails loading. |
+| `RefreshInterval()` | Optional integer milliseconds, 100–60000 inclusive, for running refreshes and absent polls. Read once at load time, including probes. A wrong type, out-of-range value or exception fails loading. |
 | `Validate(endpoint)` | Optional, hid only: boolean indicating whether to open this endpoint. |
 | `Initialize()` | Required; called once before rendering. |
-| `Render()` | Required; called once per delivered frame, plus requested worker refreshes. |
+| `Render()` | Required. Called once per delivered frame, plus worker refreshes and absent polls. |
 | `Shutdown(systemSuspending)` | Required; called once after successful initialization, with a boolean (SMBus cleanup exception below). |
 
 Repeated LED positions and names are allowed. `device.color` returns the first
@@ -81,6 +81,7 @@ closure; only the following members are exposed.
 | `colors()` | Plain flat array `[r,g,b,...]` in LedNames order. |
 | `setLeds(names, positions)` | Replace LED names and positions together, using the metadata rules. |
 | `setSize([width, height])` | Replace grid size; every existing LED must still fit. |
+| `setAbsent(absent)` | Report whether the device is temporarily absent. Accepts only `true` or `false` and can be called only during Initialize or Render, including refreshes and polls. |
 | `pause(ms)` | Block for an integer duration, 0–1000 ms, interruptible by the watchdog. |
 | `log(message)` | Emit a host message signal. |
 | `name` | Settable display-name string, initially Name(). |
@@ -154,7 +155,33 @@ count change requires a matching new frame before refreshing can continue.
 Refresh calls do not count toward the 100-call settle run: an old-color repeat
 must not advance settling for newly submitted colors. These calls never render
 or sample the canvas, wake the daemon, change `status.idle`, or alter its 60-second
-refresh cadence. Without the export, Render cadence is unchanged.
+refresh cadence. For a running device without the export, Render follows the
+daemon's frame loop alone.
+
+A plugin can call `device.setAbsent(true)` when its endpoint remains connected
+and the device is temporarily off, such as a headset behind a wireless receiver.
+The host keeps the device listed with state `absent` and an empty error. Calling
+`device.setAbsent(false)` returns it to `running`. Changes take effect when
+Initialize or Render returns successfully. Repeating the same value has no
+effect. Calls during module evaluation, metadata, Validate, probes or Shutdown,
+and calls with nonboolean arguments, throw JavaScript Errors. Lifecycle failures
+take precedence and publish `failed`.
+
+While absent, the worker discards pending and newly submitted frames. Parameter
+updates return `device_unavailable`. The worker polls through Render at
+`RefreshInterval()` or, without the export, every 1000 ms. The interval starts
+at completion of the Initialize or Render call that reported absence and starts
+again after each poll completes. A poll uses the last delivered colors, trimmed
+or padded with black to the current LED count. It uses all black if no frame has
+been delivered. Polls have the usual Render budget and do not sample the canvas
+or count toward the settle run. When the device stays absent, polls leave the
+daemon idle if it was already idle.
+
+The plugin must identify the device again before writing to it when it returns.
+Reporting it present wakes the daemon for a fresh settle run, and regular
+worker refreshes resume after the next delivered frame. Stop and suspend
+interrupt the poll wait. A successfully initialized absent device still receives
+one `Shutdown(systemSuspending)` call, with the usual cleanup rules.
 
 After successful load, call initialize once, render repeatedly, then shutdown
 once. Shutdown is explicit, never invoked by the destructor. Failed HID/virtual hosts do not

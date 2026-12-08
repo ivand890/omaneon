@@ -20,6 +20,7 @@ public:
     struct Recording {
         QMutex mutex;
         QList<Packet> packets;
+        QQueue<QByteArray> replies;
     };
 
     explicit VirtualTransport(std::shared_ptr<Recording> recording = {}) : m_recording(recording) {}

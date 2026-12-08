@@ -53,10 +53,10 @@ than the frame rate drops mailbox frames, so
 submissions alone do not count), the daemon stops rendering, sampling and
 feeding devices, and `status.idle` becomes true. Anything that can change the
 output wakes it: an effect, color, theme, layout, output or device-parameter
-change, a device appearing or restarting, and resume from sleep. While idle it
-also wakes by itself every 60 seconds and runs another 100 frames, so each
-device gets its periodic full rewrite. Frames are never thinned out while the
-loop runs, because device plugins use Render calls as their clock (see
+change, a device appearing, returning from `absent` or restarting, and resume
+from sleep. While idle it also wakes by itself every 60 seconds and runs another
+100 frames, so each device gets its periodic full rewrite. The loop feeds every
+frame to the worker mailboxes because device plugins use Render calls as their clock (see
 [PLUGIN-API.md](PLUGIN-API.md)); 100 frames cover a plugin's 60-call keepalive
 plus its slowest rate-limit interval. Animated effects, and daemons with a
 FrameSource, never go idle.
@@ -72,11 +72,18 @@ Render with the last delivered colors. Pending mailbox frames take precedence
 and reset the deadline on completion, so active frame delivery adds no redundant
 calls. A changed LED count waits for a matching new frame. Refresh completions
 are excluded from `renderedFrames`: repeating an old frame must not advance the
-daemon's settle count for new colors. The deadline is stopped and destroyed on
-the worker before Shutdown, including suspend, and failed hosts never refresh.
+daemon's settle count for new colors. The worker stops refreshing before
+Shutdown, including suspend, and failed hosts never refresh.
 This does not render or sample the canvas: `status.idle` stays true and the
 daemon's 60-second refresh timer is unchanged. Plugins without the export keep
 the existing cadence.
+
+An `absent` device receives no sampled frames. Its worker uses the same deadline
+to poll through Render at `RefreshInterval()` or every 1000 ms by default, measured
+from the completion of Initialize or Render. Polls reuse the last delivered
+colors or start with black and contribute no `renderedFrames`. A poll wakes the
+daemon when it reports recovery or failure. A return to `running` starts a fresh
+settle run, and the worker waits for a new frame before arming regular refreshes.
 
 ## Screen input
 
@@ -175,27 +182,30 @@ endpoints without reloading plugins.
 
 DeviceManager lives on the daemon thread and publishes snapshots. Each matched
 endpoint has one worker QThread. That worker creates, uses and destroys its
-PluginHost, QJSEngine and transport. States are `starting`, `running`, `failed`;
-failed snapshots retain an error until unplug. IDs are `virtual:<index>` or
+PluginHost, QJSEngine and transport. States are `starting`, `running`, `absent`
+and `failed`. An absent device stays listed with an empty error. Failed
+snapshots retain an error until unplug. IDs are `virtual:<index>` or
 `hid:<four-digit-hex-vid>:<four-digit-hex-pid>:<USB-interface-topology>`.
 A device's display name, grid, LEDs and parameter values are published after
 initialization and whenever a lifecycle call or property update changes them.
+Updates made during absent polls are published when the device leaves `absent`.
 
 Each worker has a mutex-protected mailbox containing at most one pending compact
 frame. Submission replaces that frame without waiting for JavaScript. The worker
 releases the mutex before calling JavaScript or a transport. A frame overtaken
 by an LED-count change is discarded. Parameter requests are validated by the host
-on the worker and acknowledged asynchronously; at most 256 may wait per device.
+on the worker and acknowledged asynchronously. At most 256 may wait per device.
+Requests for an absent device return `device_unavailable`.
 Removal hides the device immediately and requests stop without joining on the
 main thread. Worker completion resolves unapplied parameter requests with an
 error. Replug starts a separate worker; late snapshots cannot modify it.
 
 On shutdown all workers are stopped together, discard pending frames and call
-Shutdown on their own threads if initialized and healthy (SMBus also attempts
-one cleanup after a failed Initialize, with I/O blocked). Workers are joined
-before the enumerator or manager is destroyed. Each host has a persistent native
-watchdog independent of its event loop; each JS call has a 1000 ms budget. Stops
-are checked between startup stages, so shutdown waits at most an active JS call
+Shutdown on their own threads if initialized and healthy, including absent
+devices. SMBus also attempts one cleanup after a failed Initialize, with I/O
+blocked. Workers are joined before the enumerator or manager is destroyed. Each
+host has a persistent native watchdog independent of its event loop. Each JS
+call has a 1000 ms budget. Stops are checked between startup stages, so shutdown waits at most an active JS call
 plus Shutdown, normally within two seconds. A three-second join bound detects a
 violation of the native transport contract as a fatal internal error. The watchdog
 cannot preempt blocked C++; future transports must bound every native operation.
@@ -376,7 +386,7 @@ Missing IDs and unparseable requests use a null response ID.
 | `output.get` / `output.set` | Global output values and partial device overrides (see Output correction) |
 | `theme.get` | `{mode, accent, background, foreground, palette: {red, yellow, orange, green, cyan, blue, magenta}}` |
 | `ping` | `{}` |
-| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"fps":30,"measuredFps":29.9,"idle":false,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
+| `status` | `{"version":"0.1.0","protocol":1,"pid":123,"uptimeSeconds":0,"devices":2,"deviceStates":{"running":1,"absent":1},"fps":30,"measuredFps":29.9,"idle":false,"effect":"solid","renderBackend":"software","renderMs":0.2}` |
 | `devices.list` | Array of compact device summaries (below) |
 | `devices.get` | One device snapshot with LEDs; requires `id` |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
@@ -397,12 +407,16 @@ A device snapshot is `{"id":"virtual:0","name":"Omaneon Virtual Strip",
 "parameters":[{"property":"ledCount","label":"LED count","type":"number",
 "default":4,"min":1,"max":16,"step":1,"value":4},…]}`. Parameter entries contain
 the plugin's validated spec plus the current `value`. Error text is empty for
-healthy devices. Status counts all visible devices, including failed/starting
-ones; `fps` is the configured frame-loop target. `measuredFps` counts completed
-frames over the last two seconds using a monotonic clock (or elapsed time since
-startup during the first two seconds). It decays to zero when rendering stops,
+healthy devices, including those in `absent` state. Status counts all visible
+devices in `devices`, including those starting, absent or failed, and breaks
+them down by state in `deviceStates` (mapping each state present to its count,
+e.g. `{"running": 2, "absent": 1}`). `fps` is the configured
+frame-loop target. `measuredFps` counts completed frames over the last two seconds
+using a monotonic clock (or elapsed time since startup during the first two seconds).
+It decays to zero when rendering stops,
 which is the normal state on a static effect: `idle` is then true.
-Worker-only device refreshes do not contribute to `measuredFps` or clear `idle`.
+Worker-only refreshes and polls contribute no `measuredFps`. `idle` can change
+when a worker reports a device state transition.
 
 `devices.list` returns compact device summaries: id, name, plugin, type, state,
 error, size, ledCount and parameters, without per-LED metadata. `devices.get {"id":"…"}`
@@ -430,7 +444,7 @@ Uptime is monotonic whole seconds since listening started.
 | `line_too_long` | Line exceeds 1 MiB; that client is closed after the error |
 | `invalid_params` | Params is not an object, required fields are missing/wrongly typed, or a parameter value is invalid |
 | `device_not_found` | No device with the supplied ID |
-| `device_unavailable` | Device is starting, failed, stopping, or its parameter queue is full |
+| `device_unavailable` | Device is starting, absent, failed, stopping, or its parameter queue is full |
 
 Other request errors keep the connection open. The shared async client has
 per-request timeouts and supports array results; the window retries connections

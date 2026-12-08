@@ -259,10 +259,118 @@ void Cli::requestDevice(DaemonClient *client, const Options &options, DeviceRepl
     });
 }
 
+QString Cli::deviceStateLabel(const QString &state)
+{
+    if (state == "running") {
+        return QCoreApplication::translate("Cli", "running");
+    }
+    if (state == "starting") {
+        return QCoreApplication::translate("Cli", "starting");
+    }
+    if (state == "failed") {
+        return QCoreApplication::translate("Cli", "failed");
+    }
+    if (state == "absent") {
+        return QCoreApplication::translate("Cli", "device off (receiver connected)");
+    }
+    return state;
+}
+
+QString Cli::humanStatus(const QJsonObject &status)
+{
+    QString text;
+    text += QCoreApplication::translate("Cli", "Daemon is running. Version: %1, PID: %2, uptime: %3 seconds")
+        .arg(status.value("version").toString()).arg(status.value("pid").toInteger())
+        .arg(status.value("uptimeSeconds").toInteger()) + '\n';
+    for (const auto &value : status.value("conflicts").toArray()) {
+        const auto conflict = value.toObject();
+        text += QCoreApplication::translate("Cli", "Warning: %1 (PID %2) may conflict with lighting.")
+            .arg(conflict.value("name").toString()).arg(conflict.value("pid").toInteger()) + '\n';
+    }
+    const auto states = status.value("deviceStates").toObject();
+    // Keep known states in a predictable display order before any unknown state keys.
+    QStringList stateOrder{"running", "starting", "absent", "failed"};
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if (!stateOrder.contains(it.key())) {
+            stateOrder.append(it.key());
+        }
+    }
+    QStringList deviceParts;
+    for (const auto &state : stateOrder) {
+        const int count = states.value(state).toInt();
+        if (count > 0) {
+            deviceParts.append(QCoreApplication::translate("Cli", "%1 %2")
+                .arg(count).arg(deviceStateLabel(state)));
+        }
+    }
+    if (deviceParts.isEmpty()) {
+        const int count = status.value("devices").toInt();
+        text += (count > 0 ? QCoreApplication::translate("Cli", "Devices: %1").arg(count)
+                           : QCoreApplication::translate("Cli", "Devices: none")) + '\n';
+    } else {
+        text += QCoreApplication::translate("Cli", "Devices: %1")
+            .arg(deviceParts.join(QCoreApplication::translate("Cli", ", "))) + '\n';
+    }
+    if (status.value("idle").toBool()) {
+        text += QCoreApplication::translate("Cli", "Frame rate: idle on a static effect") + '\n';
+    } else {
+        text += QCoreApplication::translate("Cli", "Frame rate: target %1 fps, measured %2 fps")
+            .arg(status.value("fps").toInt())
+            .arg(status.value("measuredFps").toDouble(), 0, 'f', 1) + '\n';
+    }
+    text += QCoreApplication::translate("Cli", "Render: %1 ms")
+        .arg(status.value("renderMs").toDouble(), 0, 'f', 2) + '\n';
+    text += QCoreApplication::translate("Cli", "Theme: %1").arg(status.value("theme").toString()) + '\n';
+    text += QCoreApplication::translate("Cli", "Effect: %1, render backend: %2")
+        .arg(status.value("effect").toString(), status.value("renderBackend").toString()) + '\n';
+    const auto audio = status.value("audio").toObject();
+    const auto audioState = audio.value("state").toString();
+    const QHash<QString, QString> audioLabels{
+        {"inactive", QCoreApplication::translate("Cli", "inactive")},
+        {"connecting", QCoreApplication::translate("Cli", "connecting")},
+        {"capturing", QCoreApplication::translate("Cli", "capturing")},
+        {"silent", QCoreApplication::translate("Cli", "silent")},
+        {"no-sink", QCoreApplication::translate("Cli", "no sink")},
+        {"unavailable", QCoreApplication::translate("Cli", "unavailable")}};
+    text += QCoreApplication::translate("Cli", "Audio: %1").arg(audioLabels.value(audioState, audioState));
+    if (!audio.value("error").toString().isEmpty()) {
+        text += QCoreApplication::translate("Cli", " (%1)").arg(audio.value("error").toString());
+    }
+    text += '\n';
+    const auto screen = status.value("screen").toObject();
+    const auto screenState = screen.value("state").toString();
+    const QHash<QString, QString> screenLabels{
+        {"inactive", QCoreApplication::translate("Cli", "inactive")},
+        {"requesting", QCoreApplication::translate("Cli", "requesting")},
+        {"capturing", QCoreApplication::translate("Cli", "capturing")},
+        {"denied", QCoreApplication::translate("Cli", "denied")},
+        {"unavailable", QCoreApplication::translate("Cli", "unavailable")}};
+    text += QCoreApplication::translate("Cli", "Screen: %1").arg(screenLabels.value(screenState, screenState));
+    const auto screenError = screen.value("error").toString();
+    if (!screenError.isEmpty()) {
+        text += QCoreApplication::translate("Cli", " (%1)").arg(screenError);
+    }
+    text += '\n';
+    return text;
+}
+
+QString Cli::humanDevices(const QJsonArray &devices)
+{
+    QString text = QCoreApplication::translate("Cli", "ID\tNAME\tSTATE\tLEDS\tERROR") + '\n';
+    for (const auto &item : devices) {
+        const auto device = item.toObject();
+        text += device.value("id").toString() + '\t' + device.value("name").toString() + '\t'
+            + deviceStateLabel(device.value("state").toString()) + '\t'
+            + QString::number(device.value("ledCount").toInt()) + '\t'
+            + device.value("error").toString() + '\n';
+    }
+    return text;
+}
+
 QString Cli::humanDevice(const QJsonObject &device)
 {
     return QCoreApplication::translate("Cli", "Name: %1\nState: %2\nError: %3\n")
-        .arg(device.value("name").toString(), device.value("state").toString(),
+        .arg(device.value("name").toString(), deviceStateLabel(device.value("state").toString()),
              device.value("error").toString()) + humanEffect(device);
 }
 

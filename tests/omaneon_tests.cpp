@@ -266,6 +266,86 @@ private slots:
         QCOMPARE(Translator::pluralCategory("ja", 1), QString("other"));
     }
 
+    void cliDeviceStatesFormatting()
+    {
+        QCOMPARE(Cli::deviceStateLabel("running"), QString("running"));
+        QCOMPARE(Cli::deviceStateLabel("starting"), QString("starting"));
+        QCOMPARE(Cli::deviceStateLabel("failed"), QString("failed"));
+        QCOMPARE(Cli::deviceStateLabel("absent"), QString("device off (receiver connected)"));
+        QCOMPARE(Cli::deviceStateLabel("custom"), QString("custom"));
+
+        const QJsonArray devices{
+            QJsonObject{{"id", "virtual:0"}, {"name", "Headset"}, {"state", "absent"},
+                        {"ledCount", 2}, {"error", ""}},
+            QJsonObject{{"id", "virtual:1"}, {"name", "Strip"}, {"state", "running"},
+                        {"ledCount", 4}, {"error", ""}},
+            QJsonObject{{"id", "virtual:2"}, {"name", "Booting"}, {"state", "starting"},
+                        {"ledCount", 1}, {"error", ""}},
+            QJsonObject{{"id", "virtual:3"}, {"name", "Broken"}, {"state", "failed"},
+                        {"ledCount", 1}, {"error", "Write error"}},
+            QJsonObject{{"id", "virtual:4"}, {"name", "Other"}, {"state", "custom"},
+                        {"ledCount", 3}, {"error", ""}}
+        };
+        const auto devicesLines = Cli::humanDevices(devices).split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(devicesLines.size(), 6);
+        QCOMPARE(devicesLines[0], QString("ID\tNAME\tSTATE\tLEDS\tERROR"));
+        QCOMPARE(devicesLines[1], QString("virtual:0\tHeadset\tdevice off (receiver connected)\t2\t"));
+        QCOMPARE(devicesLines[2], QString("virtual:1\tStrip\trunning\t4\t"));
+        QCOMPARE(devicesLines[3], QString("virtual:2\tBooting\tstarting\t1\t"));
+        QCOMPARE(devicesLines[4], QString("virtual:3\tBroken\tfailed\t1\tWrite error"));
+        QCOMPARE(devicesLines[5], QString("virtual:4\tOther\tcustom\t3\t"));
+
+        const auto absentDevice = Cli::humanDevice(devices.first().toObject());
+        QVERIFY(absentDevice.contains("State: device off (receiver connected)\n"));
+        QVERIFY(absentDevice.contains("Error: \n"));
+        QVERIFY(!absentDevice.contains("running"));
+        QVERIFY(!absentDevice.contains("failed"));
+
+        const auto baseStatus = QJsonObject{
+            {"version", Cli::Version}, {"pid", 123}, {"uptimeSeconds", 5},
+            {"fps", 30}, {"measuredFps", 30.0}, {"idle", false},
+            {"renderMs", 0.25}, {"theme", "default"}, {"effect", "solid"},
+            {"renderBackend", "software"},
+            {"audio", QJsonObject{{"state", "inactive"}}},
+            {"screen", QJsonObject{{"state", "inactive"}}}
+        };
+        auto emptyStatus = baseStatus;
+        emptyStatus.insert("devices", 0);
+        emptyStatus.insert("deviceStates", QJsonObject{});
+        QVERIFY(Cli::humanStatus(emptyStatus).contains("\nDevices: none\n"));
+
+        auto mixedStatus = baseStatus;
+        mixedStatus.insert("devices", 3);
+        mixedStatus.insert("deviceStates", QJsonObject{{"absent", 1}, {"running", 2}});
+        QVERIFY(Cli::humanStatus(mixedStatus).contains(
+            "\nDevices: 2 running, 1 device off (receiver connected)\n"));
+
+        auto absentOnly = baseStatus;
+        absentOnly.insert("devices", 1);
+        absentOnly.insert("deviceStates", QJsonObject{{"absent", 1}});
+        const auto absentStatusText = Cli::humanStatus(absentOnly);
+        QVERIFY(absentStatusText.contains("\nDevices: 1 device off (receiver connected)\n"));
+        QVERIFY(!absentStatusText.contains("1 running"));
+        QVERIFY(!absentStatusText.contains("failed"));
+
+        QTemporaryDir dir;
+        write(dir.path() + "/language", "fr\n");
+        write(dir.path() + "/fr.json", R"JSON({
+            "device off (receiver connected)": "appareil eteint (recepteur connecte)",
+            "Devices: %1": "Appareils : %1",
+            "Devices: none": "Appareils : aucun"
+        })JSON");
+        Translator translator(dir.path() + "/language", dir.path());
+        qApp->installTranslator(&translator);
+        QCOMPARE(Cli::deviceStateLabel("absent"), QString("appareil eteint (recepteur connecte)"));
+        QVERIFY(Cli::humanDevices(QJsonArray{devices.first()}).contains(
+            "virtual:0\tHeadset\tappareil eteint (recepteur connecte)\t2\t"));
+        QVERIFY(Cli::humanStatus(absentOnly).contains(
+            "\nAppareils : 1 appareil eteint (recepteur connecte)\n"));
+        QVERIFY(Cli::humanStatus(emptyStatus).contains("\nAppareils : aucun\n"));
+        qApp->removeTranslator(&translator);
+    }
+
 private:
     static void write(const QString &path, const QByteArray &contents)
     {

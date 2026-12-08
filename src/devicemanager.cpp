@@ -87,7 +87,7 @@ public:
     void frame(const QList<QRgb> &colors)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_stopping) {
+        if (!m_stopping && !m_absent) {
             m_frame = colors;
             m_ready.notify_one();
         }
@@ -98,15 +98,18 @@ public:
         return m_renderedFrames.load(std::memory_order_relaxed);
     }
 
-    bool property(quint64 ticket, const QString &name, const QVariant &value)
+    QString property(quint64 ticket, const QString &name, const QVariant &value)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_absent) {
+            return DeviceManager::tr("Device is off.");
+        }
         if (m_stopping || m_properties.size() >= 256) {
-            return false;
+            return DeviceManager::tr("Device is busy or stopping.");
         }
         m_properties.push_back({ticket, name, value});
         m_ready.notify_one();
-        return true;
+        return {};
     }
 
 signals:
@@ -193,11 +196,23 @@ protected:
         if (m_endpoint.bus != "smbus") {
             device.attachTransport(transport.get());
         }
-        ok = device.initialize();
+        using Clock = std::chrono::steady_clock;
+        ok = device.initialize() && !device.failed();
+        const auto initializedAt = Clock::now();
         QJsonObject last;
         auto publish = [&] {
+            const bool absent = ok && device.absent();
+            if (absent != m_absent) {
+                // Fence off submissions that still see the previous snapshot.
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_absent = absent;
+                if (absent) {
+                    m_frame.reset();
+                }
+            }
+            const QString state = !ok ? "failed" : absent ? "absent" : "running";
             auto current = snapshot(m_endpoint.id(), selected, &device,
-                                    ok ? "running" : "failed", ok ? QString() : device.error());
+                                    state, ok ? QString() : device.error());
             if (m_endpoint.bus == "smbus") {
                 current.insert("adapter", m_endpoint.name);
             }
@@ -207,23 +222,26 @@ protected:
             }
         };
         publish();
-        // This worker has no Qt event loop. A timed mailbox wait is its one
-        // refresh timer, armed only after a delivered frame and reset on completion.
-        using Clock = std::chrono::steady_clock;
-        std::optional<Clock::time_point> refreshDeadline;
+        // One timed mailbox wait serves both running refreshes and absent polls.
+        std::optional<Clock::time_point> renderDeadline;
         QList<QRgb> lastColors;
         const auto refreshInterval = std::chrono::milliseconds(device.metadata().refreshIntervalMs);
+        const auto pollInterval = refreshInterval.count() > 0 ? refreshInterval
+                                                              : std::chrono::milliseconds(1000);
+        if (m_absent) {
+            renderDeadline = initializedAt + pollInterval;
+        }
         while (ok) {
             std::optional<QList<QRgb>> colors;
             std::optional<Property> property;
-            bool refreshing = false;
+            bool fromMailbox = false;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 const auto ready = [this] {
                     return m_stopping || m_frame || !m_properties.empty();
                 };
-                if (refreshDeadline) {
-                    m_ready.wait_until(lock, *refreshDeadline, ready);
+                if (renderDeadline) {
+                    m_ready.wait_until(lock, *renderDeadline, ready);
                 } else {
                     m_ready.wait(lock, ready);
                 }
@@ -236,39 +254,56 @@ protected:
                 } else if (m_frame) {
                     // Even at the deadline, deliver a waiting frame only once.
                     colors.swap(m_frame);
+                    fromMailbox = true;
                 } else {
                     colors = lastColors;
-                    refreshing = true;
                 }
             }
             if (property) {
+                if (m_absent) {
+                    emit propertyDone(property->ticket, "device_unavailable", DeviceManager::tr("Device is off."));
+                    continue;
+                }
                 const bool applied = device.setProperty(property->name, property->value);
                 publish();
                 emit propertyDone(property->ticket, applied ? QString() : "invalid_params",
                                   applied ? QString() : device.error());
             } else if (colors) {
+                const bool polling = m_absent;
+                const auto ledCount = device.metadata().ledNames.size();
+                if (polling) {
+                    colors->resize(ledCount, qRgb(0, 0, 0));
+                }
                 // A layout update can overtake a pending frame. Drop that stale frame.
-                if (colors->size() == device.metadata().ledNames.size()) {
-                    ok = device.renderFrame(*colors);
+                if (colors->size() == ledCount) {
+                    ok = device.renderFrame(*colors) && !device.failed();
+                    const auto completedAt = Clock::now();
                     if (ok) {
                         // Settle counts only mailbox completions: repeating old colors
                         // must not advance the daemon's run for a newly submitted frame.
-                        if (!refreshing) {
+                        if (fromMailbox) {
+                            lastColors = *colors;
                             m_renderedFrames.fetch_add(1, std::memory_order_relaxed);
                         }
-                        if (refreshInterval.count() > 0) {
-                            lastColors = *colors;
-                            refreshDeadline = Clock::now() + refreshInterval;
+                        if (device.absent()) {
+                            renderDeadline = completedAt + pollInterval;
+                        } else if (!polling && refreshInterval.count() > 0) {
+                            renderDeadline = completedAt + refreshInterval;
+                        } else {
+                            // Recovery waits for a new delivered frame before refreshing.
+                            renderDeadline.reset();
                         }
                     }
-                } else if (lastColors.size() != device.metadata().ledNames.size()) {
+                } else if (lastColors.size() != ledCount) {
                     // A changed LED count needs a fresh sample, not an old-layout refresh.
-                    refreshDeadline.reset();
+                    renderDeadline.reset();
                 }
-                publish();
+                // A poll wakes the daemon only if the device recovers or fails.
+                if (!polling || !ok || !device.absent()) {
+                    publish();
+                }
             }
         }
-        refreshDeadline.reset();
         bool suspending;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -297,6 +332,7 @@ private:
     std::optional<QList<QRgb>> m_frame;
     std::deque<Property> m_properties;
     std::atomic<quint64> m_renderedFrames{0};
+    bool m_absent = false;
     bool m_stopping = false;
     bool m_suspending = false;
 };
@@ -645,15 +681,20 @@ void DeviceManager::setProperty(const QString &id, const QString &name, const QV
         reply("device_not_found", tr("Unknown device: %1").arg(id));
         return;
     }
+    if (it->snapshot.value("state") == "absent") {
+        reply("device_unavailable", tr("Device is off."));
+        return;
+    }
     if (it->snapshot.value("state") != "running" || !m_workers.contains(it->worker)) {
         reply("device_unavailable", tr("Device is not running."));
         return;
     }
     const quint64 ticket = ++m_ticket;
     m_replies.insert(ticket, {it->worker, std::move(reply)});
-    if (!it->worker->property(ticket, name, value)) {
+    const auto error = it->worker->property(ticket, name, value);
+    if (!error.isEmpty()) {
         auto rejected = m_replies.take(ticket).callback;
-        rejected("device_unavailable", tr("Device is busy or stopping."));
+        rejected("device_unavailable", error);
     }
 }
 

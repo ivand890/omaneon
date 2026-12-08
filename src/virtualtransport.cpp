@@ -29,10 +29,12 @@ qint64 VirtualTransport::write(const QByteArray &bytes, QString *error)
 QByteArray VirtualTransport::read(int length, int timeoutMs, QString *error)
 {
     record({Packet::Read, {}, length, timeoutMs, 0});
-    if (fail(error) || replies.isEmpty()) {
+    if (fail(error)) {
         return {};
     }
-    return replies.dequeue().left(length);
+    QMutexLocker lock(m_recording ? &m_recording->mutex : nullptr);
+    auto &queue = m_recording && !m_recording->replies.isEmpty() ? m_recording->replies : replies;
+    return queue.isEmpty() ? QByteArray() : queue.dequeue().left(length);
 }
 
 qint64 VirtualTransport::sendFeatureReport(const QByteArray &bytes, QString *error)

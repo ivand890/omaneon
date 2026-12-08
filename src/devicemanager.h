@@ -35,7 +35,7 @@ public:
     QJsonArray devices() const;
     QJsonArray plugins() const;
     void setFrame(const QString &id, const QList<QRgb> &colors);
-    // Completed mailbox frames only; worker refreshes cannot advance static settling.
+    // Only completed mailbox frames advance static settling.
     quint64 renderedFrames(const QString &id) const;
     void setProperty(const QString &id, const QString &name, const QVariant &value, PropertyReply reply);
 
