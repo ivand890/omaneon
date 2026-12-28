@@ -125,6 +125,11 @@ Click the same spot again to select a device underneath. Double-click to reset
 the device chosen by the first click. Zoom and pan affect only the window.
 Use **Fit** to see the entire canvas and any overhanging devices. Press `?` for shortcuts.
 
+Open **Profiles** in the header to save the current setup, rename, duplicate
+or delete a profile. Use the arrow keys to select a profile and Enter to apply
+it. When the header shows **Unsaved**, choose **Update** to keep changes in
+the active profile. Applying any profile discards those changes.
+
 | Shortcut | Action |
 |---|---|
 | Tab / Shift+Tab | Canvas: cycle devices |
@@ -147,6 +152,7 @@ Use **Fit** to see the entire canvas and any overhanging devices. Press `?` for 
 | Shift | Lock aspect ratio |
 | J / K | Next / previous effect (in the effects list) |
 | Enter | Apply effect (in the effects list) |
+| Ctrl+P | Open profiles |
 | ? | Show shortcuts |
 | Q | Quit |
 

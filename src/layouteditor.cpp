@@ -87,6 +87,11 @@ void LayoutEditor::setSelected(const QString &id)
 
 void LayoutEditor::clientChanged()
 {
+    if (m_gesture == Gesture::Drag && m_client && !m_client->layoutDragging()) {
+        // The client ended the drag, for example to reset the device or apply a profile.
+        m_gesture = Gesture::Idle;
+        m_clicked.clear();
+    }
     // Preview frames arrive much more often than layout or device changes. Keep JSON
     // conversion and LED mapping off the paint path.
     const auto entries = m_client ? m_client->layout() : QVariantMap{};
@@ -514,12 +519,12 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         if (QLineF(m_press, event->position()).length() < 3) {
             return;
         }
-        m_gesture = Gesture::Drag;
         m_origin = current();
         m_client->beginLayoutDrag();
+        m_gesture = Gesture::Drag;
     } else if (!m_client->layoutDragging()) {
-        // The client ended the drag, for example to reset the device.
         m_gesture = Gesture::Idle;
+        m_clicked.clear();
         return;
     }
     const bool snap = !(event->modifiers() & Qt::AltModifier);

@@ -1,4 +1,11 @@
 #include "daemon.h"
+#include "daemonclient.h"
+#include "theme.h"
+#include "translator.h"
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include "virtualenumerator.h"
 #include <QLocalSocket>
 #include <QTemporaryDir>
@@ -115,6 +122,399 @@ private slots:
         }
         qputenv("OMANEON_CONFIG_DIR", previous);
         qputenv("OMANEON_THEME_DIR", previousTheme);
+    }
+
+    void client()
+    {
+        add(0);
+        start();
+        call("effect.set", {{"id", "gradient"}});
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(50);
+        QTRY_VERIFY(client.layout().contains("virtual:0"));
+        QTRY_COMPARE(client.effect()["id"].toString(), "gradient");
+        const auto active = [&] { return client.status()["activeProfile"].toMap()["name"].toString(); };
+        const auto edit = [&](int angle, double brightness) {
+            client.setParameter({}, "angle", angle);
+            client.setOutput({}, "brightness", brightness);
+            auto placement = client.layout()["virtual:0"].toMap();
+            placement["rotation"] = angle;
+            client.setPlacement("virtual:0", placement, false);
+        };
+        edit(120, .6);
+        client.profile("save", "First");
+        QVERIFY(client.profileBusy());
+        client.profile("save", "Ignored");
+        QTRY_COMPARE(active(), "First");
+        QCOMPARE(client.profiles().size(), 1);
+        QVERIFY(client.canUndoLayout());
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        const auto first = setup();
+        QCOMPARE(first["output"].toObject()["brightness"], .6);
+        QCOMPARE(first["layout"].toObject()["virtual:0"].toObject()["rotation"], 120);
+        const auto firstEffect = first["effect"].toObject();
+        const auto parameters = firstEffect["parameters"].toArray();
+        QVERIFY(std::any_of(parameters.cbegin(), parameters.cend(), [](const QJsonValue &spec) {
+            return spec.toObject()["property"] == "angle" && spec.toObject()["value"] == 120;
+        }));
+
+        client.beginLayoutDrag();
+        edit(30, .2);
+        client.profile("save", "Second");
+        QTRY_COMPARE(active(), "Second");
+        // The mouse can still be down; the editor stops moving once the drag has ended.
+        QVERIFY(!client.layoutDragging());
+        client.endLayoutDrag();
+        QTest::qWait(100);
+        QCOMPARE(call("layout.get")["virtual:0"].toObject()["rotation"], 30);
+        edit(45, .4);
+        client.profile("update", "Second");
+        QTRY_VERIFY(!client.profileBusy());
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        const auto second = setup();
+        client.profile("rename", "Second", "Renamed");
+        QTRY_COMPARE(active(), "Renamed");
+        client.profile("duplicate", "Renamed", "Copy");
+        QTRY_COMPARE(client.profiles().size(), 3);
+        QVERIFY(client.canUndoLayout());
+
+        client.selectEffect("solid");
+        QTRY_COMPARE(client.effect()["id"].toString(), "solid");
+        client.setParameter({}, "color", "#123456");
+        client.setOutput({}, "brightness", .3);
+        client.setPlacement("virtual:0", Layout::json({.2, .2, .3, .3, 60}).toVariantMap(), false);
+        client.profile("apply", "First");
+        QTRY_COMPARE(active(), "First");
+        QTRY_COMPARE(client.effect(), firstEffect.toVariantMap());
+        QTRY_COMPARE(client.output(), first["output"].toObject().toVariantMap());
+        QTRY_COMPARE(client.layout(), first["layout"].toObject().toVariantMap());
+        QVERIFY(!client.canUndoLayout());
+        QTest::qWait(120);
+        QCOMPARE(setup(), first);
+
+        edit(15, .8);
+        client.undoLayout();
+        QVERIFY(client.canRedoLayout());
+        client.profile("apply", "First");
+        QTRY_VERIFY(!client.profileBusy());
+        QVERIFY(!client.canRedoLayout());
+        edit(90, .7);
+        QTRY_VERIFY(client.status()["unsavedChanges"].toBool());
+        QVERIFY(client.canUndoLayout());
+        client.beginLayoutDrag();
+        client.setPlacement("virtual:0", Layout::json({.1, .2, .3, .4, 180}).toVariantMap(), false);
+        call("profile.apply", {{"name", "Renamed"}});
+        QTRY_COMPARE(active(), "Renamed");
+        QVERIFY(!client.layoutDragging());
+        client.endLayoutDrag();
+        QVERIFY(!client.canUndoLayout());
+        QTRY_COMPARE(client.layout(), second["layout"].toObject().toVariantMap());
+        QTRY_COMPARE(client.output(), second["output"].toObject().toVariantMap());
+        QTRY_COMPARE(client.effect(), second["effect"].toObject().toVariantMap());
+    }
+
+    void queuedEdits()
+    {
+        add(0);
+        start();
+        call("effect.set", {{"id", "solid"}});
+        call("output.set", {{"brightness", 1}});
+        call("profile.save", {{"name", "Target"}});
+        const auto target = setup();
+        call("effect.set", {{"id", "gradient"}});
+        call("profile.save", {{"name", "Start"}});
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(60000);
+        QTRY_COMPARE(client.status()["activeProfile"].toMap()["name"].toString(), "Start");
+        QTRY_COMPARE(client.effect()["id"].toString(), "gradient");
+        const auto edit = [&] {
+            client.setParameter({}, "angle", 45);
+            client.setOutput({}, "brightness", .3);
+            client.setParameter("virtual:0", "ledCount", 6);
+        };
+        const auto check = [&] {
+            QTRY_COMPARE(client.effect()["id"].toString(), "solid");
+            QTest::qWait(150);
+            QCOMPARE(call("effect.get"), target["effect"].toObject());
+            QCOMPARE(call("output.get"), target["output"].toObject());
+            QCOMPARE(call("status")["unsavedChanges"], false);
+            QCOMPARE(call("devices.get", {{"id", "virtual:0"}})["ledCount"], 6);
+        };
+        // The poll sees the switch while edits of the previous setup still wait to be sent.
+        call("profile.apply", {{"name", "Target"}});
+        client.request("status", {}, [&](const QJsonObject &, const QString &) {});
+        edit();
+        check();
+
+        call("profile.apply", {{"name", "Start"}});
+        client.request("status", {}, [](const QJsonObject &, const QString &) {});
+        QTRY_COMPARE(client.effect()["id"].toString(), "gradient");
+        client.profile("apply", "Target");
+        edit();
+        check();
+    }
+
+    void failedClientRequests()
+    {
+        start();
+        const auto id = call("profile.save", {{"name", "Broken"}})["activeProfile"].toObject()["id"].toString();
+        call("profile.save", {{"name", "Current"}});
+        stop();
+        auto broken = QJsonDocument::fromJson(read(path(id))).object();
+        broken["effect"] = "removed";
+        write(path(id), QJsonDocument(broken).toJson());
+        add(0);
+        start();
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(50);
+        QTRY_VERIFY(client.layout().contains("virtual:0"));
+        client.setPlacement("virtual:0", Layout::json({.1, .2, .3, .4, 90}).toVariantMap());
+        QString error;
+        connect(&client, &DaemonClient::profileFinished, this,
+                [&](const QString &, const QString &message) { error = message; });
+        client.profile("apply", "Broken");
+        QTRY_COMPARE(error, "Unknown effect: removed");
+        QVERIFY(!client.profileBusy() && client.canUndoLayout());
+        QCOMPARE(client.status()["activeProfile"].toMap()["name"].toString(), "Current");
+
+        // Losing the daemon in the middle of a request does not leave the menu blocked.
+        client.profile("apply", "Current");
+        QVERIFY(client.profileBusy());
+        stop();
+        QTRY_VERIFY(!client.profileBusy());
+        QVERIFY(!error.isEmpty());
+        start();
+        QTRY_VERIFY(client.connected());
+        client.profile("list");
+        QTRY_VERIFY(!client.profileBusy());
+        QCOMPARE(client.profiles().size(), 2);
+    }
+
+    void lateReplies()
+    {
+        QLocalServer server;
+        QVERIFY(server.listen(root.filePath("delayed.sock")));
+        DaemonClient client(server.fullServerName());
+        client.startMonitoring(60000);
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *peer = server.nextPendingConnection();
+        client.selectEffect("solid");
+        client.setOutput({}, "brightness", .2);
+        client.profile("apply", "New");
+
+        const auto readThrough = [&](const QString &last, QJsonObject &ids) {
+            while (!ids.contains(last)) {
+                QTRY_VERIFY(peer->canReadLine());
+                const auto request = QJsonDocument::fromJson(peer->readLine()).object();
+                ids.insert(request["method"].toString(), request["id"]);
+            }
+        };
+        const auto reply = [&](const QJsonValue &id, const QJsonObject &result) {
+            peer->write(QJsonDocument(QJsonObject{{"id", id}, {"result", result}})
+                            .toJson(QJsonDocument::Compact) + '\n');
+        };
+        QJsonObject old;
+        readThrough("profile.apply", old);
+        QVERIFY(old.contains("effect.set") && old.contains("output.set") && old.contains("status"));
+        const QJsonObject active{{"id", "new"}, {"name", "New"}};
+        reply(old["profile.apply"], {{"activeProfile", active}, {"unsavedChanges", false},
+                                     {"profiles", QJsonArray{active}}});
+        QTRY_VERIFY(!client.profileBusy());
+        bool done = false;
+        client.request("ping", {}, [&](const QJsonObject &, const QString &) { done = true; });
+        QJsonObject fresh;
+        readThrough("ping", fresh);
+        reply(fresh["effect.get"], {{"id", "gradient"}});
+        reply(fresh["output.get"], {{"brightness", .7}});
+        reply(fresh["layout.get"], {{"virtual:0", QJsonObject{{"rotation", 45}}}});
+        reply(old["effect.get"], {{"id", "solid"}});
+        reply(old["effect.set"], {{"id", "solid"}});
+        reply(old["output.get"], {{"brightness", 1}});
+        reply(old["output.set"], {{"brightness", .2}});
+        reply(old["layout.get"], {});
+        reply(old["status"], {{"version", "1"}, {"protocol", 1}, {"pid", 1}, {"uptimeSeconds", 1},
+                              {"activeProfile", QJsonValue::Null}, {"unsavedChanges", true}});
+        reply(fresh["ping"], {});
+        QTRY_VERIFY(done);
+        QCOMPARE(client.effect()["id"].toString(), "gradient");
+        QCOMPARE(client.output()["brightness"].toDouble(), .7);
+        QCOMPARE(client.layout()["virtual:0"].toMap()["rotation"].toInt(), 45);
+        QCOMPARE(client.status()["activeProfile"].toMap(), active.toVariantMap());
+        QVERIFY(!client.status()["unsavedChanges"].toBool());
+    }
+
+    void window()
+    {
+        add(0);
+        start();
+        call("effect.set", {{"id", "rainbow"}});
+        QVERIFY(QDir(config).mkdir("theme"));
+        write(config + "/theme/colors.toml",
+              "mode = \"dark\"\naccent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\n"
+              "lighter_background = \"#24283b\"\nforeground = \"#a9b1d6\"\n");
+        Theme theme(config, nullptr, "/nonexistent/hyprctl");
+        Translator translator(config + "/language", ":/i18n");
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(50);
+        QList<QQmlError> warnings;
+        QQmlApplicationEngine engine;
+        connect(&engine, &QQmlEngine::warnings, this,
+                [&](const QList<QQmlError> &errors) { warnings.append(errors); });
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QTRY_VERIFY(!client.preview().isEmpty());
+        const auto item = [&](const QString &name) { return window->findChild<QQuickItem *>(name); };
+        auto *button = item("profileButton");
+        auto *list = item("profileList");
+        auto *field = item("profileNameField");
+        auto *unsaved = item("profileUnsaved");
+        auto *label = item("activeProfileName");
+        auto *popup = window->findChild<QObject *>("profileMenu");
+        QVERIFY(button && list && field && unsaved && label && popup);
+        const auto key = [&](Qt::Key k) { QTest::keyClick(window, k); };
+        const auto open = [&] {
+            QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
+            QTRY_VERIFY(popup->property("opened").toBool() && !client.profileBusy());
+        };
+        const auto activate = [&](const QString &name) {
+            auto *action = item(name);
+            QVERIFY(action && action->isVisible() && action->isEnabled());
+            for (int i = 0; i < 12 && !action->hasActiveFocus(); ++i) {
+                key(Qt::Key_Tab);
+            }
+            QVERIFY2(action->hasActiveFocus(), qPrintable(name));
+            key(Qt::Key_Return);
+        };
+        const auto submit = [&](const QString &name) {
+            QTRY_VERIFY(field->hasActiveFocus());
+            field->setProperty("text", name);
+            key(Qt::Key_Return);
+            QTRY_VERIFY(!client.profileBusy());
+        };
+        open();
+        QVERIFY(item("emptyProfiles")->isVisible());
+        activate("newProfile");
+        QTRY_VERIFY(field->hasActiveFocus());
+        key(Qt::Key_Q);
+        key(Qt::Key_Question);
+        QCOMPARE(field->property("text").toString(), "q?");
+        QVERIFY(!window->property("helpVisible").toBool());
+        submit("Evening");
+        QTRY_COMPARE(label->property("text").toString(), "Evening");
+        QVERIFY(!unsaved->isVisible());
+        activate("newProfile");
+        submit("eVENING");
+        QVERIFY(item("profileError")->isVisible());
+        QVERIFY(item("profileError")->property("text").toString().contains("eVENING"));
+        QCOMPARE(field->property("text").toString(), "eVENING");
+        key(Qt::Key_Escape);
+        QTRY_VERIFY(list->hasActiveFocus());
+        activate("renameProfile");
+        submit("<b>Work</b>");
+        QCOMPARE(label->property("text").toString(), "<b>Work</b>");
+        QCOMPARE(label->property("textFormat").toInt(), int(Qt::PlainText));
+        activate("duplicateProfile");
+        submit("Evening");
+        QCOMPARE(client.profiles().size(), 2);
+        QCOMPARE(list->property("currentIndex").toInt(), 1);
+        key(Qt::Key_Up);
+        QCOMPARE(list->property("currentIndex").toInt(), 0);
+        key(Qt::Key_Down);
+        key(Qt::Key_Return);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QTRY_COMPARE(label->property("text").toString(), "Evening");
+        QTRY_VERIFY(button->hasActiveFocus());
+
+        client.setOutput({}, "brightness", .5);
+        open();
+        QVERIFY(unsaved->isVisible());
+        activate("updateProfile");
+        QTRY_VERIFY(!unsaved->isVisible());
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        activate("deleteProfile");
+        QTRY_VERIFY(item("cancelProfile")->hasActiveFocus());
+        key(Qt::Key_Escape);
+        QTRY_VERIFY(list->hasActiveFocus());
+        QCOMPARE(client.profiles().size(), 2);
+        activate("deleteProfile");
+        activate("cancelProfile");
+        QCOMPARE(call("profile.list")["profiles"].toArray().size(), 2);
+        activate("deleteProfile");
+        activate("confirmProfile");
+        QTRY_COMPARE(client.profiles().size(), 1);
+        QCOMPARE(label->property("text").toString(), "Profiles");
+        key(Qt::Key_Escape);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+
+        call("profile.rename", {{"name", "<b>Work</b>"}, {"newName", "Studio"}});
+        for (const auto &name : {"Dawn", "Evening", "Focus", "Late night", "Reading", "Warm white"}) {
+            call("profile.duplicate", {{"name", "Studio"}, {"newName", name}});
+        }
+        call("profile.apply", {{"name", "Evening"}});
+        QTRY_COMPARE(label->property("text").toString(), "Evening");
+        call("output.set", {{"brightness", .8}});
+        QTRY_VERIFY(unsaved->isVisible());
+
+        const QString shots = QDir(QFINDTESTDATA("../build")).filePath("screenshots");
+        QVERIFY(QDir().mkpath(shots));
+        const QString longName(64, 'W');
+        for (const auto size : {QSize(1160, 800), QSize(640, 460)}) {
+            window->resize(size);
+            if (size.width() == 640) {
+                write(config + "/theme/colors.toml",
+                      "mode = \"light\"\naccent = \"#1e66f5\"\nbackground = \"#eff1f5\"\n"
+                      "lighter_background = \"#dce0e8\"\nforeground = \"#4c4f69\"\n");
+                write(config + "/theme.name", "light\n");
+                QTRY_VERIFY(theme.light());
+                call("profile.rename", {{"name", "Evening"}, {"newName", longName}});
+                QTRY_COMPARE(label->property("text").toString(), longName);
+                QTRY_VERIFY(label->property("truncated").toBool());
+            }
+            const auto prefix = shots + QString("/profiles-%1x%2-").arg(size.width()).arg(size.height());
+            QTest::qWait(150);
+            QCOMPARE(window->size(), size);
+            QVERIFY(unsaved->isVisible());
+            QVERIFY(button->width() <= button->parentItem()->width());
+            QVERIFY(window->grabWindow().save(prefix + "header.png"));
+            const auto center = button->mapToScene(button->boundingRect().center());
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+            QTRY_VERIFY(popup->property("opened").toBool() && list->hasActiveFocus());
+            QTest::qWait(150);
+            const double row = list->property("currentIndex").toInt() * 36 - list->property("contentY").toDouble();
+            QVERIFY(row >= 0 && row + 36 <= list->height());
+            QVERIFY(window->grabWindow().save(prefix + "menu.png"));
+            QVERIFY(list->property("contentHeight").toDouble() > list->height());
+            auto *bottom = item("applyProfile");
+            QVERIFY(bottom->mapToScene({0, bottom->height()}).y() <= size.height());
+            for (int i = 0; i < client.profiles().size(); ++i) {
+                key(Qt::Key_Down);
+            }
+            QTRY_VERIFY(list->property("contentY").toDouble() > 0);
+            key(Qt::Key_Escape);
+            QTRY_VERIFY(!popup->property("visible").toBool());
+        }
+        open();
+        activate("duplicateProfile");
+        submit(longName);
+        QTRY_VERIFY(item("profileError")->isVisible());
+        auto *confirm = item("confirmProfile");
+        QTRY_VERIFY(confirm->mapToScene({0, confirm->height()}).y() <= window->height());
+        key(Qt::Key_Escape);
+        call("profile.apply", {{"name", "Dawn"}});
+        QTRY_COMPARE(label->property("text").toString(), "Dawn");
+        QTRY_VERIFY(!unsaved->isVisible());
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 0);
+        stop();
+        QTRY_VERIFY(!client.connected());
+        QTRY_VERIFY(!button->isVisible() && !popup->property("visible").toBool());
+        client.profile("save", "Offline");
+        QVERIFY(!client.profileBusy());
+        QVERIFY(warnings.isEmpty());
     }
 
     void roundTrip()

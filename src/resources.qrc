@@ -3,6 +3,7 @@
         <file>fallback-solid.qml</file>
         <file>ModelTextField.qml</file>
         <file>PanelScrollView.qml</file>
+        <file>ProfileMenu.qml</file>
         <file>InspectorPanel.qml</file>
         <file>DevicesPage.qml</file>
         <file alias="OutputControls.qml">OutputControls.qml</file>

@@ -69,19 +69,28 @@ ApplicationWindow {
     }
 
     Shortcut {
+        sequence: "Ctrl+P"
+        enabled: daemonClient.connected && !win.helpVisible && !profiles.menuVisible
+        onActivated: profiles.openMenu()
+    }
+    Shortcut {
         sequence: "?"
+        enabled: !profiles.menuVisible
         onActivated: win.helpVisible = !win.helpVisible
     }
     Shortcut {
         sequence: "Q"
+        enabled: !profiles.menuVisible
         onActivated: Qt.quit()
     }
     Shortcut {
         sequence: "Ctrl+Z"
+        enabled: !profiles.menuVisible
         onActivated: daemonClient.undoLayout()
     }
     Shortcut {
         sequence: "Ctrl+Shift+Z"
+        enabled: !profiles.menuVisible
         onActivated: daemonClient.redoLayout()
     }
     Shortcut {
@@ -91,7 +100,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !win.helpVisible && win.page === "lights" && editor.selected.length > 0
+        enabled: !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.selected.length > 0
                  && !(win.activeFocusItem instanceof TextInput)
         onActivated: editor.selected = ""
     }
@@ -105,8 +114,6 @@ ApplicationWindow {
             anchors.fill: parent
             spacing: 0
 
-            // Header bar: brand + Lights | Devices on the left, open center for profiles (#67),
-            // daemon status + Shortcuts on the right.
             Rectangle {
                 objectName: "headerBar"
                 Layout.fillWidth: true
@@ -178,8 +185,17 @@ ApplicationWindow {
                         }
                     }
 
-                    // Open middle space reserved for profiles (#67).
-                    Item { Layout.fillWidth: true }
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        ProfileMenu {
+                            id: profiles
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width, implicitWidth)
+                            compact: win.compact
+                            errorText: win.errorText
+                        }
+                    }
 
                     RowLayout {
                         spacing: 7
@@ -1112,6 +1128,7 @@ ApplicationWindow {
                             + "Drag handles — Resize / rotate\n"
                             + "Alt — Disable snapping; Shift — Lock aspect ratio\n"
                             + "J / K — Next / previous effect; Enter — Apply effect\n"
+                            + "Ctrl+P — Open profiles\n"
                             + "? — Show shortcuts; Q — Quit")
                         lineHeight: 1.25
                         font.pixelSize: 13

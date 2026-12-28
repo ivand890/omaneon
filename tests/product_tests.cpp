@@ -1192,6 +1192,10 @@ private slots:
         QTest::mouseMove(&window, {280, 100});
         client.resetPlacement("a");
         const auto reset = client.layout()["a"];
+        const auto beforeZoom = editor.canvasRect();
+        editor.zoom(1.2);
+        QVERIFY(editor.canvasRect() != beforeZoom);
+        editor.fit();
         for (int i = 0; i < 4; ++i) {
             QTest::mouseMove(&window, {300 + 10 * i, 100});
         }

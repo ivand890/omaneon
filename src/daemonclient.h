@@ -14,6 +14,8 @@ class DaemonClient : public QObject
     Q_OBJECT
     Q_PROPERTY(bool connected READ connected NOTIFY changed)
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
+    Q_PROPERTY(QVariantList profiles READ profiles NOTIFY profilesChanged)
+    Q_PROPERTY(bool profileBusy READ profileBusy NOTIFY profileBusyChanged)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(QString fillColor READ fillColor NOTIFY changed)
     Q_PROPERTY(QVariantList effects READ effects NOTIFY effectsChanged)
@@ -33,6 +35,9 @@ public:
     ~DaemonClient() override;
     bool connected() const { return m_socket.state() == QLocalSocket::ConnectedState; }
     QVariantMap status() const { return m_status.toVariantMap(); }
+    QVariantList profiles() const { return m_profiles; }
+    bool profileBusy() const { return m_profileBusy; }
+    Q_INVOKABLE void profile(const QString &action, const QString &name = {}, const QString &newName = {});
     QVariantList devices() const { return m_devices; }
     QString fillColor() const { return m_color; }
     QString error() const { return m_startError.isEmpty() ? m_error : m_startError; }
@@ -68,6 +73,9 @@ public:
 
 signals:
     void changed();
+    void profilesChanged();
+    void profileBusyChanged();
+    void profileFinished(const QString &action, const QString &error);
     void previewChanged();
     void effectsChanged();
     void connectionFailed(bool unavailable, const QString &message);
@@ -79,6 +87,8 @@ private:
         QTimer *timer;
         QString method;
     };
+    void requestLighting(const QString &method, const QJsonObject &params, Reply reply);
+    void acceptProfileState(const QJsonObject &result, const QString &action);
     void sendOutputEdits();
     void refresh();
     void failAll(const QString &message);
@@ -122,6 +132,10 @@ private:
     quint64 m_nextId = 0;
     QByteArray m_buffer;
     QJsonObject m_status;
+    QVariantList m_profiles;
+    bool m_profileBusy = false;
+    quint64 m_statusFloor = 0;
+    quint64 m_lightingRevision = 0;
     QVariantList m_devices;
     QString m_color;
     QString m_error;

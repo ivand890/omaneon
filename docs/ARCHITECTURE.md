@@ -189,7 +189,7 @@ The next successful poll reflects changes from other clients.
 
 ## Window
 
-The Qt Quick window (`Main.qml`, `InspectorPanel.qml`, `DevicesPage.qml`,
+The Qt Quick window (`Main.qml`, `ProfileMenu.qml`, `InspectorPanel.qml`, `DevicesPage.qml`,
 `ParameterControl.qml`, `OutputControls.qml`, `ModelTextField.qml` and
 `PanelScrollView.qml`) separates day-to-day lighting control from rarely changed
 hardware setup across two pages switched from the header (`Lights` and `Devices`).
@@ -549,7 +549,12 @@ Uptime is monotonic whole seconds since listening started.
 
 Other request errors keep the connection open. The shared async client has
 per-request timeouts and supports array results; the window retries connections
-and refreshes status, devices, effects, layout and color about once per second.
+and refreshes status, devices, effects, output, layout and color about once per second.
+The header reads the active profile and unsaved flag from status. Before a
+profile request the client commits a live drag and flushes queued edits on
+the same socket. Applying a profile or observing a switch to another profile
+in status clears layout history and refreshes the setup, ignoring older replies.
+Saving a new profile in the window preserves layout history.
 The window subscribes to canvas frames while it is visible and unsubscribes when it
 is hidden, minimized or closed. Parameter controls coalesce edits every 60 ms on the C++ client. CLI status emits a single object containing `running: true`
 and the status fields, or `{"running":false}` when no daemon is listening.

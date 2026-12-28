@@ -27,6 +27,15 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
         cancelLayoutDrag();
         m_buffer.clear();
         m_status = {};
+        m_profiles.clear();
+        emit profilesChanged();
+        m_undo.clear();
+        m_redo.clear();
+        m_layoutTimer.stop();
+        m_layoutEdits.clear();
+        m_outputTimer.stop();
+        m_outputEdits.clear();
+        m_editTimer.stop();
         m_devices.clear();
         m_color.clear();
         m_previewImage = QImage();
@@ -84,9 +93,89 @@ void DaemonClient::startMonitoring(int intervalMs)
     connectToDaemon();
 }
 
+void DaemonClient::requestLighting(const QString &method, const QJsonObject &params, Reply reply)
+{
+    // A late snapshot or edit acknowledgement must not restore the setup from before Apply.
+    request(method, params, [this, revision = m_lightingRevision, reply = std::move(reply)]
+            (const QJsonObject &value, const QString &error) {
+        if (revision == m_lightingRevision) {
+            reply(value, error);
+        }
+    });
+}
+
+void DaemonClient::profile(const QString &action, const QString &name, const QString &newName)
+{
+    if (!connected() || m_profileBusy) {
+        return;
+    }
+    m_profileBusy = true;
+    emit profileBusyChanged();
+    // The daemon processes lighting writes in socket order. Include the last edit even
+    // when opening the menu, so its unsaved indicator is current before an apply.
+    if (m_dragging) {
+        endLayoutDrag();
+    }
+    applyQueued();
+    sendOutputEdits();
+    sendPlacements();
+    QJsonObject params;
+    if (action != "list") {
+        params.insert("name", name);
+    }
+    if (action == "rename" || action == "duplicate") {
+        params.insert("newName", newName);
+    }
+    request("profile." + action, params, [this, action](const QJsonObject &result, const QString &error) {
+        if (error.isEmpty()) {
+            acceptProfileState(result, action);
+            const auto profiles = result.value("profiles").toArray().toVariantList();
+            if (profiles != m_profiles) {
+                m_profiles = profiles;
+                emit profilesChanged();
+            }
+            emit changed();
+        }
+        m_profileBusy = false;
+        emit profileBusyChanged();
+        emit profileFinished(action, error);
+    });
+}
+
+void DaemonClient::acceptProfileState(const QJsonObject &result, const QString &action)
+{
+    const auto previous = m_status.value("activeProfile");
+    const auto active = result.value("activeProfile");
+    if (action == "status") {
+        m_status = result;
+    } else {
+        m_status.insert("activeProfile", active);
+        m_status.insert("unsavedChanges", result.value("unsavedChanges"));
+    }
+    // Status cannot distinguish a remote save from a remote apply. A local save
+    // changes the active ID too, but leaves the layout and its history intact.
+    const bool switched = !previous.isUndefined() && active.isObject()
+        && active.toObject().value("id") != previous.toObject().value("id");
+    if (action == "apply" || (switched && action != "save")) {
+        ++m_lightingRevision;
+        m_layoutPending = 0;
+        m_layoutTimer.stop();
+        m_layoutEdits.clear();
+        m_outputTimer.stop();
+        m_outputEdits.clear();
+        // Effect edits belong to the replaced setup; device settings are not part of a profile.
+        m_edits.removeIf([](const auto &edit) { return edit.key().startsWith('/'); });
+        m_dragging = false;
+        m_dragOrigin.clear();
+        m_undo.clear();
+        m_redo.clear();
+        refresh();
+    }
+}
+
 void DaemonClient::refresh()
 {
-    request("output.get", {}, [this](const QJsonObject &result, const QString &error) {
+    requestLighting("output.get", {}, [this](const QJsonObject &result, const QString &error) {
         if (error.isEmpty()) {
             m_output = result.toVariantMap();
             emit changed();
@@ -99,14 +188,16 @@ void DaemonClient::refresh()
             emit effectsChanged();
         }
     });
-    request("effect.get", {}, [this](const QJsonObject &result, const QString &error) {
-        if (error.isEmpty() && !m_editTimer.isActive()) {
+    requestLighting("effect.get", {}, [this](const QJsonObject &result, const QString &error) {
+        const bool editing = std::any_of(m_edits.keyBegin(), m_edits.keyEnd(),
+            [](const QString &key) { return key.startsWith('/'); });
+        if (error.isEmpty() && !editing) {
             m_effect = result.toVariantMap();
             emit changed();
         }
     });
     const auto revision = m_layoutRevision;
-    request("layout.get", {}, [this, revision](const QJsonObject &result, const QString &error) {
+    requestLighting("layout.get", {}, [this, revision](const QJsonObject &result, const QString &error) {
         if (error.isEmpty() && revision == m_layoutRevision && !m_dragging
             && m_layoutPending == 0 && m_layoutEdits.isEmpty()) {
             m_layout = result.toVariantMap();
@@ -149,7 +240,7 @@ void DaemonClient::refresh()
             }
         }
     });
-    request("color.get", {}, [this](const QJsonObject &value, const QString &error) {
+    requestLighting("color.get", {}, [this](const QJsonObject &value, const QString &error) {
         if (error.isEmpty()) {
             m_color = value.value("color").toString();
             emit changed();
@@ -159,7 +250,7 @@ void DaemonClient::refresh()
 
 void DaemonClient::setFillColor(const QString &color)
 {
-    request("color.set", {{"color", color}}, [this](const QJsonObject &value, const QString &error) {
+    requestLighting("color.set", {{"color", color}}, [this](const QJsonObject &value, const QString &error) {
         m_error = error;
         if (error.isEmpty()) {
             m_color = value.value("color").toString();
@@ -268,8 +359,13 @@ void DaemonClient::readReplies()
                 pending.reply({}, tr("Invalid daemon status."));
                 continue;
             }
-            m_status = status;
-            emit changed();
+            if (id.toULongLong() > m_statusFloor) {
+                acceptProfileState(status, "status");
+                emit changed();
+            }
+        } else if (pending.method.startsWith("profile.")) {
+            // Ignore older polls arriving after the command's authoritative state.
+            m_statusFloor = id.toULongLong();
         }
         pending.reply(value, {});
     }
@@ -380,7 +476,7 @@ void DaemonClient::selectEffect(const QString &id)
 {
     // Flush edits before switching so a delayed slider update cannot target the new effect.
     applyQueued();
-    request("effect.set", {{"id", id}}, [this](const QJsonObject &state, const QString &error) {
+    requestLighting("effect.set", {{"id", id}}, [this](const QJsonObject &state, const QString &error) {
         m_error = error;
         if (error.isEmpty()) {
             m_effect = state.toVariantMap();
@@ -416,7 +512,7 @@ void DaemonClient::applyQueued()
         }
     }
     if (!effectValues.isEmpty()) {
-        request("effect.set", {{"id", m_effect.value("id").toString()}, {"parameters", effectValues}},
+        requestLighting("effect.set", {{"id", m_effect.value("id").toString()}, {"parameters", effectValues}},
             [this](const QJsonObject &state, const QString &error) {
                 m_error = error;
                 if (error.isEmpty()) {
@@ -469,7 +565,7 @@ void DaemonClient::sendPlacements()
     m_layoutEdits.clear();
     for (auto it = edits.begin(); it != edits.end(); ++it) {
         ++m_layoutPending;
-        request("layout.set", {{"id", it.key()}, {"placement", it.value()}},
+        requestLighting("layout.set", {{"id", it.key()}, {"placement", it.value()}},
             [this](const QJsonObject &, const QString &error) {
                 --m_layoutPending;
                 m_error = error;
@@ -595,7 +691,7 @@ void DaemonClient::resetPlacement(const QString &id)
     }
     ++m_layoutRevision;
     ++m_layoutPending;
-    request("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}},
+    requestLighting("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}},
         [this](const QJsonObject &, const QString &error) {
             --m_layoutPending;
             m_error = error;
@@ -654,6 +750,7 @@ void DaemonClient::setOutput(const QString &device, const QString &key, const QV
 
 void DaemonClient::sendOutputEdits()
 {
+    m_outputTimer.stop();
     const auto edits = m_outputEdits;
     m_outputEdits.clear();
     for (auto it = edits.begin(); it != edits.end(); ++it) {
@@ -661,7 +758,7 @@ void DaemonClient::sendOutputEdits()
         if (!it.key().isEmpty()) {
             params.insert("device", it.key());
         }
-        request("output.set", params, [this](const QJsonObject &result, const QString &error) {
+        requestLighting("output.set", params, [this](const QJsonObject &result, const QString &error) {
             m_error = error;
             if (error.isEmpty()) {
                 m_output = result.toVariantMap();
@@ -681,7 +778,7 @@ void DaemonClient::resetWhiteBalance()
 void DaemonClient::resetOutput()
 {
     m_outputEdits.remove(QString());
-    request("output.set", OutputCorrection::defaults(),
+    requestLighting("output.set", OutputCorrection::defaults(),
         [this](const QJsonObject &result, const QString &error) {
             m_error = error;
             if (error.isEmpty()) {
@@ -702,7 +799,7 @@ void DaemonClient::resetDeviceOutput(const QString &device)
     for (auto it = defaults.begin(); it != defaults.end(); ++it) {
         params.insert(it.key(), QJsonValue::Null);
     }
-    request("output.set", params, [this](const QJsonObject &result, const QString &error) {
+    requestLighting("output.set", params, [this](const QJsonObject &result, const QString &error) {
         m_error = error;
         if (error.isEmpty()) {
             m_output = result.toVariantMap();
