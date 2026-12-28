@@ -323,15 +323,179 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
             out << Qt::endl;
         }
     };
+    const auto printZones = [&](const QJsonObject &zones) {
+        QTextStream out(stdout);
+        if (options.json) {
+            out << QJsonDocument(zones).toJson(QJsonDocument::Compact) << Qt::endl;
+            return;
+        }
+        out << Cli::humanLayoutZones(zones) << Qt::flush;
+    };
+    const auto fail = [&](const QString &message) {
+        QTextStream(stderr) << message << Qt::endl;
+        app.exit(1);
+    };
     QObject::connect(&client, &DaemonClient::changed, &app, [&] {
         if (!client.connected() || requested) {
             return;
         }
         requested = true;
+        if (options.layoutAction == Cli::LayoutAction::Zones && options.device.isEmpty()) {
+            client.request("layout.zones", {}, [&](const QJsonObject &zones, const QString &failure) {
+                if (!failure.isEmpty()) {
+                    fail(failure);
+                    return;
+                }
+                printZones(zones);
+                app.exit(0);
+            });
+            return;
+        }
         client.request("layout.get", {}, [&](const QJsonObject &layout, const QString &failure) {
-            QString error = failure;
+            if (!failure.isEmpty()) {
+                fail(failure);
+                return;
+            }
+            const bool needsZones = options.layoutAction == Cli::LayoutAction::Zones
+                || options.layoutAction == Cli::LayoutAction::Split
+                || options.layoutAction == Cli::LayoutAction::Rejoin
+                || !options.zone.isEmpty();
+            if (needsZones) {
+                client.request("layout.zones", {}, [&, layout](const QJsonObject &zones, const QString &zoneFailure) {
+                    if (!zoneFailure.isEmpty()) {
+                        fail(zoneFailure);
+                        return;
+                    }
+                    QStringList ids = layout.keys();
+                    for (const auto &key : zones.keys()) {
+                        if (!ids.contains(key)) {
+                            ids.append(key);
+                        }
+                    }
+                    QString error;
+                    const auto id = Cli::resolveDevice(options.device, ids, &error);
+                    if (!error.isEmpty()) {
+                        fail(error);
+                        return;
+                    }
+                    if (options.layoutAction == Cli::LayoutAction::Zones) {
+                        client.request("layout.zones", {{"id", id}}, [&](const QJsonObject &value, const QString &err) {
+                            if (!err.isEmpty()) {
+                                fail(err);
+                                return;
+                            }
+                            printZones(value);
+                            app.exit(0);
+                        });
+                        return;
+                    }
+                    if (options.layoutAction == Cli::LayoutAction::Split) {
+                        client.request("layout.split", {{"id", id}}, [&, id](const QJsonObject &value, const QString &err) {
+                            if (!err.isEmpty()) {
+                                fail(err);
+                                return;
+                            }
+                            printZones({{id, value}});
+                            app.exit(0);
+                        });
+                        return;
+                    }
+                    if (options.layoutAction == Cli::LayoutAction::Rejoin) {
+                        client.request("layout.rejoin", {{"id", id}}, [&](const QJsonObject &, const QString &err) {
+                            if (!err.isEmpty()) {
+                                fail(err);
+                                return;
+                            }
+                            client.request("layout.get", {}, [&](const QJsonObject &value, const QString &getErr) {
+                                if (!getErr.isEmpty()) {
+                                    fail(getErr);
+                                    return;
+                                }
+                                print(value);
+                                app.exit(0);
+                            });
+                        });
+                        return;
+                    }
+                    if (options.reset) {
+                        client.request("layout.reset", {{"id", id}, {"zone", options.zone}},
+                            [&, id](const QJsonObject &, const QString &err) {
+                                if (!err.isEmpty()) {
+                                    fail(err);
+                                    return;
+                                }
+                                client.request("layout.zones", {{"id", id}},
+                                    [&](const QJsonObject &value, const QString &getErr) {
+                                        if (!getErr.isEmpty()) {
+                                            fail(getErr);
+                                            return;
+                                        }
+                                        printZones(value);
+                                        app.exit(0);
+                                    });
+                            });
+                        return;
+                    }
+                    client.request("layout.zones", {{"id", id}}, [&, id](const QJsonObject &deviceZones, const QString &err) {
+                        if (!err.isEmpty()) {
+                            fail(err);
+                            return;
+                        }
+                        QJsonObject foundZone;
+                        for (const auto &entry : deviceZones.value(id).toObject().value("zones").toArray()) {
+                            if (entry.toObject().value("id") == options.zone) {
+                                foundZone = entry.toObject();
+                                break;
+                            }
+                        }
+                        if (foundZone.isEmpty()) {
+                            fail(QObject::tr("Unknown zone: %1").arg(options.zone));
+                            return;
+                        }
+                        if (options.assignments.isEmpty()) {
+                            auto filtered = deviceZones.value(id).toObject();
+                            filtered.insert("zones", QJsonArray{foundZone});
+                            printZones({{id, filtered}});
+                            app.exit(0);
+                            return;
+                        }
+                        QJsonObject placement;
+                        for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
+                            placement.insert(field, foundZone.value(field).toDouble());
+                        }
+                        for (const auto &assignment : options.assignments) {
+                            const auto name = assignment.section('=', 0, 0);
+                            bool ok = false;
+                            const double value = assignment.section('=', 1).toDouble(&ok);
+                            if (!placement.contains(name) || !ok || !std::isfinite(value)) {
+                                fail(QObject::tr("Invalid placement assignment: %1").arg(assignment));
+                                return;
+                            }
+                            placement.insert(name, value);
+                        }
+                        client.request("layout.set", {{"id", id}, {"zone", options.zone}, {"placement", placement}},
+                            [&, id](const QJsonObject &, const QString &setErr) {
+                                if (!setErr.isEmpty()) {
+                                    fail(setErr);
+                                    return;
+                                }
+                                client.request("layout.zones", {{"id", id}},
+                                    [&](const QJsonObject &value, const QString &getErr) {
+                                        if (!getErr.isEmpty()) {
+                                            fail(getErr);
+                                            return;
+                                        }
+                                        printZones(value);
+                                        app.exit(0);
+                                    });
+                            });
+                    });
+                });
+                return;
+            }
+            QString error;
             QString id;
-            if (!options.device.isEmpty() && error.isEmpty()) {
+            if (!options.device.isEmpty()) {
                 id = Cli::resolveDevice(options.device, layout.keys(), &error);
             }
             QJsonObject params;
@@ -356,8 +520,7 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
                 params.insert("placement", placement);
             }
             if (!error.isEmpty()) {
-                QTextStream(stderr) << error << Qt::endl;
-                app.exit(1);
+                fail(error);
                 return;
             }
             if (!options.reset && options.assignments.isEmpty()) {
@@ -368,14 +531,12 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
             client.request(options.reset ? "layout.reset" : "layout.set", params,
                 [&](const QJsonObject &, const QString &error) {
                     if (!error.isEmpty()) {
-                        QTextStream(stderr) << error << Qt::endl;
-                        app.exit(1);
+                        fail(error);
                         return;
                     }
                     client.request("layout.get", {}, [&](const QJsonObject &value, const QString &error) {
                         if (!error.isEmpty()) {
-                            QTextStream(stderr) << error << Qt::endl;
-                            app.exit(1);
+                            fail(error);
                             return;
                         }
                         print(value);
@@ -547,7 +708,9 @@ int main(int argc, char *argv[])
                                           "effect [id] [name=value ...] [--json] | "
                                           "output [--device id] [gamma=value saturation=value brightness=value "
                                           "red=value green=value blue=value] [--json] | "
-                                          "layout [reset] [device-id] [field=value ...] [--json] | "
+                                          "layout [zones [device-id] | split <device-id> | rejoin <device-id> | "
+                                          "reset [device-id] [--zone zone-id] | "
+                                          "[device-id] [--zone zone-id] [field=value ...]] [--json] | "
                                           "--help | --version]") << Qt::endl;
         return 0;
     case Cli::Command::Version:

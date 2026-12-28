@@ -148,6 +148,28 @@ coordinates; LED points clamp to the canvas before footprint sampling.
 Devices are drawn and hit-tested in sorted ID order, with the last ID topmost.
 The canvas itself is never mirrored in right-to-left locales.
 
+A plugin may optionally declare named zones, each with a stable ID, its own
+grid and the subset of LED indices it owns (see [PLUGIN-API.md](PLUGIN-API.md)).
+Every device starts whole (one placement). A zoned device can be split into
+its zones so each zone has its own placement, and rejoined back to its whole
+placement. Splitting affects only sampling: `Sampler::sampleZones` samples each
+zone with its placement and reassembles one flat color list in `LedNames` order,
+so plugin packets do not change.
+
+On a device's first split, each non-empty zone receives the exact rotated
+sub-rectangle its LEDs occupied inside the whole device's effective placement
+(stored or automatic), preserving cell dimensions. A zone that has not moved since is sampled with the
+whole device's geometry, so no LED changes color.
+Empty zones (such as unused channels or headers) receive the whole device's
+placement until moved and affect no LEDs. Because splitting a small or
+edge-hanging whole device produces zones smaller than 0.02 or with centers
+outside `[0, 1]`, zone placements accept width and height in `[1e-7, 4]` and
+unrotated centers in `[-3, 4]` on both axes (whole-device placements keep
+`[0.02, 4]` and `[0, 1]`). Zone placements are keyed by stable zone ID and
+survive LED-count changes (including to zero and back), daemon restarts and
+unplugged devices. Rejoining restores the device's whole placement (or
+automatic placement if none was stored).
+
 The window paints the preview, outlines, labels, handles and LED dots in one
 LayoutEditor QQuickPaintedItem. QML owns shortcuts and numeric controls; C++
 owns geometry and edits. Drag edits update locally immediately, coalesce every
@@ -397,7 +419,7 @@ A lock file serializes startup. An existing listener is preserved; a stale
 socket is removed. The daemon removes its socket on graceful shutdown.
 
 Messages are newline-delimited UTF-8 JSON objects. Request lines are limited to
-1 MiB before the newline; clients accept reply lines up to 4 MiB. Connections support multiple requests and concurrent clients.
+1 MiB before the newline; clients accept reply lines up to 8 MiB. Connections support multiple requests and concurrent clients.
 Requests have `{"id": <any JSON value>, "method": "<name>", "params": {}}`;
 `params` is optional (defaults to `{}`) and must be an object. Extra parameter
 keys are ignored for forward compatibility. Responses echo `id` with either
@@ -417,9 +439,12 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected device ID containing effective `{x, y, width, height, rotation, automatic}` |
-| `layout.set` | Params: `{id, placement: {x, y, width, height, rotation}}`; returns the normalized placement |
-| `layout.reset` | Params: `{id?}`; removes one stored placement, or all (including absent devices); returns `{}` |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` |
+| `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, size, ledCount, x, y, width, height, rotation, automatic}]}` |
+| `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement) and returns its zone entry |
+| `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
+| `layout.set` | Params: `{id, zone?, placement: {x, y, width, height, rotation}}`; sets a whole device or one zone and returns the normalized placement |
+| `layout.reset` | Params: `{id?, zone?}`; resets one zone, one device (and its zone state), or all devices; returns `{}` |
 | `effect.get` | Active effect ID and parameter specs with values |
 | `effect.set` | Params: `{"id":"rainbow","parameters":{"speed":0.5}}`; either field may be omitted, but not both; updates merge into remembered values and return active state |
 | `color.get` | `{"color":"#rrggbb"}` |
@@ -443,12 +468,14 @@ Worker-only refreshes and polls contribute no `measuredFps`. `idle` can change
 when a worker reports a device state transition.
 
 `devices.list` returns compact device summaries: id, name, plugin, type, state,
-error, size, ledCount and parameters, without per-LED metadata. `devices.get {"id":"…"}`
-returns one device with those fields and its `leds` array. The window fetches details
+error, size, ledCount, parameters and (when declared) compact `zones` entries
+(`id`, `name`, `size`, `ledCount`), without per-LED metadata. `devices.get {"id":"…"}`
+returns one device with those fields, its `leds` array and full `zones` entries
+including `leds` indices and `positions`. The window fetches details
 in C++ for its existing layout-editor device property; `omaneon device <id> --json`
 also fetches details. The host accepts at most 8192 LEDs per device and at most
 64 UTF-8 bytes per LED name. Even maximally JSON-escaped names fit within the
-4 MiB reply limit for one layout; listing many layouts does not multiply LED metadata.
+8 MiB reply limit for one layout; listing many layouts does not multiply LED metadata.
 
 `devices.setProperty` requires nonempty string `id` and `property` and a `value`
 whose type and bounds follow the plugin spec. Invalid updates never fail a
@@ -477,12 +504,26 @@ The window subscribes to canvas frames while it is visible and unsubscribes when
 is hidden, minimized or closed. Parameter controls coalesce edits every 60 ms on the C++ client. CLI status emits a single object containing `running: true`
 and the status fields, or `{"running":false}` when no daemon is listening.
 
-Layout set requires a connected exact device ID and all five finite numeric
-fields. Width and height are in [0.02, 4]; the unrotated rectangle center
-(x + width/2, y + height/2) must lie in [0, 1] on both axes. Rotation normalizes
-to [0, 360). Invalid edits return invalid_params; unknown set IDs return
-device_not_found. Reset also accepts an absent ID to forget its placement.
-Set/reset change the layout used by the very next rendered frame.
+Layout set requires a known device ID and all five finite numeric
+fields. For whole devices, width and height are in [0.02, 4] and the unrotated
+rectangle center (x + width/2, y + height/2) must lie in [0, 1] on both axes.
+When `zone` is supplied, width and height are in [1e-7, 4] and the unrotated
+center must lie in [-3, 4] on both axes. Rotation normalizes
+to [0, 360). Invalid edits or unknown zones return `invalid_params`; unknown
+device IDs return `device_not_found`. `layout.split` returns `invalid_params`
+when a device declares no zones. Reset also accepts an absent device or zone
+and resets its stored geometry to the full canvas so it stays arrangeable.
+Set, split, rejoin and reset change the layout used by the very next rendered
+frame.
+
+The `omaneon layout` CLI exposes zone operations alongside whole-device
+placement, all supporting `--json`:
+
+- `omaneon layout zones [device-id] [--json]` — list zones, split state and placements
+- `omaneon layout split <device-id> [--json]` — split a device into its zones
+- `omaneon layout rejoin <device-id> [--json]` — rejoin a device to its whole placement
+- `omaneon layout <device-id> --zone <zone-id> [field=value ...] [--json]` — show or place one zone
+- `omaneon layout reset <device-id> --zone <zone-id> [--json]` — reset one zone
 
 ## State
 
@@ -490,9 +531,12 @@ Set/reset change the layout used by the very next rendered frame.
 set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
 fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
-`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}}`.
-Disconnected device placements are retained. Invalid layout files are renamed
-to `layout.json.bad`; automatic bands are then used.
+`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}}`.
+Existing `layout.json` files without `zones` load without loss. Disconnected
+device and zone placements are retained. Invalid layout files are renamed
+to `layout.json.bad`; automatic bands are then used. Invalid `zones` entries log a
+warning and are skipped; the valid ones are kept and the original file is copied
+to `layout.json.bad`.
 Changes are debounced for 500 ms, committed with QSaveFile, and flushed on clean
 shutdown. Corrupt or unsupported state is renamed to `state.json.bad`; defaults
 are used. Storage failures warn once and leave the daemon running in memory.

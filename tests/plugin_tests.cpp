@@ -99,6 +99,13 @@ private slots:
         QCOMPARE(host.metadata().type, QString("virtual"));
         QCOMPARE(host.metadata().size, QSize(4, 1));
         QCOMPARE(host.metadata().parameters.size(), 2);
+        QCOMPARE(host.metadata().zones.size(), 2);
+        QCOMPARE(host.metadata().zones[0].id, QString("left"));
+        QCOMPARE(host.metadata().zones[0].name, QString("Left"));
+        QCOMPARE(host.metadata().zones[0].size, QSize(2, 1));
+        QCOMPARE(host.metadata().zones[0].leds, QList<int>({0, 1}));
+        QCOMPARE(host.metadata().zones[1].id, QString("right"));
+        QCOMPARE(host.metadata().zones[1].leds, QList<int>({2, 3}));
         QVERIFY(host.initialize());
         QVERIFY2(host.render({{1,2,3}, {4,5,6}, {7,8,9}, {10,11,12}}), qPrintable(host.error()));
         QCOMPARE(transport.packets.last().bytes, QByteArray::fromHex("a50102030405060708090a0b0c"));
@@ -109,9 +116,251 @@ private slots:
         QVERIFY2(host.render({{1,2,3}, {4,5,6}, {7,8,9}, {10,11,12}}), qPrintable(host.error()));
         QCOMPARE(host.metadata().ledNames.size(), 2);
         QCOMPARE(host.metadata().size, QSize(2, 1));
-        QVERIFY(host.render({{1,2,3}, {4,5,6}}));
+        QCOMPARE(host.metadata().zones[0].leds, QList<int>({0}));
+        QCOMPARE(host.metadata().zones[1].leds, QList<int>({1}));
+        QVERIFY(host.setProperty("ledCount", 1));
+        QVERIFY2(host.render({{1,2,3}, {4,5,6}}), qPrintable(host.error()));
+        QVERIFY(host.metadata().zones[0].leds.isEmpty());
+        QCOMPARE(host.metadata().zones[0].size, QSize(1, 1));
+        QCOMPARE(host.metadata().zones[1].leds, QList<int>({0}));
+        QVERIFY(host.render({{1,2,3}}));
         QVERIFY(host.shutdown(false));
-        QVERIFY(!host.render({{1,2,3}, {4,5,6}}));
+        QVERIFY(!host.render({{1,2,3}}));
+    }
+
+    void zonesMetadata_data()
+    {
+        QTest::addColumn<QString>("replace");
+        QTest::addColumn<QString>("with");
+        QTest::addColumn<QString>("extra");
+        QTest::addColumn<bool>("accepted");
+        QTest::addColumn<QString>("error");
+        auto row = [](const char *name, QString replace, QString with, QString extra,
+                      bool accepted, QString error = {}) {
+            QTest::newRow(name) << replace << with << extra << accepted << error;
+        };
+        row("absent", {}, {}, {}, true);
+        row("empty-array", {}, {}, "export function Zones() { return []; }", true);
+        row("two-zones", {}, {}, R"JS(
+export function Zones() {
+    return [
+        {id: 'ch1', name: 'Channel 1', size: [1, 1], leds: [0], positions: [[0, 0]]},
+        {id: 'ch2', name: 'Channel 2', size: [1, 1], leds: [1], positions: [[0, 0]]}
+    ];
+}
+)JS", true);
+        row("empty-zone-included", {}, {}, R"JS(
+export function Zones() {
+    return [
+        {id: 'ch1', name: 'Channel 1', size: [2, 1], leds: [0, 1], positions: [[0, 0], [1, 0]]},
+        {id: 'ch2', name: 'Channel 2', size: [1, 1], leds: [], positions: []}
+    ];
+}
+)JS", true);
+        row("all-empty-zones",
+            "export function LedNames() { return ['A', 'B']; }\n"
+            "export function LedPositions() { return [[0,0], [1,0]]; }",
+            "export function LedNames() { return []; }\n"
+            "export function LedPositions() { return []; }",
+            R"JS(
+export function Zones() {
+    return [
+        {id: 'ch1', name: 'Channel 1', size: [1, 1], leds: [], positions: []},
+        {id: 'ch2', name: 'Channel 2', size: [1, 1], leds: [], positions: []}
+    ];
+}
+)JS", true);
+        row("swapped-positions", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[2,1],leds:[0,1],positions:[[1,0],[0,0]]}]; }",
+            false, "part of the device grid");
+        row("zone-larger-than-device", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[8,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "part of the device grid");
+        row("not-callable", {}, {}, "export const Zones = [];", false, "Zones");
+        row("non-array", {}, {}, "export function Zones() { return {}; }", false, "Zones");
+        row("too-many-zones", {}, {},
+            "export function Zones() { return Array(257).fill({}); }", false, "256");
+        row("throws-error", {}, {},
+            "export function Zones() { throw new Error('zone boom'); }", false, "zone boom");
+        row("throws-primitive", {}, {},
+            "export function Zones() { throw 'zone primitive'; }", false, "zone primitive");
+        row("element-null", {}, {}, "export function Zones() { return [null]; }", false, "object");
+        row("element-array", {}, {}, "export function Zones() { return [[]]; }", false, "object");
+        row("empty-id", {}, {},
+            "export function Zones() { return [{id:'',name:'A',size:[2,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "id");
+        row("bad-id-char", {}, {},
+            "export function Zones() { return [{id:'a/b',name:'A',size:[2,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "id");
+        row("bad-id-leading-dash", {}, {},
+            "export function Zones() { return [{id:'-a',name:'A',size:[2,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "id");
+        row("duplicate-id", {}, {}, R"JS(
+export function Zones() {
+    return [
+        {id: 'ch1', name: 'First', size: [1, 1], leds: [0], positions: [[0, 0]]},
+        {id: 'ch1', name: 'Second', size: [1, 1], leds: [1], positions: [[0, 0]]}
+    ];
+}
+)JS", false, "Duplicate zone id");
+        row("empty-name", {}, {},
+            "export function Zones() { return [{id:'a',name:'',size:[2,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "name");
+        row("long-name", {}, {},
+            "export function Zones() { return [{id:'a',name:'x'.repeat(65),size:[2,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "64 UTF-8 bytes");
+        row("bad-size", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[0,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "size");
+        row("unknown-led-high", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[2,1],leds:[0,2],positions:[[0,0],[1,0]]}]; }",
+            false, "unknown LED");
+        row("unknown-led-negative", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[2,1],leds:[-1,1],positions:[[0,0],[1,0]]}]; }",
+            false, "unknown LED");
+        row("unknown-led-fraction", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[2,1],leds:[0.5,1],positions:[[0,0],[1,0]]}]; }",
+            false, "unknown LED");
+        row("repeated-led-same-zone", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[2,1],leds:[0,0],positions:[[0,0],[1,0]]}]; }",
+            false, "repeats LED");
+        row("repeated-led-across-zones", {}, {}, R"JS(
+export function Zones() {
+    return [
+        {id: 'a', name: 'A', size: [2, 1], leds: [0, 1], positions: [[0, 0], [1, 0]]},
+        {id: 'b', name: 'B', size: [1, 1], leds: [1], positions: [[0, 0]]}
+    ];
+}
+)JS", false, "repeats LED");
+        row("uncovered-led", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[1,1],leds:[0],positions:[[0,0]]}]; }",
+            false, "missing LED");
+        row("positions-mismatch", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[2,1],leds:[0,1],positions:[[0,0]]}]; }",
+            false, "positions");
+        row("position-out-of-zone-size", {}, {},
+            "export function Zones() { return [{id:'a',name:'A',size:[1,1],leds:[0,1],positions:[[0,0],[1,0]]}]; }",
+            false, "positions[1]");
+    }
+
+    void zonesMetadata()
+    {
+        QFETCH(QString, replace);
+        QFETCH(QString, with);
+        QFETCH(QString, extra);
+        QFETCH(bool, accepted);
+        QFETCH(QString, error);
+        const QString path = plugin(extra, replace, with);
+        PluginHost host;
+        QCOMPARE(host.load(path), accepted);
+        PluginMetadata metadata;
+        QString probeError;
+        QCOMPARE(PluginHost::probe(path, &metadata, &probeError), accepted);
+        if (!accepted) {
+            QVERIFY(host.failed());
+            QVERIFY2(host.error().contains(error), qPrintable(host.error()));
+            QVERIFY2(probeError.contains(error), qPrintable(probeError));
+        }
+    }
+
+    void zonesRuntimeUpdate()
+    {
+        // Shrinking a channel to 0 LEDs and growing it back updates zones while keeping flat colors.
+        VirtualTransport transport;
+        PluginHost host(&transport);
+        const QString path = plugin(R"JS(
+export function ControllableParameters() {
+    return [{property: 'c1Count', label: 'Ch1', type: 'number', default: 2, min: 0, max: 4, step: 1}];
+}
+export function Zones() {
+    const l1 = [], p1 = [];
+    for (let i = 0; i < c1; ++i) { l1.push(i); p1.push([i, 0]); }
+    const l2 = [], p2 = [];
+    for (let i = 0; i < c2; ++i) { l2.push(c1 + i); p2.push([i, 0]); }
+    return [
+        {id: 'ch1', name: 'Channel 1', size: [Math.max(1, c1), 1], leds: l1, positions: p1},
+        {id: 'ch2', name: 'Channel 2', size: [Math.max(1, c2), 1], leds: l2, positions: p2}
+    ];
+}
+)JS",
+            "export function Size() { return [2, 1]; }\n"
+            "export function LedNames() { return ['A', 'B']; }\n"
+            "export function LedPositions() { return [[0,0], [1,0]]; }\n"
+            "export function Initialize() { }\n"
+            "export function Render() { }",
+            R"JS(
+let c1 = 2, c2 = 1;
+export function Size() { return [Math.max(1, c1, c2), 2]; }
+export function LedNames() {
+    const out = [];
+    for (let i = 0; i < c1; ++i) out.push('C1-' + i);
+    for (let i = 0; i < c2; ++i) out.push('C2-' + i);
+    return out;
+}
+export function LedPositions() {
+    const out = [];
+    for (let i = 0; i < c1; ++i) out.push([i, 0]);
+    for (let i = 0; i < c2; ++i) out.push([i, 1]);
+    return out;
+}
+export function Initialize() { }
+export function Render() {
+    if (c1 !== c1Count) {
+        c1 = c1Count;
+        device.setLeds([], []);
+        device.setSize(Size());
+        device.setLeds(LedNames(), LedPositions());
+        device.setZones(Zones());
+    }
+    const rgb = device.colors();
+    device.write([0xaa].concat(rgb), rgb.length + 1);
+}
+)JS");
+        QVERIFY2(host.load(path), qPrintable(host.error()));
+        QVERIFY(host.initialize());
+        QVERIFY(host.render({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}));
+        QCOMPARE(transport.packets.last().bytes, QByteArray::fromHex("aa010203040506070809"));
+        QVERIFY(host.setProperty("c1Count", 0));
+        QVERIFY2(host.render({{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}), qPrintable(host.error()));
+        QCOMPARE(host.metadata().ledNames.size(), 1);
+        QVERIFY(host.metadata().zones[0].leds.isEmpty());
+        QCOMPARE(host.metadata().zones[1].leds, QList<int>({0}));
+        QVERIFY(host.render({{9, 8, 7}}));
+        QCOMPARE(transport.packets.last().bytes, QByteArray::fromHex("aa090807"));
+        QVERIFY(host.setProperty("c1Count", 3));
+        QVERIFY2(host.render({{9, 8, 7}}), qPrintable(host.error()));
+        QCOMPARE(host.metadata().ledNames.size(), 4);
+        QCOMPARE(host.metadata().zones[0].leds, QList<int>({0, 1, 2}));
+        QCOMPARE(host.metadata().zones[1].leds, QList<int>({3}));
+
+        // Forgetting device.setZones() after device.setLeds() fails the host.
+        PluginHost forgotten;
+        QVERIFY(forgotten.load(plugin(R"JS(
+export function Zones() {
+    return [{id: 'all', name: 'All', size: [2, 1], leds: [0, 1], positions: [[0, 0], [1, 0]]}];
+}
+)JS", "export function Initialize() { }",
+            "export function Initialize() { device.setLeds(['Only'], [[0, 0]]); }")));
+        QVERIFY(!forgotten.initialize());
+        QVERIFY(forgotten.failed());
+        QVERIFY2(forgotten.error().contains("setZones"), qPrintable(forgotten.error()));
+
+        // Invalid setZones fails the host even when caught in JS and keeps previous zones intact.
+        PluginHost caught;
+        QVERIFY(caught.load(plugin(R"JS(
+export function Zones() {
+    return [{id: 'all', name: 'All', size: [2, 1], leds: [0, 1], positions: [[0, 0], [1, 0]]}];
+}
+)JS", "export function Initialize() { }", R"JS(
+export function Initialize() {
+    try { device.setZones([{id: 'bad', name: 'Bad', size: [1, 1], leds: [99], positions: [[0, 0]]}]); }
+    catch (e) {}
+}
+)JS")));
+        QVERIFY(!caught.initialize());
+        QVERIFY(caught.failed());
+        QCOMPARE(caught.metadata().zones.size(), 1);
+        QCOMPARE(caught.metadata().zones[0].id, QString("all"));
     }
 
     void invalidMetadata_data()

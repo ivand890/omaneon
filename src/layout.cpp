@@ -7,6 +7,13 @@ namespace {
 // Each LED shows the average of its grid cell. A cell much wider than this mixes most
 // of an effect's colors into one washed-out tone.
 constexpr double MaxAutomaticCellWidth = 0.125;
+// Splitting a minimum-size (0.02) device with up to 65536 cells or a rotated 4x4
+// edge-hanging device produces smaller zones and centers outside [0, 1].
+constexpr double MinDeviceSize = 0.02;
+constexpr double MinZoneSize = 1e-7;
+constexpr double MaxSize = 4.0;
+constexpr double MinZoneCenter = -3.0;
+constexpr double MaxZoneCenter = 4.0;
 }
 
 QJsonObject Layout::toJson() const
@@ -20,30 +27,127 @@ QJsonObject Layout::toJson() const
     return json;
 }
 
+QJsonObject Layout::zonesToJson() const
+{
+    QJsonObject result;
+    for (auto it = zones.cbegin(); it != zones.cend(); ++it) {
+        if (!it->split && it->placements.isEmpty()) {
+            continue;
+        }
+        QJsonObject zonePlacements;
+        for (auto z = it->placements.cbegin(); z != it->placements.cend(); ++z) {
+            zonePlacements.insert(z.key(), json(z.value()));
+        }
+        result.insert(it.key(), QJsonObject{{"split", it->split}, {"placements", zonePlacements}});
+    }
+    return result;
+}
+
+bool Layout::placementFromJson(const QJsonObject &object, Placement *out, QString *error, bool zone)
+{
+    const QStringList fields{"x", "y", "width", "height", "rotation"};
+    bool valid = object.size() == fields.size();
+    for (const auto &field : fields) {
+        valid = valid && object.value(field).isDouble()
+            && std::isfinite(object.value(field).toDouble());
+    }
+    const Placement p{object.value("x").toDouble(), object.value("y").toDouble(),
+                      object.value("width").toDouble(), object.value("height").toDouble(),
+                      object.value("rotation").toDouble()};
+    const double cx = p.x + p.width / 2;
+    const double cy = p.y + p.height / 2;
+    const double minSize = zone ? MinZoneSize : MinDeviceSize;
+    const double minCenter = zone ? MinZoneCenter : 0.0;
+    const double maxCenter = zone ? MaxZoneCenter : 1.0;
+    if (!valid || p.width < minSize || p.width > MaxSize || p.height < minSize || p.height > MaxSize
+        || cx < minCenter || cx > maxCenter || cy < minCenter || cy > maxCenter) {
+        if (error) {
+            *error = QObject::tr("Invalid placement");
+        }
+        return false;
+    }
+    *out = rotate(p, 0, false);
+    return true;
+}
+
 bool Layout::fromJson(const QJsonObject &json, Layout *out, QString *error)
 {
-    Layout candidate;
+    QMap<QString, Placement> candidate;
     for (auto it = json.begin(); it != json.end(); ++it) {
-        const auto object = it.value().toObject();
-        const QStringList fields{"x", "y", "width", "height", "rotation"};
-        bool valid = !it.key().isEmpty() && it.value().isObject() && object.size() == fields.size();
-        for (const auto &field : fields) {
-            valid = valid && object.value(field).isDouble() && std::isfinite(object.value(field).toDouble());
-        }
-        Placement p{object.value("x").toDouble(), object.value("y").toDouble(),
-                    object.value("width").toDouble(), object.value("height").toDouble(),
-                    object.value("rotation").toDouble()};
-        const double cx = p.x + p.width / 2;
-        const double cy = p.y + p.height / 2;
-        if (!valid || p.width < 0.02 || p.width > 4 || p.height < 0.02 || p.height > 4
-            || cx < 0 || cx > 1 || cy < 0 || cy > 1) {
-            *error = QObject::tr("Invalid placement: %1").arg(it.key());
+        Placement p;
+        QString detail;
+        if (it.key().isEmpty() || !it.value().isObject()
+            || !placementFromJson(it.value().toObject(), &p, &detail, false)) {
+            if (error) {
+                *error = QObject::tr("Invalid placement: %1").arg(it.key());
+            }
             return false;
         }
-        candidate.placements.insert(it.key(), rotate(p, 0, false));
+        candidate.insert(it.key(), p);
     }
-    *out = candidate;
+    out->placements = std::move(candidate);
     return true;
+}
+
+bool Layout::zonesFromJson(const QJsonObject &json, QMap<QString, ZoneLayout> *out, QString *error)
+{
+    QMap<QString, ZoneLayout> candidate;
+    QString detail;
+    for (auto it = json.begin(); it != json.end(); ++it) {
+        const auto entry = it.value().toObject();
+        if (it.key().isEmpty() || !entry.value("split").isBool()
+            || !entry.value("placements").isObject()) {
+            detail = QObject::tr("Invalid zone layout: %1").arg(it.key());
+            continue;
+        }
+        ZoneLayout deviceZones;
+        deviceZones.split = entry.value("split").toBool();
+        const auto zonePlacements = entry.value("placements").toObject();
+        for (auto z = zonePlacements.begin(); z != zonePlacements.end(); ++z) {
+            Placement p;
+            if (z.key().isEmpty() || !placementFromJson(z.value().toObject(), &p, nullptr, true)) {
+                detail = QObject::tr("Invalid zone placement: %1/%2").arg(it.key(), z.key());
+                continue;
+            }
+            deviceZones.placements.insert(z.key(), p);
+        }
+        candidate.insert(it.key(), std::move(deviceZones));
+    }
+    *out = std::move(candidate);
+    if (error && !detail.isEmpty()) {
+        *error = detail;
+    }
+    return detail.isEmpty();
+}
+
+Placement Layout::zonePlacementFromWhole(const QJsonObject &device, const QJsonObject &zone,
+                                         const Placement &whole)
+{
+    const auto wholeSize = device.value("size").toArray();
+    const double wholeW = wholeSize.size() == 2 ? wholeSize[0].toDouble() : 0;
+    const double wholeH = wholeSize.size() == 2 ? wholeSize[1].toDouble() : 0;
+    const auto zoneLeds = zone.value("leds").toArray();
+    const auto zonePositions = zone.value("positions").toArray();
+    const auto deviceLeds = device.value("leds").toArray();
+    const auto zoneSize = zone.value("size").toArray();
+    const double zoneW = zoneSize.size() == 2 ? zoneSize[0].toDouble() : 0;
+    const double zoneH = zoneSize.size() == 2 ? zoneSize[1].toDouble() : 0;
+    if (wholeW <= 0 || wholeH <= 0 || zoneW <= 0 || zoneH <= 0
+        || zoneLeds.isEmpty() || zoneLeds.size() != zonePositions.size()) {
+        // Empty zones have no cells in the whole grid; use the full rectangle until moved.
+        return rotate(whole, 0, false);
+    }
+    // PluginHost guarantees that a zone is a rectangular part of the device grid,
+    // so any of its LEDs tells where the zone starts.
+    const auto first = deviceLeds.at(zoneLeds[0].toInt(-1)).toObject();
+    const auto position = zonePositions[0].toArray();
+    const double offsetX = first.value("x").toDouble() - position.at(0).toDouble();
+    const double offsetY = first.value("y").toDouble() - position.at(1).toDouble();
+    const double w = whole.width * (zoneW / wholeW);
+    const double h = whole.height * (zoneH / wholeH);
+    const QPointF localCenter((offsetX + zoneW / 2.0) / wholeW, (offsetY + zoneH / 2.0) / wholeH);
+    const QPointF center = map(whole, localCenter);
+    return rotate({center.x() - w / 2.0, center.y() - h / 2.0, w, h, whole.rotation}, 0, false);
 }
 
 Placement Layout::placement(const QString &id, const QJsonArray &devices) const
@@ -65,6 +169,29 @@ Placement Layout::placement(const QString &id, const QJsonArray &devices) const
     ids.sort();
     const int count = qMax(1, ids.size());
     return {(1 - width) / 2, double(qMax(0, ids.indexOf(id))) / count, width, 1.0 / count, 0};
+}
+
+Placement Layout::zonePlacement(const QString &deviceId, const QString &zoneId,
+                                const QJsonArray &devices) const
+{
+    const auto it = zones.constFind(deviceId);
+    if (it != zones.cend() && it->placements.contains(zoneId)) {
+        return it->placements.value(zoneId);
+    }
+    const Placement whole = placement(deviceId, devices);
+    for (const auto &value : devices) {
+        const auto device = value.toObject();
+        if (device.value("id") != deviceId) {
+            continue;
+        }
+        for (const auto &zoneValue : device.value("zones").toArray()) {
+            const auto zone = zoneValue.toObject();
+            if (zone.value("id") == zoneId) {
+                return zonePlacementFromWhole(device, zone, whole);
+            }
+        }
+    }
+    return whole;
 }
 
 

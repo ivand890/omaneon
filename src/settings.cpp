@@ -61,6 +61,12 @@ void Settings::warn(const QString &message)
     }
 }
 
+void Settings::backup()
+{
+    QFile::remove(m_path + ".bad");
+    QFile::copy(m_path, m_path + ".bad");
+}
+
 void Settings::setState(const QJsonObject &state)
 {
     if (state == m_state) {

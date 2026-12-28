@@ -92,6 +92,8 @@ private:
     bool m_screenDenied = false;
     void wake();
     void saveState();
+    void saveLayout(const QJsonObject &names, const QJsonObject &zoneNames);
+    QJsonObject deviceZonesJson(const QString &id, const QJsonArray &devices) const;
     bool selectEffect(const QString &id, const QJsonObject &updates, QString *error);
     void restoreDevices();
     SleepNotifier *m_sleep = nullptr;

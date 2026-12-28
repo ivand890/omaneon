@@ -21,6 +21,7 @@ parameter globals before initialization.
 | `Size()` | `[width, height]`: integer cell counts, each 1–65536. |
 | `LedNames()` | Array of nonempty strings, at most 65536 entries; may be empty. |
 | `LedPositions()` | Array of `[x, y]` integer cells inside Size, matching LedNames length. |
+| `Zones()` | Optional array of at most 256 zone specs; absent or `[]` means no zones. |
 | `ControllableParameters()` | Optional array of parameter specs, at most 256; absent means `[]`. |
 | `RefreshInterval()` | Optional integer milliseconds, 100–60000 inclusive, for running refreshes and absent polls. Read once at load time, including probes. A wrong type, out-of-range value or exception fails loading. |
 | `Validate(endpoint)` | Optional, hid only: boolean indicating whether to open this endpoint. |
@@ -64,6 +65,33 @@ loading. `setProperty` rejects unknown names and invalid values without failing
 the device. Successful updates immediately change both `device.property(name)`
 and the matching global. Plugins must not assign to parameter globals.
 
+`Zones()` is optional. A plugin that omits it or returns `[]` works as a single
+whole device. When `Zones()` returns a nonempty array, each entry is an object
+with these required fields:
+
+- `id`: unique ASCII identifier matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`,
+  stable across label and LED-count changes.
+- `name`: nonempty display string, at most 64 UTF-8 bytes.
+- `size`: `[width, height]` integer cell counts, each 1–65536, defining the
+  zone's own grid.
+- `leds`: array of integer indices into `LedNames()` (`0..LedNames().length - 1`),
+  at most 8192 entries; may be empty (for example an unused channel or header).
+- `positions`: array of `[x, y]` integer cells inside the zone's `size`,
+  matching `leds` length.
+
+A zone with LEDs must be a rectangular part of the device grid: its `size` has
+to fit inside `Size()`, and every LED's zone position must equal its device
+position minus the zone's top-left cell. Splitting a device therefore leaves
+every LED in place.
+
+Extra fields on zone specs are reserved and ignored. When zones are declared,
+every LED index in `0..LedNames().length - 1` must appear in exactly one zone.
+Duplicate zone IDs, unknown or repeated LED indices, uncovered LEDs, invalid
+sizes or out-of-range zone positions fail loading (and probing) with a clear
+error. Empty zones are valid, including when `LedNames()` is empty. Splitting a
+device affects only canvas sampling: the plugin still receives one flat color
+list in `LedNames()` order via `device.colors()` and `device.color(x, y)`.
+
 ## Host global: device
 
 No extensions are installed. The standard QJSEngine ECMAScript globals remain
@@ -80,7 +108,8 @@ closure; only the following members are exposed.
 | `color(x, y)` | Return `[r,g,b]` for a cell in the current frame; missing or out-of-range cell returns black. |
 | `colors()` | Plain flat array `[r,g,b,...]` in LedNames order. |
 | `setLeds(names, positions)` | Replace LED names and positions together, using the metadata rules. |
-| `setSize([width, height])` | Replace grid size; every existing LED must still fit. |
+| `setSize([width, height])` | Replace grid size; every existing LED must still fit. With active zones, call `setZones` afterwards. |
+| `setZones(zones)` | Replace zone declarations atomically, validated against the current LEDs using the `Zones()` rules. |
 | `setAbsent(absent)` | Report whether the device is temporarily absent. Accepts only `true` or `false` and can be called only during Initialize or Render, including refreshes and polls. |
 | `pause(ms)` | Block for an integer duration, 0–1000 ms, interruptible by the watchdog. |
 | `log(message)` | Emit a host message signal. |
@@ -114,8 +143,11 @@ Layout updates are atomic per operation. Invalid updates fail the host even if
 JavaScript catches the resulting Error. Clear LEDs before shrinking a grid if
 existing positions would otherwise lie outside it. A successful setLeds clears
 the current frame to black, preventing old colors from being assigned to a new
-layout. The caller reads metadata again and supplies colors for the new layout
-on its next frame. Missing frame data before the first frame is black.
+layout. If a plugin has active zones and calls `setLeds`, it must call
+`setZones` with matching zone declarations before `Initialize` or `Render`
+returns; returning without updating zones fails the host. The caller reads
+metadata again and supplies colors for the new layout on its next frame.
+Missing frame data before the first frame is black.
 
 ## Host integration and failure behavior
 
@@ -231,7 +263,7 @@ modules. The lack of I/O globals does not make arbitrary hostile code safe.
 
 This minimal plugin uses an invented packet format: header `0xa5`, then RGB bytes.
 The bundled [virtual.js](../plugins/virtual.js) additionally demonstrates changing
-LED count at runtime.
+LED count and updating zones at runtime.
 
 ```js
 // Source: original work for Omaneon; no external protocol.

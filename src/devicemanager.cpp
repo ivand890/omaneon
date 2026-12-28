@@ -56,11 +56,31 @@ QJsonObject snapshot(const QString &id, const DevicePlugin &plugin, const Plugin
         spec.insert("value", values.value(spec.value("property").toString(), spec.value("default")));
         parameters.append(QJsonObject::fromVariantMap(spec));
     }
-    return {{"id", id}, {"name", host ? host->name() : metadata.name},
+    QJsonObject result{{"id", id}, {"name", host ? host->name() : metadata.name},
             {"plugin", QFileInfo(plugin.path).fileName()}, {"type", metadata.type},
             {"state", state}, {"error", error},
             {"size", QJsonArray{metadata.size.width(), metadata.size.height()}},
             {"leds", leds}, {"parameters", parameters}};
+    if (!metadata.zones.isEmpty()) {
+        QJsonArray zones;
+        for (const auto &zone : metadata.zones) {
+            QJsonArray zoneLeds;
+            for (int index : zone.leds) {
+                zoneLeds.append(index);
+            }
+            QJsonArray zonePositions;
+            for (const auto &position : zone.positions) {
+                zonePositions.append(QJsonArray{position.x(), position.y()});
+            }
+            zones.append(QJsonObject{
+                {"id", zone.id}, {"name", zone.name},
+                {"size", QJsonArray{zone.size.width(), zone.size.height()}},
+                {"leds", zoneLeds}, {"positions", zonePositions}
+            });
+        }
+        result.insert("zones", zones);
+    }
+    return result;
 }
 }
 

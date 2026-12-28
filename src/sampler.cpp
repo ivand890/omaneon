@@ -69,3 +69,62 @@ QList<QRgb> Sampler::sample(const QImage &image, const QJsonObject &device, cons
     }
     return colors;
 }
+
+QList<QRgb> Sampler::sampleZones(const QImage &image, const QJsonObject &device,
+                                 const QMap<QString, Placement> &zonePlacements,
+                                 const Placement &wholePlacement)
+{
+    const auto leds = device.value("leds").toArray();
+    const auto zones = device.value("zones").toArray();
+    if (zones.isEmpty()) {
+        return sample(image, device, wholePlacement);
+    }
+    QList<QRgb> colors(leds.size(), qRgb(0, 0, 0));
+    if (image.isNull() || leds.isEmpty()) {
+        return colors;
+    }
+    const auto rgb = image.format() == QImage::Format_RGB32 || image.format() == QImage::Format_ARGB32
+        ? image : image.convertToFormat(QImage::Format_RGB32);
+    QJsonArray unmovedLeds;
+    QList<int> unmovedIndexes;
+    for (const auto &value : zones) {
+        const auto zone = value.toObject();
+        const auto zoneLeds = zone.value("leds").toArray();
+        if (zoneLeds.isEmpty()) {
+            continue;
+        }
+        const auto zonePositions = zone.value("positions").toArray();
+        const auto zoneId = zone.value("id").toString();
+        const auto seeded = Layout::zonePlacementFromWhole(device, zone, wholePlacement);
+        const Placement placement = zonePlacements.value(zoneId, seeded);
+        if (placement == seeded) {
+            // Sample zones that never moved with the whole device's own geometry: recomputing
+            // it from the zone rounds differently and can gain or lose a pixel at an edge.
+            for (const auto &index : zoneLeds) {
+                unmovedIndexes.append(index.toInt());
+                unmovedLeds.append(leds.at(index.toInt()));
+            }
+            continue;
+        }
+        QJsonArray virtualLeds;
+        for (qsizetype i = 0; i < zonePositions.size(); ++i) {
+            const auto pos = zonePositions[i].toArray();
+            virtualLeds.append(QJsonObject{{"x", pos[0].toInt()}, {"y", pos[1].toInt()}});
+        }
+        const QJsonObject virtualDevice{{"size", zone.value("size")}, {"leds", virtualLeds}};
+        const auto sampled = sample(rgb, virtualDevice, placement);
+        const qsizetype count = qMin(zoneLeds.size(), sampled.size());
+        for (qsizetype i = 0; i < count; ++i) {
+            const int index = zoneLeds[i].toInt(-1);
+            if (index >= 0 && index < colors.size()) {
+                colors[index] = sampled[i];
+            }
+        }
+    }
+    const QJsonObject unmoved{{"size", device.value("size")}, {"leds", unmovedLeds}};
+    const auto sampled = sample(rgb, unmoved, wholePlacement);
+    for (qsizetype i = 0; i < sampled.size(); ++i) {
+        colors[unmovedIndexes[i]] = sampled[i];
+    }
+    return colors;
+}

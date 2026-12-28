@@ -4,6 +4,7 @@
 
 #include <QFileInfo>
 #include <QJSEngine>
+#include <QRect>
 #include <QRegularExpression>
 #include <QScopedValueRollback>
 #include <QSet>
@@ -90,7 +91,7 @@ PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
                 device(bridge) {
                     const device = {};
                     for (const key of ['write', 'read', 'sendFeatureReport', 'getFeatureReport',
-                                       'color', 'colors', 'setLeds', 'setSize', 'pause', 'log', 'property']) {
+                                       'color', 'colors', 'setLeds', 'setSize', 'setZones', 'pause', 'log', 'property']) {
                         device[key] = function(...args) { return bridge[key](...args); };
                     }
                     device.setAbsent = absent => bridge.setAbsent(absent);
@@ -257,6 +258,102 @@ bool PluginHost::layout(QJSValue size, QJSValue names, QJSValue positions, Plugi
     return true;
 }
 
+bool PluginHost::parseZones(QJSValue value, const PluginMetadata &layoutMeta, QList<PluginZone> *out)
+{
+    if (!value.isArray() || !integer(value.property("length"), 0, 256)) {
+        return fail(tr("Zones must be an array of at most 256 zone specs"));
+    }
+    const uint count = value.property("length").toUInt();
+    if (count == 0) {
+        out->clear();
+        return true;
+    }
+    static const QRegularExpression idPattern(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"));
+    QList<PluginZone> candidate;
+    candidate.reserve(int(count));
+    QSet<QString> seenIds;
+    QVector<bool> seenLed(layoutMeta.ledNames.size(), false);
+    for (uint i = 0; i < count; ++i) {
+        const QJSValue item = value.property(i);
+        if (!item.isObject() || item.isArray() || item.isCallable()) {
+            return fail(tr("Zones[%1] must be an object").arg(i));
+        }
+        const QJSValue idVal = item.property("id");
+        if (!idVal.isString() || !idPattern.match(idVal.toString()).hasMatch()) {
+            return fail(tr("Zones[%1].id must be a valid ASCII identifier (1..64 chars)").arg(i));
+        }
+        const QString id = idVal.toString();
+        if (seenIds.contains(id)) {
+            return fail(tr("Duplicate zone id: %1").arg(id));
+        }
+        seenIds.insert(id);
+        const QJSValue nameVal = item.property("name");
+        if (!nameVal.isString() || nameVal.toString().isEmpty()
+            || nameVal.toString().toUtf8().size() > 64) {
+            return fail(tr("Zones[%1].name must be a nonempty string of at most 64 UTF-8 bytes").arg(i));
+        }
+        const QJSValue sizeVal = item.property("size");
+        if (!sizeVal.isArray() || sizeVal.property("length").toUInt() != 2
+            || !integer(sizeVal.property(0), 1, 65536) || !integer(sizeVal.property(1), 1, 65536)) {
+            return fail(tr("Zones[%1].size must be [width, height], positive integers up to 65536").arg(i));
+        }
+        const QSize zoneSize(sizeVal.property(0).toInt(), sizeVal.property(1).toInt());
+        const QJSValue ledsVal = item.property("leds");
+        if (!ledsVal.isArray() || !integer(ledsVal.property("length"), 0, 8192)) {
+            return fail(tr("Zones[%1].leds must be an array of at most 8192 LED indices").arg(i));
+        }
+        const uint ledCount = ledsVal.property("length").toUInt();
+        const QJSValue posVal = item.property("positions");
+        if (!posVal.isArray() || posVal.property("length").toUInt() != ledCount) {
+            return fail(tr("Zones[%1].positions must be an array matching leds length").arg(i));
+        }
+        PluginZone zone;
+        zone.id = id;
+        zone.name = nameVal.toString();
+        zone.size = zoneSize;
+        zone.leds.reserve(int(ledCount));
+        zone.positions.reserve(int(ledCount));
+        for (uint j = 0; j < ledCount; ++j) {
+            const QJSValue ledIdx = ledsVal.property(j);
+            if (layoutMeta.ledNames.isEmpty() || !integer(ledIdx, 0, int(layoutMeta.ledNames.size()) - 1)) {
+                return fail(tr("Zones[%1].leds[%2] references unknown LED index").arg(i).arg(j));
+            }
+            const int idx = ledIdx.toInt();
+            if (seenLed[idx]) {
+                return fail(tr("Zones[%1].leds[%2] repeats LED index %3").arg(i).arg(j).arg(idx));
+            }
+            seenLed[idx] = true;
+            const QJSValue pos = posVal.property(j);
+            if (!pos.isArray() || pos.property("length").toUInt() != 2
+                || !integer(pos.property(0), 0, zoneSize.width() - 1)
+                || !integer(pos.property(1), 0, zoneSize.height() - 1)) {
+                return fail(tr("Zones[%1].positions[%2] must be an integer cell inside zone size").arg(i).arg(j));
+            }
+            zone.leds.append(idx);
+            zone.positions.append(QPoint(pos.property(0).toInt(), pos.property(1).toInt()));
+        }
+        if (!zone.leds.isEmpty()) {
+            // Splitting must not move any LED, so a zone has to be a piece of the device grid.
+            const QPoint offset = layoutMeta.ledPositions[zone.leds[0]] - zone.positions[0];
+            bool contained = QRect({0, 0}, layoutMeta.size).contains(QRect(offset, zoneSize));
+            for (qsizetype j = 0; j < zone.leds.size(); ++j) {
+                contained &= layoutMeta.ledPositions[zone.leds[j]] - zone.positions[j] == offset;
+            }
+            if (!contained) {
+                return fail(tr("Zones[%1] must be a rectangular part of the device grid").arg(i));
+            }
+        }
+        candidate.append(std::move(zone));
+    }
+    for (qsizetype idx = 0; idx < seenLed.size(); ++idx) {
+        if (!seenLed[idx]) {
+            return fail(tr("Zones must cover every LED (missing LED index %1)").arg(idx));
+        }
+    }
+    *out = std::move(candidate);
+    return true;
+}
+
 
 bool PluginHost::load(const QString &path)
 {
@@ -347,6 +444,12 @@ bool PluginHost::loadMetadata(const QString &path)
     if (!call("Size", &size) || !call("LedNames", &names) || !call("LedPositions", &positions)
         || !layout(size, names, positions, &m_metadata)) {
         return false;
+    }
+    if (!m_module.property("Zones").isUndefined()) {
+        QJSValue zonesValue;
+        if (!call("Zones", &zonesValue) || !parseZones(zonesValue, m_metadata, &m_metadata.zones)) {
+            return false;
+        }
     }
     for (const QString &key : {QStringLiteral("Initialize"), QStringLiteral("Render"),
                                QStringLiteral("Shutdown")}) {
@@ -557,7 +660,11 @@ bool PluginHost::initialize()
     }
     QJSValue result;
     m_initializeAttempted = true;
-    m_initialized = call("Initialize", &result);
+    m_initialized = call("Initialize", &result) && !m_failed;
+    if (m_initialized && m_zonesDirty) {
+        m_initialized = false;
+        return fail(tr("Zones must be updated with device.setZones() after device.setLeds() or device.setSize()"));
+    }
     return m_initialized;
 }
 
@@ -596,7 +703,11 @@ bool PluginHost::renderFrame(const QList<QRgb> &colors)
     }
     m_colors = colors;
     QJSValue result;
-    return call("Render", &result);
+    const bool ok = call("Render", &result) && !m_failed;
+    if (ok && m_zonesDirty) {
+        return fail(tr("Zones must be updated with device.setZones() after device.setLeds() or device.setSize()"));
+    }
+    return ok;
 }
 
 bool PluginHost::shutdown(bool suspending)
@@ -792,7 +903,21 @@ void PluginHost::setLeds(QJSValue names, QJSValue positions)
         jsError(m_error);
     } else {
         m_colors.clear();
+        if (!m_metadata.zones.isEmpty()) {
+            m_zonesDirty = true;
+        }
     }
+}
+
+void PluginHost::setZones(QJSValue zones)
+{
+    QList<PluginZone> parsed;
+    if (!parseZones(zones, m_metadata, &parsed)) {
+        jsError(m_error);
+        return;
+    }
+    m_metadata.zones = std::move(parsed);
+    m_zonesDirty = false;
 }
 
 void PluginHost::setSize(QJSValue size)
@@ -811,6 +936,8 @@ void PluginHost::setSize(QJSValue size)
     }
     if (!layout(size, names, positions, &m_metadata)) {
         jsError(m_error);
+    } else if (!m_metadata.zones.isEmpty()) {
+        m_zonesDirty = true;
     }
 }
 

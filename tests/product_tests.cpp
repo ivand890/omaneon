@@ -1172,9 +1172,50 @@ private slots:
         QVERIFY(Cli::parse({"layout", "reset"}).reset);
         QCOMPARE(Cli::parse({"layout", "reset", "virtual:0"}).device, QString("virtual:0"));
         for (const auto &args : QList<QStringList>{{"layout", "x=1"}, {"layout", "reset", "x=1"},
-                 {"layout", "a", "b"}, {"layout", "--json", "--json"}}) {
+                 {"layout", "a", "b"}, {"layout", "--json", "--json"},
+                 {"layout", "split"}, {"layout", "rejoin"},
+                 {"layout", "split", "a", "x=1"}, {"layout", "rejoin", "a", "x=1"},
+                 {"layout", "zones", "a", "x=1"}, {"layout", "zones", "a", "b"},
+                 {"layout", "--zone"}, {"layout", "--zone", "ch1"},
+                 {"layout", "reset", "--zone", "ch1"},
+                 {"layout", "split", "--zone", "ch1", "a"},
+                 {"layout", "a", "--zone", "ch1", "--zone", "ch2"},
+                 {"layout", "reset", "a", "--zone", ""},
+                 {"layout", "a", "--zone", "", "x=1"}}) {
             QCOMPARE(Cli::parse(args).command, Cli::Command::Error);
         }
+        const auto zones = Cli::parse({"layout", "zones", "virtual:0", "--json"});
+        QCOMPARE(zones.command, Cli::Command::Layout);
+        QCOMPARE(zones.layoutAction, Cli::LayoutAction::Zones);
+        QCOMPARE(zones.device, QString("virtual:0"));
+        QVERIFY(zones.json);
+        const auto split = Cli::parse({"layout", "split", "virtual:0"});
+        QCOMPARE(split.layoutAction, Cli::LayoutAction::Split);
+        QCOMPARE(split.device, QString("virtual:0"));
+        const auto rejoin = Cli::parse({"layout", "rejoin", "virtual:0", "--json"});
+        QCOMPARE(rejoin.layoutAction, Cli::LayoutAction::Rejoin);
+        QCOMPARE(rejoin.device, QString("virtual:0"));
+        const auto placeZone = Cli::parse({"layout", "virtual:0", "--zone", "left", "x=0.1", "y=0.2"});
+        QCOMPARE(placeZone.layoutAction, Cli::LayoutAction::Default);
+        QCOMPARE(placeZone.device, QString("virtual:0"));
+        QCOMPARE(placeZone.zone, QString("left"));
+        QCOMPARE(placeZone.assignments, QStringList({"x=0.1", "y=0.2"}));
+        const auto resetZone = Cli::parse({"layout", "reset", "virtual:0", "--zone", "left"});
+        QVERIFY(resetZone.reset);
+        QCOMPARE(resetZone.device, QString("virtual:0"));
+        QCOMPARE(resetZone.zone, QString("left"));
+        const auto formattedZones = Cli::humanLayoutZones({
+            {"virtual:0", QJsonObject{
+                {"split", true},
+                {"zones", QJsonArray{QJsonObject{
+                    {"id", "left"}, {"name", "Left"}, {"ledCount", 2},
+                    {"x", 0.25}, {"y", 0}, {"width", 0.25}, {"height", 1}, {"rotation", 0}
+                }}}
+            }}
+        });
+        QCOMPARE(formattedZones, QString(
+            "DEVICE\tZONE\tNAME\tSPLIT\tLEDS\tX\tY\tWIDTH\tHEIGHT\tROTATION\n"
+            "virtual:0\tleft\tLeft\tyes\t2\t0.25\t0\t0.25\t1\t0\n"));
         QString error;
         QCOMPARE(Cli::resolveDevice("virtual:0", {"virtual:0", "virtual:01"}, &error), QString("virtual:0"));
         QCOMPARE(Cli::resolveDevice("virtual:1", {"virtual:0", "virtual:1"}, &error), QString("virtual:1"));
@@ -1186,6 +1227,666 @@ private slots:
         QCOMPARE(Cli::humanEffect(state), QString("gradient\nspeed = 2 [-10, 10]\n"));
         QVERIFY(Cli::humanEffect(QJsonArray{QJsonObject{{"id", "bad"}, {"name", "Bad"},
             {"parameters", QJsonArray{}}, {"error", "Rejected"}}}).contains("bad\tBad\t0\tRejected"));
+    }
+
+    void zoneSplitPreservesExactColors()
+    {
+        QImage image(320, 200, QImage::Format_RGB32);
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                image.setPixel(x, y, qRgb((x * 7 + y * 3) % 256,
+                                          (y * 11 + x * 5) % 256,
+                                          ((x ^ y) * 13) % 256));
+            }
+        }
+        // Nollie-like device: 8 rows, uneven short channels and an empty channel.
+        const auto makeNollieLike = [](const QList<int> &counts) {
+            int maxCols = 1;
+            for (int c : counts) {
+                maxCols = qMax(maxCols, c);
+            }
+            QJsonArray leds;
+            QJsonArray zones;
+            int offset = 0;
+            for (int row = 0; row < counts.size(); ++row) {
+                QJsonArray zLeds;
+                QJsonArray zPos;
+                for (int i = 0; i < counts[row]; ++i) {
+                    leds.append(QJsonObject{{"name", QString("Ch%1-%2").arg(row + 1).arg(i)},
+                                            {"x", i}, {"y", row}});
+                    zLeds.append(offset++);
+                    zPos.append(QJsonArray{i, 0});
+                }
+                zones.append(QJsonObject{
+                    {"id", QString("ch%1").arg(row + 1)},
+                    {"name", QString("Channel %1").arg(row + 1)},
+                    {"size", QJsonArray{qMax(1, counts[row]), 1}},
+                    {"leds", zLeds}, {"positions", zPos}
+                });
+            }
+            return QJsonObject{{"id", "virtual:0"},
+                               {"size", QJsonArray{maxCols, int(counts.size())}},
+                               {"leds", leds}, {"zones", zones}};
+        };
+        // MSI-like device: grid skips empty headers.
+        const auto makeMsiLike = [] {
+            const QList<QPair<QString, int>> headers{
+                {"onboard", 6}, {"pipe1", 6}, {"jrgb1", 1},
+                {"jrainbow1", 0}, {"jrainbow2", 0}, {"jcorsair", 0}
+            };
+            QJsonArray leds;
+            QJsonArray zones;
+            int row = 0;
+            int offset = 0;
+            for (const auto &h : headers) {
+                QJsonArray zLeds;
+                QJsonArray zPos;
+                if (h.second > 0) {
+                    for (int i = 0; i < h.second; ++i) {
+                        leds.append(QJsonObject{{"name", h.first + QString::number(i)},
+                                                {"x", i}, {"y", row}});
+                        zLeds.append(offset++);
+                        zPos.append(QJsonArray{i, 0});
+                    }
+                    ++row;
+                }
+                zones.append(QJsonObject{
+                    {"id", h.first}, {"name", h.first},
+                    {"size", QJsonArray{qMax(1, h.second), 1}},
+                    {"leds", zLeds}, {"positions", zPos}
+                });
+            }
+            return QJsonObject{{"id", "virtual:msi"},
+                               {"size", QJsonArray{6, row}},
+                               {"leds", leds}, {"zones", zones}};
+        };
+
+        const auto verifySplit = [&](const QJsonObject &device, const Placement &whole,
+                                     QMap<QString, Placement> *outZones = nullptr) {
+            const auto before = Sampler::sample(image, device, whole);
+            Layout layout;
+            auto &zLayout = layout.zones[device.value("id").toString()];
+            zLayout.split = true;
+            for (const auto &zVal : device.value("zones").toArray()) {
+                const auto zone = zVal.toObject();
+                zLayout.placements.insert(
+                    zone.value("id").toString(),
+                    Layout::zonePlacementFromWhole(device, zone, whole));
+            }
+            // Zone placements produced by split must round-trip through JSON without clamping.
+            QMap<QString, ZoneLayout> decoded;
+            QString error;
+            QVERIFY2(Layout::zonesFromJson(layout.zonesToJson(), &decoded, &error), qPrintable(error));
+            const auto after = Sampler::sampleZones(
+                image, device, decoded[device.value("id").toString()].placements, whole);
+            QCOMPARE(after, before);
+            if (outZones) {
+                *outZones = decoded[device.value("id").toString()].placements;
+            }
+        };
+
+        const auto nollie = makeNollieLike({21, 5, 0, 12, 1, 8, 17, 3});
+        // Size limit trap: whole height under 0.16 (down to 0.02 -> row height 0.0025 < 0.02).
+        for (double height : {0.15, 0.08, 0.02}) {
+            QMap<QString, Placement> zp;
+            verifySplit(nollie, {0.1, 0.2, 0.8, height, 0}, &zp);
+            QVERIFY(zp["ch1"].height < 0.02);
+            QVERIFY(std::abs(zp["ch2"].width - 0.8 * 5.0 / 21.0) < 1e-12);
+            QVERIFY(std::abs(zp["ch5"].width - 0.8 * 1.0 / 21.0) < 1e-12);
+        }
+        // Center limit trap: edge-hanging whole device with outer zone centers outside [0, 1].
+        for (const Placement &edge : QList<Placement>{
+                 {-1.5, -1.5, 3.0, 3.0, 0},
+                 {-1.5, -1.5, 3.0, 3.0, 45},
+                 {-0.5, -0.5, 3.0, 3.0, 37},
+                 {-2.0, -2.0, 4.0, 4.0, 45}}) {
+            QMap<QString, Placement> zp;
+            verifySplit(nollie, edge, &zp);
+            bool hasOutsideCenter = false;
+            for (const auto &p : zp) {
+                const double cx = p.x + p.width / 2;
+                const double cy = p.y + p.height / 2;
+                hasOutsideCenter |= (cx < 0 || cx > 1 || cy < 0 || cy > 1);
+            }
+            QVERIFY(hasOutsideCenter);
+        }
+        // Rotation trap: every angle rotates zones and moves their centers.
+        for (double angle : {0.0, 37.0, 90.0, 135.0, 180.0, 243.0, 270.0, 315.0}) {
+            verifySplit(nollie, {0.15, 0.25, 0.6, 0.12, angle});
+        }
+        // Exact half-pixel boundary trap.
+        verifySplit(makeNollieLike({3, 2, 1}), {0.0, 0.0025, 0.3, 0.3, 0});
+
+        // MSI rows trap: empty headers receive whole rectangle and affect no LED.
+        const auto msi = makeMsiLike();
+        const Placement msiWhole{0.2, 0.1, 0.5, 0.09, 27};
+        QMap<QString, Placement> msiZones;
+        verifySplit(msi, msiWhole, &msiZones);
+        for (const auto *emptyId : {"jrainbow1", "jrainbow2", "jcorsair"}) {
+            QCOMPARE(msiZones[emptyId].x, msiWhole.x);
+            QCOMPARE(msiZones[emptyId].y, msiWhole.y);
+            QCOMPARE(msiZones[emptyId].width, msiWhole.width);
+            QCOMPARE(msiZones[emptyId].height, msiWhole.height);
+            QCOMPARE(msiZones[emptyId].rotation, msiWhole.rotation);
+        }
+
+        // Random stress test across 100 valid whole placements (including tiny, rotated, edge-hanging).
+        std::mt19937 rng(4242);
+        std::uniform_real_distribution<double> unit(0, 1);
+        for (int i = 0; i < 100; ++i) {
+            Placement whole{unit(rng), unit(rng), 0.02 + unit(rng) * 3.98,
+                            0.02 + unit(rng) * 3.98, unit(rng) * 360};
+            whole = Layout::constrained(whole);
+            verifySplit(nollie, whole);
+            verifySplit(msi, whole);
+        }
+
+        // Failed JSON load must not lose existing placements or zones.
+        Layout preserved;
+        preserved.placements.insert("dev", {0.1, 0.2, 0.3, 0.4, 15});
+        preserved.zones["dev"] = {true, {{"ch1", {0.1, 0.2, 0.1, 0.005, 15}}}};
+        QString error;
+        QVERIFY(!Layout::fromJson({{"bad", QJsonObject{{"x", 0}}}}, &preserved, &error));
+        QCOMPARE(preserved.placements.value("dev").rotation, 15.0);
+        QVERIFY(preserved.zones.value("dev").split);
+        QCOMPARE(preserved.zones.value("dev").placements.value("ch1").height, 0.005);
+        // Corrupt zone entries are reported and skipped without dropping their valid neighbors.
+        const QJsonObject valid{{"split", true},
+            {"placements", QJsonObject{{"ch1", Layout::json({0, 0, 0.5, 0.1, 0})}}}};
+        const QJsonObject partly{{"split", true},
+            {"placements", QJsonObject{{"ch1", Layout::json({0, 0, 0, 0.1, 0})},
+                                       {"ch2", Layout::json({0, 0, 0.25, 0.1, 0})}}}};
+        QMap<QString, ZoneLayout> recovered;
+        QVERIFY(!Layout::zonesFromJson({{"dev", valid}, {"bad", QJsonObject{{"split", "yes"}}},
+                                        {"partly", partly}}, &recovered, &error));
+        QCOMPARE(recovered.keys(), QStringList({"dev", "partly"}));
+        QCOMPARE(recovered["dev"].placements.value("ch1").width, 0.5);
+        QCOMPARE(recovered["partly"].placements.keys(), QStringList({"ch2"}));
+
+        // A cell edge through a pixel center: the zone's own arithmetic would round it away.
+        QImage ramp(320, 200, QImage::Format_RGB32);
+        for (int y = 0; y < ramp.height(); ++y) {
+            for (int x = 0; x < ramp.width(); ++x) {
+                ramp.setPixel(x, y, qRgb((19 * x + 23 * y) % 256, 0, 0));
+            }
+        }
+        const QJsonObject edgeDevice{{"id", "edge"}, {"size", QJsonArray{9, 8}},
+            {"leds", QJsonArray{QJsonObject{{"x", 0}, {"y", 0}}, QJsonObject{{"x", 1}, {"y", 0}},
+                                QJsonObject{{"x", 2}, {"y", 0}}}},
+            {"zones", QJsonArray{QJsonObject{{"id", "a"}, {"size", QJsonArray{3, 1}},
+                {"leds", QJsonArray{0, 1, 2}},
+                {"positions", QJsonArray{QJsonArray{0, 0}, QJsonArray{1, 0}, QJsonArray{2, 0}}}}}}};
+        const Placement edgeWhole{0.49206856507008934, 0.024673330455434066, 0.039, 0.09,
+                                  9.090276920822305};
+        const auto edgeZone = Layout::zonePlacementFromWhole(
+            edgeDevice, edgeDevice["zones"].toArray()[0].toObject(), edgeWhole);
+        QCOMPARE(Sampler::sampleZones(ramp, edgeDevice, {{"a", edgeZone}}, edgeWhole),
+                 Sampler::sample(ramp, edgeDevice, edgeWhole));
+
+        // Whole devices keep the sampling they had before zones existed.
+        QImage row(8, 8, QImage::Format_RGB32);
+        row.fill(Qt::black);
+        for (int x = 0; x < 8; ++x) {
+            row.setPixel(x, 2, qRgb(255, 0, 0));
+        }
+        const QJsonObject single{{"size", QJsonArray{1, 1}},
+                                 {"leds", QJsonArray{QJsonObject{{"x", 0}, {"y", 0}}}}};
+        QCOMPARE(qRed(Sampler::sample(row, single, {0, (2.5 + 5e-11) / 8, 1, 0.5, 0})[0]), 0);
+    }
+
+    void layoutZonesProtocol()
+    {
+        QTemporaryDir runtime("/tmp/omz.XXXXXX");
+        QTemporaryDir plugins;
+        QTemporaryDir effects;
+        // Two-color spatial static effect: left half pure red, right half pure blue.
+        write(effects.filePath("halves.qml"),
+              "import QtQuick\nItem {\n"
+              "  readonly property string name: qsTr(\"Halves\")\n"
+              "  Rectangle { width: parent.width / 2; height: parent.height; color: \"#ff0000\" }\n"
+              "  Rectangle { x: parent.width / 2; width: parent.width / 2; height: parent.height; color: \"#0000ff\" }\n"
+              "}\n");
+        const auto previousEffects = qgetenv("OMANEON_EFFECT_PATH");
+        struct RestoreEffects {
+            QByteArray value;
+            ~RestoreEffects()
+            {
+                if (value.isNull()) qunsetenv("OMANEON_EFFECT_PATH");
+                else qputenv("OMANEON_EFFECT_PATH", value);
+            }
+        } restoreEffects{previousEffects};
+        qputenv("OMANEON_EFFECT_PATH", effects.path().toUtf8());
+
+        // 3-channel virtual plugin supporting 0 LEDs on any channel and runtime LED count changes.
+        const QByteArray multiZonePlugin = R"JS(
+// Source: original test plugin for Omaneon; no external protocol.
+let counts = [4, 2, 0];
+export function Name() { return "Virtual Multi-Zone"; }
+export function Publisher() { return "Omaneon"; }
+export function Type() { return "virtual"; }
+export function Size() { return [Math.max(1, ...counts), 3]; }
+export function LedNames() {
+    const names = [];
+    for (let c = 0; c < 3; ++c) {
+        for (let i = 0; i < counts[c]; ++i) names.push("Ch" + (c + 1) + " LED " + (i + 1));
+    }
+    return names;
+}
+export function LedPositions() {
+    const pos = [];
+    for (let c = 0; c < 3; ++c) {
+        for (let i = 0; i < counts[c]; ++i) pos.push([i, c]);
+    }
+    return pos;
+}
+export function Zones() {
+    const out = [];
+    let offset = 0;
+    for (let c = 0; c < 3; ++c) {
+        const leds = [], positions = [];
+        for (let i = 0; i < counts[c]; ++i) {
+            leds.push(offset + i);
+            positions.push([i, 0]);
+        }
+        offset += counts[c];
+        out.push({id: "ch" + (c + 1), name: "Channel " + (c + 1),
+                  size: [Math.max(1, counts[c]), 1], leds, positions});
+    }
+    return out;
+}
+export function ControllableParameters() {
+    return [
+        {property: "ch1Leds", label: "Channel 1 LEDs", type: "number", default: 4, min: 0, max: 16, step: 1},
+        {property: "ch2Leds", label: "Channel 2 LEDs", type: "number", default: 2, min: 0, max: 16, step: 1},
+        {property: "ch3Leds", label: "Channel 3 LEDs", type: "number", default: 0, min: 0, max: 16, step: 1}
+    ];
+}
+function sync() {
+    const next = [ch1Leds, ch2Leds, ch3Leds];
+    if (next[0] === counts[0] && next[1] === counts[1] && next[2] === counts[2]) return;
+    counts = next;
+    device.setLeds([], []);
+    device.setSize(Size());
+    device.setLeds(LedNames(), LedPositions());
+    device.setZones(Zones());
+}
+export function Initialize() { sync(); }
+export function Render() {
+    sync();
+    const rgb = device.colors();
+    device.write([0xa5].concat(rgb), rgb.length + 1);
+}
+export function Shutdown() {}
+)JS";
+        write(plugins.filePath("zoned.js"), multiZonePlugin);
+
+        // 1. Existing legacy layout.json (without "zones") loads without loss; device starts whole.
+        const QString layoutPath = qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json";
+        QVERIFY(QDir().mkpath(qEnvironmentVariable("OMANEON_CONFIG_DIR")));
+        const Placement initialWhole{-0.2, 0.1, 0.8, 0.09, 37};
+        write(layoutPath, QJsonDocument(QJsonObject{
+            {"version", 1},
+            {"placements", QJsonObject{{"virtual:0", Layout::json(initialWhole)}}},
+            {"names", QJsonObject{{"virtual:0", "Legacy Name"}}}
+        }).toJson());
+
+        VirtualEnumerator enumerator(2);
+        QString error;
+        const auto findZone = [](const QJsonObject &deviceZones, const QString &zoneId) {
+            for (const auto &v : deviceZones.value("zones").toArray()) {
+                if (v.toObject().value("id") == zoneId) return v.toObject();
+            }
+            return QJsonObject{};
+        };
+
+        QJsonObject savedCh1;
+        QJsonObject savedCh2;
+        {
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QTRY_VERIFY(([&] {
+                const auto list = call(socket, "devices.list")["result"].toArray();
+                return list.size() == 2 && list[0].toObject()["state"] == "running"
+                    && list[1].toObject()["state"] == "running";
+            })());
+            // Compact zones in devices.list, full zones in devices.get.
+            const auto summary = call(socket, "devices.list")["result"].toArray()[0].toObject();
+            QCOMPARE(summary["zones"].toArray().size(), 3);
+            QVERIFY(!summary["zones"].toArray()[0].toObject().contains("leds"));
+            QCOMPARE(summary["zones"].toArray()[0].toObject()["ledCount"].toInt(), 4);
+            const auto detail = call(socket, "devices.get", {{"id", "virtual:0"}})["result"].toObject();
+            QCOMPARE(detail["zones"].toArray()[0].toObject()["leds"].toArray().size(), 4);
+
+            // Legacy placement preserved; both devices start whole.
+            const auto beforeLayout = call(socket, "layout.get")["result"].toObject();
+            QCOMPARE(beforeLayout["virtual:0"].toObject()["rotation"].toDouble(), 37.0);
+            QVERIFY(!beforeLayout["virtual:0"].toObject()["automatic"].toBool());
+            QVERIFY(beforeLayout["virtual:1"].toObject()["automatic"].toBool());
+            const auto initialZones = call(socket, "layout.zones")["result"].toObject();
+            QCOMPARE(initialZones["virtual:0"].toObject()["split"], QJsonValue(false));
+            QCOMPARE(initialZones["virtual:1"].toObject()["split"], QJsonValue(false));
+
+            // Use spatial effect with gamma=1 so packets reflect exact sampled RGB.
+            QVERIFY(!call(socket, "output.set", {{"gamma", 1.0}}).contains("error"));
+            QVERIFY(!call(socket, "effect.set", {{"id", "halves"}}).contains("error"));
+            QTest::qWait(120);
+            const auto packetsBefore0 = enumerator.packets("virtual:0");
+            const auto packetsBefore1 = enumerator.packets("virtual:1");
+            QVERIFY(!packetsBefore0.isEmpty() && !packetsBefore1.isEmpty());
+            const QByteArray wholePacket0 = packetsBefore0.last().bytes;
+            const QByteArray wholePacket1 = packetsBefore1.last().bytes;
+
+            // Split virtual:0 (small height 0.09, rotated 37°, edge-hanging) and virtual:1 (automatic):
+            // NO LED changes color on the first split!
+            const auto split0 = call(socket, "layout.split", {{"id", "virtual:0"}})["result"].toObject();
+            QCOMPARE(split0["split"], QJsonValue(true));
+            const auto split1 = call(socket, "layout.split", {{"id", "virtual:1"}})["result"].toObject();
+            QCOMPARE(split1["split"], QJsonValue(true));
+            const qsizetype countAfterSplit0 = enumerator.packets("virtual:0").size();
+            const qsizetype countAfterSplit1 = enumerator.packets("virtual:1").size();
+            QTRY_VERIFY(enumerator.packets("virtual:0").size() > countAfterSplit0 + 2);
+            QTRY_VERIFY(enumerator.packets("virtual:1").size() > countAfterSplit1 + 2);
+            QCOMPARE(enumerator.packets("virtual:0").last().bytes, wholePacket0);
+            QCOMPARE(enumerator.packets("virtual:1").last().bytes, wholePacket1);
+
+            // Automatic device stays automatic when rejoined; stored device restores stored whole placement.
+            QVERIFY(call(socket, "layout.get")["result"].toObject()["virtual:1"].toObject()["automatic"].toBool());
+            const auto rejoined1 = call(socket, "layout.rejoin", {{"id", "virtual:1"}})["result"].toObject();
+            QVERIFY(rejoined1["automatic"].toBool());
+
+            // Move both ch1 and ch2 of split virtual:0 onto the red left half, then move ONLY ch2 to blue right half.
+            const QJsonObject redSpot = Layout::json({0.05, 0.1, 0.2, 0.005, 0});
+            const QJsonObject blueSpot = Layout::json({0.7, 0.6, 0.2, 0.005, 0});
+            QVERIFY(!call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch1"},
+                {"placement", redSpot}}).contains("error"));
+            QVERIFY(!call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch2"},
+                {"placement", redSpot}}).contains("error"));
+            QByteArray allRed(1, char(0xa5));
+            for (int i = 0; i < 6; ++i) allRed.append(QByteArray::fromHex("ff0000"));
+            QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty()
+                        && enumerator.packets("virtual:0").last().bytes == allRed);
+
+            QVERIFY(!call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch2"},
+                {"placement", blueSpot}}).contains("error"));
+            QByteArray ch1RedCh2Blue(1, char(0xa5));
+            for (int i = 0; i < 4; ++i) ch1RedCh2Blue.append(QByteArray::fromHex("ff0000"));
+            for (int i = 0; i < 2; ++i) ch1RedCh2Blue.append(QByteArray::fromHex("0000ff"));
+            QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty()
+                        && enumerator.packets("virtual:0").last().bytes == ch1RedCh2Blue);
+
+            // Zone placement limits: accept tiny height & edge-hanging center; reject out-of-range.
+            const QJsonObject edgeZone = Layout::json({-1.6, -1.6, 0.2, 0.0025, 15});
+            QVERIFY(!call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch3"},
+                {"placement", edgeZone}}).contains("error"));
+            QCOMPARE(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch3"},
+                {"placement", Layout::json({0, 0, 0, 0.1, 0})}})["error"].toObject()["code"],
+                QJsonValue("invalid_params"));
+            QCOMPARE(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch3"},
+                {"placement", Layout::json({-4.0, 0, 0.1, 0.1, 0})}})["error"].toObject()["code"],
+                QJsonValue("invalid_params"));
+            QCOMPARE(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "nope"},
+                {"placement", redSpot}})["error"].toObject()["code"],
+                QJsonValue("invalid_params"));
+
+            // Changing ch1 LED count to 0 and back to 6 keeps EVERY zone's placement!
+            const auto zonesBeforeResize = call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject();
+            savedCh1 = findZone(zonesBeforeResize, "ch1");
+            savedCh2 = findZone(zonesBeforeResize, "ch2");
+            const auto savedCh3 = findZone(zonesBeforeResize, "ch3");
+
+            QVERIFY(!call(socket, "devices.setProperty", {{"id", "virtual:0"},
+                {"property", "ch1Leds"}, {"value", 0}}).contains("error"));
+            QTRY_COMPARE(findZone(call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject(), "ch1")["ledCount"].toInt(), 0);
+            const auto zonesAtZero = call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject();
+            for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
+                QCOMPARE(findZone(zonesAtZero, "ch1")[field], savedCh1[field]);
+                QCOMPARE(findZone(zonesAtZero, "ch2")[field], savedCh2[field]);
+                QCOMPARE(findZone(zonesAtZero, "ch3")[field], savedCh3[field]);
+            }
+
+            QVERIFY(!call(socket, "devices.setProperty", {{"id", "virtual:0"},
+                {"property", "ch1Leds"}, {"value", 6}}).contains("error"));
+            QTRY_COMPARE(findZone(call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject(), "ch1")["ledCount"].toInt(), 6);
+            const auto zonesAfterRegrow = call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject();
+            for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
+                QCOMPARE(findZone(zonesAfterRegrow, "ch1")[field], savedCh1[field]);
+                QCOMPARE(findZone(zonesAfterRegrow, "ch2")[field], savedCh2[field]);
+                QCOMPARE(findZone(zonesAfterRegrow, "ch3")[field], savedCh3[field]);
+            }
+            // All 6 new LEDs of ch1 sample red from ch1's preserved placement, ch2 stays blue.
+            QByteArray ch1SixRedCh2Blue(1, char(0xa5));
+            for (int i = 0; i < 6; ++i) ch1SixRedCh2Blue.append(QByteArray::fromHex("ff0000"));
+            for (int i = 0; i < 2; ++i) ch1SixRedCh2Blue.append(QByteArray::fromHex("0000ff"));
+            QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty()
+                        && enumerator.packets("virtual:0").last().bytes == ch1SixRedCh2Blue);
+
+            // Resetting ch3 alone leaves ch1 and ch2 untouched.
+            QVERIFY(!call(socket, "layout.reset", {{"id", "virtual:0"}, {"zone", "ch3"}}).contains("error"));
+            const auto afterResetCh3 = call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject();
+            QCOMPARE(findZone(afterResetCh3, "ch1")["x"], savedCh1["x"]);
+            QCOMPARE(findZone(afterResetCh3, "ch2")["x"], savedCh2["x"]);
+            QCOMPARE(findZone(afterResetCh3, "ch3")["rotation"], QJsonValue(37.0));
+
+            // Rejoin restores whole placement (37°); re-split keeps saved zone placements!
+            const auto rejoined0 = call(socket, "layout.rejoin", {{"id", "virtual:0"}})["result"].toObject();
+            QCOMPARE(rejoined0["rotation"].toDouble(), 37.0);
+            QVERIFY(!rejoined0["automatic"].toBool());
+            QVERIFY(!call(socket, "layout.split", {{"id", "virtual:0"}}).contains("error"));
+        }
+
+        // 2. Restart daemon with virtual:0 UNPLUGGED: zone placements survive!
+        enumerator.removeEndpoint("virtual:0");
+        {
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            const auto zones = call(socket, "layout.zones")["result"].toObject();
+            QVERIFY(zones.contains("virtual:0"));
+            const auto unplugged = zones["virtual:0"].toObject();
+            QCOMPARE(unplugged["connected"], QJsonValue(false));
+            QCOMPARE(unplugged["split"], QJsonValue(true));
+            QCOMPARE(findZone(unplugged, "ch1")["x"], savedCh1["x"]);
+            QCOMPARE(findZone(unplugged, "ch2")["x"], savedCh2["x"]);
+        }
+
+        // 3. Replug virtual:0 and restart daemon: split state and zone placements restored and active!
+        DeviceEndpoint replugged;
+        replugged.bus = "virtual";
+        replugged.path = "0";
+        enumerator.addEndpoint(replugged);
+        {
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QTRY_COMPARE(call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject()["connected"], QJsonValue(true));
+            const auto restored = call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject();
+            QCOMPARE(restored["split"], QJsonValue(true));
+            QCOMPARE(findZone(restored, "ch1")["x"], savedCh1["x"]);
+            QCOMPARE(findZone(restored, "ch2")["x"], savedCh2["x"]);
+            QByteArray ch1SixRedCh2Blue(1, char(0xa5));
+            for (int i = 0; i < 6; ++i) ch1SixRedCh2Blue.append(QByteArray::fromHex("ff0000"));
+            for (int i = 0; i < 2; ++i) ch1SixRedCh2Blue.append(QByteArray::fromHex("0000ff"));
+            QTRY_VERIFY(!enumerator.packets("virtual:0").isEmpty()
+                        && enumerator.packets("virtual:0").last().bytes == ch1SixRedCh2Blue);
+        }
+
+        // 4. Failed plugin load (and unzoned plugin split rejection) must not lose placements.
+        {
+            QTemporaryDir brokenPlugins;
+            write(brokenPlugins.filePath("broken.js"), R"JS(
+export function Name() { return "Broken"; }
+export function Type() { return "virtual"; }
+export function Size() { return [1, 1]; }
+export function LedNames() { return ["A"]; }
+export function LedPositions() { return [[0, 0]]; }
+export function Initialize() { throw new Error("boom"); }
+export function Render() {}
+export function Shutdown() {}
+)JS");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {brokenPlugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QTRY_COMPARE(call(socket, "devices.list")["result"].toArray()[0].toObject()["state"],
+                         QJsonValue("failed"));
+            QCOMPARE(call(socket, "layout.get")["result"].toObject()["virtual:0"]
+                         .toObject()["rotation"].toDouble(), 37.0);
+            const auto stillSaved = call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                .toObject()["virtual:0"].toObject();
+            QCOMPARE(stillSaved["split"], QJsonValue(true));
+        }
+
+        // 5. Device without zones rejects layout.split cleanly.
+        {
+            QTemporaryDir unzonedPlugins;
+            write(unzonedPlugins.filePath("plain.js"), R"JS(
+export function Name() { return "Plain"; }
+export function Type() { return "virtual"; }
+export function Size() { return [2, 1]; }
+export function LedNames() { return ["A", "B"]; }
+export function LedPositions() { return [[0, 0], [1, 0]]; }
+export function Initialize() {}
+export function Render() {}
+export function Shutdown() {}
+)JS");
+            VirtualEnumerator plainEnum(1);
+            Daemon daemon(runtime.filePath("daemon.sock"), &plainEnum, {unzonedPlugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QTRY_COMPARE(call(socket, "devices.list")["result"].toArray()[0].toObject()["state"],
+                         QJsonValue("running"));
+            QCOMPARE(call(socket, "layout.split", {{"id", "virtual:0"}})["error"].toObject()["code"],
+                     QJsonValue("invalid_params"));
+        }
+
+        // 6. Corrupt "zones" section in layout.json logs a warning and keeps valid whole placements.
+        write(layoutPath, QJsonDocument(QJsonObject{
+            {"version", 1},
+            {"placements", QJsonObject{{"virtual:0", Layout::json(initialWhole)}}},
+            {"zones", QJsonObject{{"virtual:0", QJsonObject{{"split", "corrupt"}}},
+                {"virtual:9", QJsonObject{{"split", true}, {"placements", QJsonObject{
+                    {"ch1", Layout::json({0.1, 0.2, 0.3, 0.01, 0})}}}}}}}
+        }).toJson());
+        QFile corruptFile(layoutPath);
+        QVERIFY(corruptFile.open(QIODevice::ReadOnly));
+        const auto corruptBytes = corruptFile.readAll();
+        corruptFile.close();
+        {
+            QTest::ignoreMessage(QtWarningMsg, QRegularExpression("Invalid saved zone layout.*"));
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QCOMPARE(call(socket, "layout.get")["result"].toObject()["virtual:0"]
+                         .toObject()["rotation"].toDouble(), 37.0);
+            // The next save keeps the other device's zones, and the original file is still around.
+            QVERIFY(!call(socket, "layout.set", {{"id", "virtual:0"},
+                {"placement", Layout::json(initialWhole)}}).contains("error"));
+            QCOMPARE(daemon.m_layoutSettings.state()["zones"].toObject()["virtual:9"].toObject()
+                         ["placements"].toObject()["ch1"].toObject()["height"].toDouble(), 0.01);
+            QFile backup(layoutPath + ".bad");
+            QVERIFY(backup.open(QIODevice::ReadOnly));
+            QCOMPARE(backup.readAll(), corruptBytes);
+        }
+    }
+
+    void layoutZonesCliProcess()
+    {
+        QTemporaryDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/cliz.XXXXXX");
+        QVERIFY(runtime.isValid());
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("omaneon/daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("omaneon/daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QTRY_COMPARE(call(socket, "devices.list")["result"].toArray().size(), 1);
+        QTRY_COMPARE(call(socket, "devices.list")["result"].toArray()[0].toObject()["state"],
+                     QJsonValue("running"));
+
+        const auto binary = QFINDTESTDATA("../build/omaneon");
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("XDG_RUNTIME_DIR", runtime.path());
+        const auto runCli = [&](const QStringList &args) {
+            QProcess process;
+            process.setProcessEnvironment(environment);
+            process.start(binary, args);
+            QElapsedTimer timer;
+            timer.start();
+            while (process.state() != QProcess::NotRunning && timer.elapsed() < 5000) {
+                QTest::qWait(5);
+            }
+            if (process.state() != QProcess::NotRunning) {
+                process.kill();
+                process.waitForFinished();
+                return QPair<int, QByteArray>(-1, process.readAllStandardError());
+            }
+            return QPair<int, QByteArray>(process.exitCode(), process.readAllStandardOutput());
+        };
+
+        auto res = runCli({"layout", "zones", "--json"});
+        QCOMPARE(res.first, 0);
+        auto zonesObj = QJsonDocument::fromJson(res.second).object();
+        QCOMPARE(zonesObj["virtual:0"].toObject()["split"], QJsonValue(false));
+        QCOMPARE(zonesObj["virtual:0"].toObject()["zones"].toArray().size(), 2);
+
+        res = runCli({"layout", "zones"});
+        QCOMPARE(res.first, 0);
+        QVERIFY(QString::fromUtf8(res.second).contains("virtual:0\tleft\tLeft\tno\t2"));
+
+        // Prefix resolution works for split, place, reset, rejoin.
+        res = runCli({"layout", "split", "virtual:", "--json"});
+        QCOMPARE(res.first, 0);
+        zonesObj = QJsonDocument::fromJson(res.second).object();
+        QCOMPARE(zonesObj["virtual:0"].toObject()["split"], QJsonValue(true));
+
+        res = runCli({"layout", "virtual:", "--zone", "left", "x=0.05", "y=0.1", "rotation=15", "--json"});
+        QCOMPARE(res.first, 0);
+        zonesObj = QJsonDocument::fromJson(res.second).object();
+        const auto leftMoved = zonesObj["virtual:0"].toObject()["zones"].toArray()[0].toObject();
+        QCOMPARE(leftMoved["x"].toDouble(), 0.05);
+        QCOMPARE(leftMoved["y"].toDouble(), 0.1);
+        QCOMPARE(leftMoved["rotation"].toDouble(), 15.0);
+
+        res = runCli({"layout", "virtual:0", "--zone", "left", "--json"});
+        QCOMPARE(res.first, 0);
+        zonesObj = QJsonDocument::fromJson(res.second).object();
+        QCOMPARE(zonesObj["virtual:0"].toObject()["zones"].toArray().size(), 1);
+        QCOMPARE(zonesObj["virtual:0"].toObject()["zones"].toArray()[0].toObject()["x"].toDouble(), 0.05);
+
+        res = runCli({"layout", "reset", "virtual:0", "--zone", "left", "--json"});
+        QCOMPARE(res.first, 0);
+        zonesObj = QJsonDocument::fromJson(res.second).object();
+        QCOMPARE(zonesObj["virtual:0"].toObject()["zones"].toArray()[0].toObject()["rotation"].toDouble(), 0.0);
+
+        res = runCli({"layout", "rejoin", "virtual:0", "--json"});
+        QCOMPARE(res.first, 0);
+        const auto rejoined = QJsonDocument::fromJson(res.second).object();
+        QVERIFY(rejoined["virtual:0"].toObject()["automatic"].toBool());
+        QCOMPARE(call(socket, "layout.zones", {{"id", "virtual:0"}})["result"]
+                     .toObject()["virtual:0"].toObject()["split"], QJsonValue(false));
     }
 
     void window()

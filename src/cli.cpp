@@ -42,12 +42,35 @@ Cli::Options Cli::parse(const QStringList &arguments)
             result.device = arguments[++i];
         } else if (result.command == Command::Output && argument.contains('=')) {
             result.assignments.append(argument);
-        } else if (result.command == Command::Layout && argument == "reset"
-                   && result.device.isEmpty() && !result.reset && result.assignments.isEmpty()) {
-            result.reset = true;
-        } else if ((result.command == Command::Layout || result.command == Command::Device)
-                   && !result.reset && !result.device.isEmpty()
-                   && argument.contains('=')) {
+        } else if (result.command == Command::Layout && argument == "--zone"
+                   && result.zone.isEmpty() && i + 1 < arguments.size()
+                   && !arguments[i + 1].isEmpty()
+                   && !arguments[i + 1].startsWith('-') && !arguments[i + 1].contains('=')
+                   && (result.layoutAction == LayoutAction::Default
+                       || result.layoutAction == LayoutAction::Reset)) {
+            result.zone = arguments[++i];
+        } else if (result.command == Command::Layout
+                   && (argument == "reset" || argument == "zones"
+                       || argument == "split" || argument == "rejoin")
+                   && result.layoutAction == LayoutAction::Default
+                   && result.device.isEmpty() && result.zone.isEmpty()
+                   && result.assignments.isEmpty()) {
+            if (argument == "reset") {
+                result.layoutAction = LayoutAction::Reset;
+                result.reset = true;
+            } else if (argument == "zones") {
+                result.layoutAction = LayoutAction::Zones;
+            } else if (argument == "split") {
+                result.layoutAction = LayoutAction::Split;
+            } else {
+                result.layoutAction = LayoutAction::Rejoin;
+            }
+        } else if (result.command == Command::Layout
+                   && result.layoutAction == LayoutAction::Default
+                   && !result.device.isEmpty() && argument.contains('=')) {
+            result.assignments.append(argument);
+        } else if (result.command == Command::Device
+                   && !result.device.isEmpty() && argument.contains('=')) {
             result.assignments.append(argument);
         } else if ((result.command == Command::Layout || result.command == Command::Device)
                    && result.device.isEmpty()
@@ -69,6 +92,14 @@ Cli::Options Cli::parse(const QStringList &arguments)
         }
     }
     if (result.command == Command::Device && result.device.isEmpty()) {
+        result.command = Command::Error;
+        result.error = QCoreApplication::translate("Cli", "Expected device id.");
+    }
+    if (result.command == Command::Layout
+        && (result.layoutAction == LayoutAction::Split
+            || result.layoutAction == LayoutAction::Rejoin
+            || !result.zone.isEmpty())
+        && result.device.isEmpty()) {
         result.command = Command::Error;
         result.error = QCoreApplication::translate("Cli", "Expected device id.");
     }
@@ -392,6 +423,29 @@ QString Cli::humanOutput(const QJsonObject &output)
     for (auto it = devices.begin(); it != devices.end(); ++it) {
         if (!it.value().toObject().isEmpty()) {
             text += row(it.key(), it.value().toObject());
+        }
+    }
+    return text;
+}
+
+QString Cli::humanLayoutZones(const QJsonObject &zones)
+{
+    QString text = QCoreApplication::translate(
+        "Cli", "DEVICE\tZONE\tNAME\tSPLIT\tLEDS\tX\tY\tWIDTH\tHEIGHT\tROTATION") + '\n';
+    for (auto it = zones.begin(); it != zones.end(); ++it) {
+        const auto device = it.value().toObject();
+        const QString split = device.value("split").toBool()
+            ? QCoreApplication::translate("Cli", "yes")
+            : QCoreApplication::translate("Cli", "no");
+        for (const auto &entry : device.value("zones").toArray()) {
+            const auto zone = entry.toObject();
+            text += it.key() + '\t' + zone.value("id").toString() + '\t'
+                + zone.value("name").toString() + '\t' + split + '\t'
+                + QString::number(zone.value("ledCount").toInt());
+            for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
+                text += '\t' + QString::number(zone.value(field).toDouble());
+            }
+            text += '\n';
         }
     }
     return text;

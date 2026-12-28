@@ -10,6 +10,8 @@ public:
     QJsonObject state() const { return m_state; }
     void setState(const QJsonObject &state);
     void flush();
+    // Keeps a copy of the file as *.bad before a save drops the parts that could not be read.
+    void backup();
     int writes() const { return m_writes; }
 private:
     void warn(const QString &message);

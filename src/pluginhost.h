@@ -12,6 +12,15 @@
 
 class QJSEngine;
 
+struct PluginZone
+{
+    QString id;
+    QString name;
+    QSize size;
+    QList<int> leds;
+    QList<QPoint> positions;
+};
+
 struct PluginMetadata
 {
     QString name;
@@ -24,6 +33,7 @@ struct PluginMetadata
     QSize size;
     QStringList ledNames;
     QList<QPoint> ledPositions;
+    QList<PluginZone> zones;
     QList<QVariantMap> parameters;
 };
 
@@ -67,6 +77,7 @@ public:
     Q_INVOKABLE QJSValue colors();
     Q_INVOKABLE void setLeds(QJSValue names, QJSValue positions);
     Q_INVOKABLE void setSize(QJSValue size);
+    Q_INVOKABLE void setZones(QJSValue zones);
     Q_INVOKABLE void setAbsent(QJSValue absent);
     Q_INVOKABLE void pause(QJSValue ms);
     Q_INVOKABLE void log(const QString &message);
@@ -101,12 +112,14 @@ private:
     bool m_failed = false;
     bool m_canSetAbsent = false;
     bool m_absent = false;
+    bool m_zonesDirty = false;
 
     bool loadMetadata(const QString &path);
     bool fail(const QString &message);
     bool guarded(const std::function<QJSValue()> &operation, QJSValue *result);
     bool call(const QString &exportName, QJSValue *result, const QJSValueList &args = {});
     bool layout(QJSValue size, QJSValue names, QJSValue positions, PluginMetadata *out);
+    bool parseZones(QJSValue value, const PluginMetadata &layoutMeta, QList<PluginZone> *out);
     QJSValue jsError(const QString &message);
     QJSValue transfer(QJSValue bytes, QJSValue length, bool feature);
     QJSValue byteArray(const QByteArray &bytes);

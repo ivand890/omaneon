@@ -211,12 +211,12 @@ void DaemonClient::failAll(const QString &message)
 
 void DaemonClient::readReplies()
 {
-    constexpr qsizetype MaxReplyLine = 4 * 1024 * 1024;
+    constexpr qsizetype MaxReplyLine = 8 * 1024 * 1024;
     m_buffer += m_socket.readAll();
     while (!m_buffer.isEmpty()) {
         const qsizetype newline = m_buffer.indexOf('\n');
         if (newline > MaxReplyLine || (newline < 0 && m_buffer.size() > MaxReplyLine)) {
-            failAll(tr("Daemon response exceeds 4 MiB."));
+            failAll(tr("Daemon response exceeds 8 MiB."));
             m_socket.abort();
             return;
         }

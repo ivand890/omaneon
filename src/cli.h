@@ -12,12 +12,18 @@ enum class Command {
     Output, Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Help, Version, Error
 };
 
+enum class LayoutAction {
+    Default, Reset, Zones, Split, Rejoin
+};
+
 struct Options {
     Command command = Command::Window;
     bool json = false;
     QString color;
     QString device;
+    QString zone;
     bool reset = false;
+    LayoutAction layoutAction = LayoutAction::Default;
     QString effect;
     QStringList assignments;
     QString error;
@@ -35,6 +41,7 @@ QString humanDevices(const QJsonArray &devices);
 QString humanOutput(const QJsonObject &output);
 QString humanDevice(const QJsonObject &device);
 QString humanEffect(const QJsonValue &value);
+QString humanLayoutZones(const QJsonObject &zones);
 Options parse(const QStringList &arguments);
 inline constexpr const char *Version = "0.1.0";
 }
