@@ -52,6 +52,29 @@ export function LedPositions() {
     return positions;
 }
 
+export function Zones() {
+    const zones = [];
+    let offset = 0;
+    for (let c = 0; c < 8; ++c) {
+        const count = counts[c];
+        const leds = [];
+        const positions = [];
+        for (let i = 0; i < count; ++i) {
+            leds.push(offset + i);
+            positions.push([i, 0]);
+        }
+        zones.push({
+            id: "ch" + (c + 1),
+            name: "Channel " + (c + 1),
+            size: [Math.max(1, count), 1],
+            leds: leds,
+            positions: positions
+        });
+        offset += count;
+    }
+    return zones;
+}
+
 export function ControllableParameters() {
     const parameters = [];
     for (let c = 1; c <= 8; ++c) {
@@ -78,6 +101,7 @@ function updateLayout() {
     device.setLeds([], []);
     device.setSize(Size());
     device.setLeds(LedNames(), LedPositions());
+    device.setZones(Zones());
 }
 
 const command = new Uint8Array(65);

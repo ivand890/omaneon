@@ -29,6 +29,6 @@
 - Licensing review, then make the repository public.
 
 - Device hot-swap tests on real hardware.
-- Per-zone naming for motherboard zones.
+- Per-zone naming for motherboard zones (done).
 - Effect speed sync across restarts.
 - Crash recovery for devices left in direct mode.

@@ -26,7 +26,8 @@ export function Validate(endpoint) {
         && endpoint.usagePage === 0x0001 && endpoint.usage === 0 && endpoint.collection === 0;
 }
 
-const zones = ["Onboard", "PIPE1", "JRGB1", "JRAINBOW1", "JRAINBOW2", "JCORSAIR"];
+const zoneIds = ["onboard", "pipe1", "jrgb1", "jrainbow1", "jrainbow2", "jcorsair"];
+const zoneNames = ["Onboard", "PIPE1", "JRGB1", "JRAINBOW1", "JRAINBOW2", "JCORSAIR"];
 const capacities = [6, 6, 1, 40, 40, 120];
 const frameSlots = [0, 6, 12, 14, 54, 94];
 let counts = [6, 6, 1, 0, 0, 0];
@@ -50,7 +51,7 @@ export function LedNames() {
     const names = [];
     for (let zone = 0; zone < counts.length; ++zone) {
         for (let led = 0; led < counts[zone]; ++led) {
-            names.push(zone === 2 ? zones[zone] : zones[zone] + " " + (led + 1));
+            names.push(zone === 2 ? zoneNames[zone] : zoneNames[zone] + " " + (led + 1));
         }
     }
     return names;
@@ -69,6 +70,29 @@ export function LedPositions() {
         ++row;
     }
     return positions;
+}
+
+export function Zones() {
+    const zones = [];
+    let offset = 0;
+    for (let zone = 0; zone < counts.length; ++zone) {
+        const count = counts[zone];
+        const leds = [];
+        const positions = [];
+        for (let led = 0; led < count; ++led) {
+            leds.push(offset + led);
+            positions.push([led, 0]);
+        }
+        zones.push({
+            id: zoneIds[zone],
+            name: zoneNames[zone],
+            size: [Math.max(1, count), 1],
+            leds: leds,
+            positions: positions
+        });
+        offset += count;
+    }
+    return zones;
 }
 
 export function ControllableParameters() {
@@ -131,6 +155,7 @@ function updateLayout(force = false) {
     device.setLeds([], []);
     device.setSize(Size());
     device.setLeds(LedNames(), LedPositions());
+    device.setZones(Zones());
 }
 
 function readState() {

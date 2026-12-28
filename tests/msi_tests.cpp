@@ -1,10 +1,16 @@
+#include "layout.h"
 #include "pluginhost.h"
+#include "sampler.h"
 #include "virtualtransport.h"
 #include <QElapsedTimer>
+#include <QImage>
 #include <QJSEngine>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QRandomGenerator>
 #include <QSignalSpy>
 #include <QtTest>
+#include <cmath>
 
 namespace {
 QString pluginPath()
@@ -104,6 +110,86 @@ QVariantMap endpoint()
 {
     return {{"vendorId", 0x1462}, {"productId", 0x7d30}, {"usagePage", 1},
             {"usage", 0}, {"collection", 0}, {"interface", 0}};
+}
+
+QJsonObject deviceJson(const PluginMetadata &metadata, const QString &id = QStringLiteral("msi:0"))
+{
+    QJsonArray leds;
+    for (qsizetype i = 0; i < metadata.ledNames.size(); ++i) {
+        const auto pos = metadata.ledPositions[i];
+        leds.append(QJsonObject{{"name", metadata.ledNames[i]}, {"x", pos.x()}, {"y", pos.y()}});
+    }
+    QJsonArray zones;
+    for (const auto &zone : metadata.zones) {
+        QJsonArray zoneLeds;
+        for (int index : zone.leds) {
+            zoneLeds.append(index);
+        }
+        QJsonArray zonePositions;
+        for (const auto &pos : zone.positions) {
+            zonePositions.append(QJsonArray{pos.x(), pos.y()});
+        }
+        zones.append(QJsonObject{
+            {"id", zone.id}, {"name", zone.name},
+            {"size", QJsonArray{zone.size.width(), zone.size.height()}},
+            {"leds", zoneLeds}, {"positions", zonePositions}
+        });
+    }
+    return QJsonObject{
+        {"id", id},
+        {"size", QJsonArray{metadata.size.width(), metadata.size.height()}},
+        {"leds", leds},
+        {"zones", zones}
+    };
+}
+
+void verifyMsiZones(const PluginMetadata &metadata, int rainbow1, int rainbow2, int corsair)
+{
+    const QStringList expectedIds{"onboard", "pipe1", "jrgb1", "jrainbow1", "jrainbow2", "jcorsair"};
+    const QStringList expectedNames{"Onboard", "PIPE1", "JRGB1", "JRAINBOW1", "JRAINBOW2", "JCORSAIR"};
+    const QList<int> expectedCounts{6, 6, 1, rainbow1, rainbow2, corsair};
+    QCOMPARE(metadata.zones.size(), 6);
+    QVector<int> coverage(metadata.ledNames.size(), 0);
+    int offset = 0;
+    int row = 0;
+    for (int z = 0; z < 6; ++z) {
+        const auto &zone = metadata.zones[z];
+        QCOMPARE(zone.id, expectedIds[z]);
+        QCOMPARE(zone.name, expectedNames[z]);
+        QCOMPARE(zone.size, QSize(qMax(1, expectedCounts[z]), 1));
+        QCOMPARE(zone.leds.size(), expectedCounts[z]);
+        QCOMPARE(zone.positions.size(), expectedCounts[z]);
+        for (int i = 0; i < expectedCounts[z]; ++i) {
+            const int ledIndex = zone.leds[i];
+            QCOMPARE(ledIndex, offset + i);
+            QCOMPARE(zone.positions[i], QPoint(i, 0));
+            QCOMPARE(metadata.ledPositions[ledIndex], QPoint(i, row));
+            ++coverage[ledIndex];
+        }
+        if (expectedCounts[z] > 0) {
+            ++row;
+        }
+        offset += expectedCounts[z];
+    }
+    QCOMPARE(metadata.ledNames.size(), offset);
+    for (int count : coverage) {
+        QCOMPARE(count, 1);
+    }
+}
+
+QImage gradientCanvas()
+{
+    QImage image(320, 200, QImage::Format_RGB32);
+    for (int y = 0; y < image.height(); ++y) {
+        auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            const int r = x * 255 / (image.width() - 1);
+            const int g = y * 255 / (image.height() - 1);
+            const int b = 255 - r;
+            line[x] = qRgb(r, g, b);
+        }
+    }
+    return image;
 }
 
 QJSValue module(PluginHost &host)
@@ -944,6 +1030,140 @@ private slots:
                 }
             }
         }
+    }
+
+    void zonesLifecycleAndHeaders()
+    {
+        PluginMetadata probed;
+        QString error;
+        bool accepted = false;
+        QVERIFY2(PluginHost::probe(pluginPath(), &probed, &error, endpoint(), &accepted),
+                 qPrintable(error));
+        QVERIFY(accepted);
+        verifyMsiZones(probed, 0, 0, 0);
+
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY2(host.load(pluginPath()), qPrintable(host.error()));
+        QVERIFY2(host.initialize(), qPrintable(host.error()));
+        verifyMsiZones(host.metadata(), 0, 0, 0);
+
+        Layout layout;
+        ZoneLayout zl;
+        zl.split = true;
+        const QStringList ids{"onboard", "pipe1", "jrgb1", "jrainbow1", "jrainbow2", "jcorsair"};
+        for (int i = 0; i < ids.size(); ++i) {
+            zl.placements.insert(ids[i], {0.06 * i, 0.12 * i, 0.25, 0.04, 20.0 * i});
+        }
+        layout.zones.insert("msi:0", zl);
+
+        const auto verifyPlacementsPreserved = [&] {
+            const QJsonArray devices{deviceJson(host.metadata())};
+            for (const auto &id : ids) {
+                QCOMPARE(layout.zonePlacement("msi:0", id, devices), zl.placements.value(id));
+            }
+        };
+
+        // Enable JRAINBOW1 and JCORSAIR while leaving JRAINBOW2 empty (skipped row in whole grid).
+        QVERIFY(host.setProperty("jrainbow1Leds", 4));
+        QVERIFY(host.setProperty("jcorsairLeds", 7));
+        QVERIFY2(host.renderFrame(pattern(13)), qPrintable(host.error()));
+        verifyMsiZones(host.metadata(), 4, 0, 7);
+        verifyPlacementsPreserved();
+
+        // Enable all three headers.
+        QVERIFY(host.setProperty("jrainbow2Leds", 10));
+        QVERIFY2(host.renderFrame(pattern(24)), qPrintable(host.error()));
+        verifyMsiZones(host.metadata(), 4, 10, 7);
+        verifyPlacementsPreserved();
+
+        // Disable all three headers back to 0.
+        QVERIFY(host.setProperty("jrainbow1Leds", 0));
+        QVERIFY(host.setProperty("jrainbow2Leds", 0));
+        QVERIFY(host.setProperty("jcorsairLeds", 0));
+        QVERIFY2(host.renderFrame(pattern(34)), qPrintable(host.error()));
+        verifyMsiZones(host.metadata(), 0, 0, 0);
+        verifyPlacementsPreserved();
+
+        // Re-enable to verify placements survive 0 -> non-zero -> 0 -> non-zero.
+        QVERIFY(host.setProperty("jrainbow1Leds", 12));
+        QVERIFY2(host.renderFrame(pattern(13)), qPrintable(host.error()));
+        verifyMsiZones(host.metadata(), 12, 0, 0);
+        verifyPlacementsPreserved();
+    }
+
+    void zonesSamplingMatchesWholeAndIsolatesMoves()
+    {
+        VirtualTransport io;
+        script(io);
+        PluginHost host(&io);
+        QVERIFY2(host.load(pluginPath()), qPrintable(host.error()));
+        // Enable headers before Initialize with uneven counts and an empty middle header (JRAINBOW2).
+        QVERIFY(host.setProperty("jrainbow1Leds", 12));
+        QVERIFY(host.setProperty("jrainbow2Leds", 0));
+        QVERIFY(host.setProperty("jcorsairLeds", 5));
+        QVERIFY2(host.initialize(), qPrintable(host.error()));
+        verifyMsiZones(host.metadata(), 12, 0, 5);
+
+        const QJsonObject device = deviceJson(host.metadata());
+        const QImage canvas = gradientCanvas();
+        const Placement whole{0.05, 0.1, 0.7, 0.25, 29.0};
+
+        QMap<QString, Placement> zonePlacements;
+        for (const auto &value : device.value("zones").toArray()) {
+            const auto zone = value.toObject();
+            const Placement zp = Layout::zonePlacementFromWhole(device, zone, whole);
+            Placement validated;
+            QString error;
+            QVERIFY2(Layout::placementFromJson(Layout::json(zp), &validated, &error, true),
+                     qPrintable(error));
+            zonePlacements.insert(zone.value("id").toString(), zp);
+
+            const auto zoneLeds = zone.value("leds").toArray();
+            const auto zonePositions = zone.value("positions").toArray();
+            if (!zoneLeds.isEmpty()) {
+                const QJsonObject virtualZone{{"size", zone.value("size")}};
+                for (qsizetype i = 0; i < zoneLeds.size(); ++i) {
+                    const auto wholeLed = device.value("leds").toArray().at(zoneLeds[i].toInt()).toObject();
+                    const auto zPos = zonePositions[i].toArray();
+                    const QJsonObject zoneLed{{"x", zPos[0]}, {"y", zPos[1]}};
+                    const QPointF wholePt = Layout::ledPoint(device, wholeLed, whole);
+                    const QPointF zonePt = Layout::ledPoint(virtualZone, zoneLed, zp);
+                    QVERIFY(std::abs(wholePt.x() - zonePt.x()) < 1e-9);
+                    QVERIFY(std::abs(wholePt.y() - zonePt.y()) < 1e-9);
+                }
+            }
+        }
+
+        const QList<QRgb> wholeSample = Sampler::sample(canvas, device, whole);
+        const QList<QRgb> splitSample = Sampler::sampleZones(canvas, device, zonePlacements, whole);
+        QCOMPARE(splitSample, wholeSample);
+
+        // Moving jrainbow1 changes only jrainbow1's LEDs.
+        QSet<int> movedIndices;
+        for (const auto &zone : host.metadata().zones) {
+            if (zone.id == "jrainbow1") {
+                for (int idx : zone.leds) {
+                    movedIndices.insert(idx);
+                }
+            }
+        }
+        QCOMPARE(movedIndices.size(), 12);
+        zonePlacements["jrainbow1"] = {0.8, 0.82, 0.18, 0.08, 0.0};
+        const QList<QRgb> movedSample = Sampler::sampleZones(canvas, device, zonePlacements, whole);
+        QCOMPARE(movedSample.size(), wholeSample.size());
+        int changedInMoved = 0;
+        for (qsizetype i = 0; i < movedSample.size(); ++i) {
+            if (movedIndices.contains(int(i))) {
+                if (movedSample[i] != wholeSample[i]) {
+                    ++changedInMoved;
+                }
+            } else {
+                QCOMPARE(movedSample[i], wholeSample[i]);
+            }
+        }
+        QCOMPARE(changedInMoved, movedIndices.size());
     }
 };
 

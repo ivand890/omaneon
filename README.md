@@ -89,6 +89,11 @@ service with `systemctl --user restart omaneon`.
 
 Device IDs accept unique prefixes. For example, `omaneon effect rainbow speed=2`
 selects Rainbow wave, and `omaneon color '#ff8800'` selects solid orange.
+Multi-zone devices such as the Nollie 8 v2 (`ch1`–`ch8`) and the MSI Mystic
+Light board can be split from the CLI with `omaneon layout split <id>`, listed with
+`omaneon layout zones <id>`, placed individually with
+`omaneon layout <id> --zone ch1 x=0 y=0 width=0.5 height=0.1 rotation=0`, and
+rejoined with `omaneon layout rejoin <id>`.
 Daemon commands normally exit 0 on success, 3 when unavailable, 1 on request
 failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 

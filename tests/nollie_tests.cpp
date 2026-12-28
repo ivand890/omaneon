@@ -1,8 +1,14 @@
+#include "layout.h"
 #include "pluginhost.h"
+#include "sampler.h"
 #include "virtualtransport.h"
 #include <QElapsedTimer>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QSignalSpy>
 #include <QtTest>
+#include <cmath>
 
 namespace {
 QString pluginPath()
@@ -32,6 +38,79 @@ void script(VirtualTransport &transport, const QList<int> &counts)
 {
     transport.replies.enqueue(QByteArray::fromHex("fc0107"));
     transport.replies.enqueue(countReply(counts));
+}
+
+QJsonObject deviceJson(const PluginMetadata &metadata, const QString &id = QStringLiteral("nollie:0"))
+{
+    QJsonArray leds;
+    for (qsizetype i = 0; i < metadata.ledNames.size(); ++i) {
+        const auto pos = metadata.ledPositions[i];
+        leds.append(QJsonObject{{"name", metadata.ledNames[i]}, {"x", pos.x()}, {"y", pos.y()}});
+    }
+    QJsonArray zones;
+    for (const auto &zone : metadata.zones) {
+        QJsonArray zoneLeds;
+        for (int index : zone.leds) {
+            zoneLeds.append(index);
+        }
+        QJsonArray zonePositions;
+        for (const auto &pos : zone.positions) {
+            zonePositions.append(QJsonArray{pos.x(), pos.y()});
+        }
+        zones.append(QJsonObject{
+            {"id", zone.id}, {"name", zone.name},
+            {"size", QJsonArray{zone.size.width(), zone.size.height()}},
+            {"leds", zoneLeds}, {"positions", zonePositions}
+        });
+    }
+    return QJsonObject{
+        {"id", id},
+        {"size", QJsonArray{metadata.size.width(), metadata.size.height()}},
+        {"leds", leds},
+        {"zones", zones}
+    };
+}
+
+void verifyZonesMatchCounts(const PluginMetadata &metadata, const QList<int> &expectedCounts)
+{
+    QCOMPARE(metadata.zones.size(), 8);
+    QVector<int> coverage(metadata.ledNames.size(), 0);
+    int offset = 0;
+    for (int c = 0; c < 8; ++c) {
+        const auto &zone = metadata.zones[c];
+        QCOMPARE(zone.id, QString("ch%1").arg(c + 1));
+        QCOMPARE(zone.name, QString("Channel %1").arg(c + 1));
+        QCOMPARE(zone.size, QSize(qMax(1, expectedCounts[c]), 1));
+        QCOMPARE(zone.leds.size(), expectedCounts[c]);
+        QCOMPARE(zone.positions.size(), expectedCounts[c]);
+        for (int i = 0; i < expectedCounts[c]; ++i) {
+            const int ledIndex = zone.leds[i];
+            QCOMPARE(ledIndex, offset + i);
+            QCOMPARE(zone.positions[i], QPoint(i, 0));
+            QCOMPARE(metadata.ledPositions[ledIndex], QPoint(i, c));
+            ++coverage[ledIndex];
+        }
+        offset += expectedCounts[c];
+    }
+    QCOMPARE(metadata.ledNames.size(), offset);
+    for (int count : coverage) {
+        QCOMPARE(count, 1);
+    }
+}
+
+QImage gradientCanvas()
+{
+    QImage image(320, 200, QImage::Format_RGB32);
+    for (int y = 0; y < image.height(); ++y) {
+        auto *line = reinterpret_cast<QRgb *>(image.scanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            const int r = x * 255 / (image.width() - 1);
+            const int g = y * 255 / (image.height() - 1);
+            const int b = 255 - r;
+            line[x] = qRgb(r, g, b);
+        }
+    }
+    return image;
 }
 }
 
@@ -269,6 +348,140 @@ private slots:
         }
         const double averageMs = double(totalNs) / 100 / 1000000;
         qInfo("Nollie Render: %.3f ms/frame over 100 full frames", averageMs);
+    }
+
+    void zonesLifecycleAndStability()
+    {
+        PluginMetadata probed;
+        QString error;
+        bool accepted = false;
+        QVERIFY2(PluginHost::probe(pluginPath(), &probed, &error, {{"interface", 0}}, &accepted),
+                 qPrintable(error));
+        QVERIFY(accepted);
+        verifyZonesMatchCounts(probed, QList<int>(8, 21));
+
+        VirtualTransport transport;
+        const QList<int> automatic{30, 0, 12, 1, 2, 3, 4, 5};
+        script(transport, automatic);
+        PluginHost host(&transport);
+        QVERIFY2(host.load(pluginPath()), qPrintable(host.error()));
+        QVERIFY2(host.initialize(), qPrintable(host.error()));
+        verifyZonesMatchCounts(host.metadata(), automatic);
+
+        // Save a distinct placement for every zone (including the initially empty ch2),
+        // then change channel counts to 0 and back and verify placements stay intact.
+        Layout layout;
+        ZoneLayout zl;
+        zl.split = true;
+        for (int c = 0; c < 8; ++c) {
+            zl.placements.insert(QString("ch%1").arg(c + 1),
+                                 {0.05 * c, 0.1 * c, 0.2, 0.015, 15.0 * c});
+        }
+        layout.zones.insert("nollie:0", zl);
+
+        // Uneven overrides including zeroing an active channel and populating an empty one.
+        QVERIFY(host.setProperty("channel1Leds", 5));
+        QVERIFY(host.setProperty("channel2Leds", 7));
+        QVERIFY(host.setProperty("channel3Leds", 0));
+        QVERIFY2(host.renderFrame(QList<QRgb>(host.metadata().ledNames.size(), qRgb(0, 0, 0))),
+                 qPrintable(host.error()));
+        verifyZonesMatchCounts(host.metadata(), {5, 7, 0, 1, 2, 3, 4, 5});
+
+        const auto verifyPlacementsPreserved = [&] {
+            const QJsonArray devices{deviceJson(host.metadata())};
+            for (int c = 0; c < 8; ++c) {
+                const QString id = QString("ch%1").arg(c + 1);
+                QCOMPARE(layout.zonePlacement("nollie:0", id, devices), zl.placements.value(id));
+            }
+        };
+        verifyPlacementsPreserved();
+
+        // Zero all 8 channels; every zone stays declared and keeps its placement.
+        for (int c = 1; c <= 8; ++c) {
+            QVERIFY(host.setProperty(QString("channel%1Leds").arg(c), 0));
+        }
+        QVERIFY2(host.renderFrame(QList<QRgb>(host.metadata().ledNames.size(), qRgb(0, 0, 0))),
+                 qPrintable(host.error()));
+        verifyZonesMatchCounts(host.metadata(), QList<int>(8, 0));
+        verifyPlacementsPreserved();
+
+        // Restore channel 1 to a new count and channel 3 to automatic (-1).
+        QVERIFY(host.setProperty("channel1Leds", 9));
+        QVERIFY(host.setProperty("channel3Leds", -1));
+        QVERIFY2(host.renderFrame({}), qPrintable(host.error()));
+        verifyZonesMatchCounts(host.metadata(), {9, 0, 12, 0, 0, 0, 0, 0});
+        verifyPlacementsPreserved();
+    }
+
+    void zonesSamplingMatchesWholeAndIsolatesMoves()
+    {
+        VirtualTransport transport;
+        const QList<int> counts{24, 0, 6, 1, 15, 3, 0, 8};
+        script(transport, counts);
+        PluginHost host(&transport);
+        QVERIFY2(host.load(pluginPath()), qPrintable(host.error()));
+        QVERIFY2(host.initialize(), qPrintable(host.error()));
+
+        const QJsonObject device = deviceJson(host.metadata());
+        const QImage canvas = gradientCanvas();
+        // Rotated, edge-hanging, small height (< 0.16 so per-channel height is < 0.02).
+        const Placement whole{-0.15, 0.12, 0.75, 0.12, 37.0};
+
+        QMap<QString, Placement> zonePlacements;
+        for (const auto &value : device.value("zones").toArray()) {
+            const auto zone = value.toObject();
+            const Placement zp = Layout::zonePlacementFromWhole(device, zone, whole);
+            Placement validated;
+            QString error;
+            QVERIFY2(Layout::placementFromJson(Layout::json(zp), &validated, &error, true),
+                     qPrintable(error));
+            zonePlacements.insert(zone.value("id").toString(), zp);
+
+            // Verify the zone placement itself maps every LED to the exact same canvas point.
+            const auto zoneLeds = zone.value("leds").toArray();
+            const auto zonePositions = zone.value("positions").toArray();
+            if (!zoneLeds.isEmpty()) {
+                const QJsonObject virtualZone{{"size", zone.value("size")}};
+                for (qsizetype i = 0; i < zoneLeds.size(); ++i) {
+                    const auto wholeLed = device.value("leds").toArray().at(zoneLeds[i].toInt()).toObject();
+                    const auto zPos = zonePositions[i].toArray();
+                    const QJsonObject zoneLed{{"x", zPos[0]}, {"y", zPos[1]}};
+                    const QPointF wholePt = Layout::ledPoint(device, wholeLed, whole);
+                    const QPointF zonePt = Layout::ledPoint(virtualZone, zoneLed, zp);
+                    QVERIFY(std::abs(wholePt.x() - zonePt.x()) < 1e-9);
+                    QVERIFY(std::abs(wholePt.y() - zonePt.y()) < 1e-9);
+                }
+            }
+        }
+
+        const QList<QRgb> wholeSample = Sampler::sample(canvas, device, whole);
+        const QList<QRgb> splitSample = Sampler::sampleZones(canvas, device, zonePlacements, whole);
+        QCOMPARE(splitSample, wholeSample);
+
+        // Moving ch3 changes only ch3's LEDs.
+        QSet<int> movedIndices;
+        for (const auto &zone : host.metadata().zones) {
+            if (zone.id == "ch3") {
+                for (int idx : zone.leds) {
+                    movedIndices.insert(idx);
+                }
+            }
+        }
+        QCOMPARE(movedIndices.size(), 6);
+        zonePlacements["ch3"] = {0.82, 0.85, 0.15, 0.05, 0.0};
+        const QList<QRgb> movedSample = Sampler::sampleZones(canvas, device, zonePlacements, whole);
+        QCOMPARE(movedSample.size(), wholeSample.size());
+        int changedInMoved = 0;
+        for (qsizetype i = 0; i < movedSample.size(); ++i) {
+            if (movedIndices.contains(int(i))) {
+                if (movedSample[i] != wholeSample[i]) {
+                    ++changedInMoved;
+                }
+            } else {
+                QCOMPARE(movedSample[i], wholeSample[i]);
+            }
+        }
+        QCOMPARE(changedInMoved, movedIndices.size());
     }
 };
 

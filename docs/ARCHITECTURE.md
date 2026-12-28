@@ -154,12 +154,16 @@ Every device starts whole (one placement). A zoned device can be split into
 its zones so each zone has its own placement, and rejoined back to its whole
 placement. Splitting affects only sampling: `Sampler::sampleZones` samples each
 zone with its placement and reassembles one flat color list in `LedNames` order,
-so plugin packets do not change.
+so plugin packets do not change. The bundled Nollie 8 v2 plugin declares its
+eight channels (`ch1`–`ch8`), the MSI Mystic Light plugin declares its six
+lighting zones (`onboard`, `pipe1`, `jrgb1`, `jrainbow1`, `jrainbow2`, `jcorsair`),
+and the virtual strip declares `left` and `right`.
 
 On a device's first split, each non-empty zone receives the exact rotated
 sub-rectangle its LEDs occupied inside the whole device's effective placement
 (stored or automatic), preserving cell dimensions. A zone that has not moved since is sampled with the
 whole device's geometry, so no LED changes color.
+A zone placed explicitly before the split keeps that placement instead.
 Empty zones (such as unused channels or headers) receive the whole device's
 placement until moved and affect no LEDs. Because splitting a small or
 edge-hanging whole device produces zones smaller than 0.02 or with centers
