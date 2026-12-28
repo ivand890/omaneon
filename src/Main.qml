@@ -78,8 +78,16 @@ ApplicationWindow {
         LayoutMirroring.childrenInherit: true
         ScrollView {
             id: page
+            objectName: "page"
+            // Material draws the bar inside the view, over the content. Give it a strip of
+            // the page margin instead: the content keeps its width whether or not it scrolls.
+            readonly property real barWidth: ScrollBar.vertical.width
             anchors.fill: parent
             anchors.margins: 24
+            anchors.leftMargin: 24 - barWidth
+            anchors.rightMargin: 24 - barWidth
+            leftPadding: barWidth
+            rightPadding: barWidth
             clip: true
             contentWidth: availableWidth
             ColumnLayout {

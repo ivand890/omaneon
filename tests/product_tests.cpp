@@ -1491,6 +1491,101 @@ private slots:
         QVERIFY(warnings.isEmpty());
     }
 
+    void windowScrollBar_data()
+    {
+        QTest::addColumn<QSize>("size");
+        QTest::addColumn<Qt::LayoutDirection>("direction");
+        for (const auto &size : {QSize(640, 460), QSize(1160, 800)}) {
+            for (const auto direction : {Qt::LeftToRight, Qt::RightToLeft}) {
+                QTest::addRow("%dx%d %s", size.width(), size.height(),
+                              direction == Qt::LeftToRight ? "ltr" : "rtl") << size << direction;
+            }
+        }
+    }
+
+    void windowScrollBar()
+    {
+        QFETCH(QSize, size);
+        QFETCH(Qt::LayoutDirection, direction);
+        const auto previousDirection = QGuiApplication::layoutDirection();
+        const auto restoreDirection = qScopeGuard([&] { QGuiApplication::setLayoutDirection(previousDirection); });
+        QTemporaryDir runtime("/tmp/oms.XXXXXX");
+        VirtualEnumerator enumerator(6);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {QFINDTESTDATA("../plugins")});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        Translator translator(runtime.filePath("language"), runtime.path());
+        // After the translator, which applies its own language's direction.
+        QGuiApplication::setLayoutDirection(direction);
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(100);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(size);
+        QTRY_COMPARE(client.devices().size(), 6);
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        // The placement fields only exist while a device is selected.
+        editor->setSelected("virtual:0");
+
+        auto *page = window->findChild<QQuickItem *>("page");
+        QVERIFY(page);
+        QQuickItem *bar = nullptr;
+        for (auto *child : page->childItems()) {
+            if (child->inherits("QQuickScrollBar") && child->property("orientation").toInt() == Qt::Vertical) {
+                bar = child;
+            }
+        }
+        QVERIFY(bar);
+        QTRY_VERIFY(bar->isVisible() && bar->property("size").toReal() < 1);
+        QTest::qWait(150);
+
+        const auto barRect = bar->mapRectToScene(bar->boundingRect());
+        QCOMPARE(barRect.center().x() < window->width() / 2.0, direction == Qt::RightToLeft);
+        QVERIFY(barRect.left() >= 0 && barRect.right() <= window->width());
+        int checked = 0;
+        std::function<void(QQuickItem *)> check = [&](QQuickItem *item) {
+            if (!item->isVisible()) {
+                return;
+            }
+            const auto rect = item->mapRectToScene(item->boundingRect());
+            // Material's shadow textures reach far beyond the buttons that own them, unseen.
+            const bool shown = item->inherits("QQuickControl") || item->inherits("QQuickText")
+                || item->inherits("QQuickTextInput") || item->inherits("LayoutEditor");
+            if (shown && !rect.isEmpty()) {
+                ++checked;
+                // Compare columns only: any row can be scrolled next to the bar.
+                QVERIFY2(rect.right() <= barRect.left() + .5 || rect.left() >= barRect.right() - .5,
+                         qPrintable(QString("%1 %2: %3..%4 under the bar at %5..%6")
+                             .arg(item->metaObject()->className(), item->objectName())
+                             .arg(rect.left()).arg(rect.right()).arg(barRect.left()).arg(barRect.right())));
+            }
+            for (auto *child : item->childItems()) {
+                check(child);
+                if (QTest::currentTestFailed()) {
+                    return;
+                }
+            }
+        };
+        auto *flickable = page->property("contentItem").value<QQuickItem *>();
+        QVERIFY(flickable);
+        const auto content = flickable->property("contentItem").value<QQuickItem *>()->childItems();
+        for (auto *item : content) {
+            check(item);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+        }
+        QVERIFY(checked > 50);
+    }
+
     void windowAbsentDevice()
     {
         QTemporaryDir runtime("/tmp/oma.XXXXXX");
