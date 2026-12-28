@@ -6,8 +6,8 @@ through its USB receiver `046d:0ab5`**.
 These are protocol facts written in prose and byte tables for an implementer
 who has not seen the sources. **No source code was copied, translated or
 adapted into this document.** Nothing was sent to the headset or its receiver
-for this research, and **nothing here has been tested on hardware**. No serial
-number or unit ID is recorded.
+for the original research. On 2026-12-28 checks 2 to 7 of section 9 ran on the
+owner's headset, marked "Seen (W)" below. No serial number or unit ID is recorded.
 
 This is the notes step of issue #39. The plugin is a later step, after the
 owner has read these notes.
@@ -21,6 +21,7 @@ owner has read these notes.
 | H | [HeadsetControl](https://github.com/Sapd/HeadsetControl) `master` as of 2026-11-20: `lib/devices/logitech_g633_g933_935.hpp` and `lib/devices/protocols/hidpp_protocol.hpp`; and its pull request #515 (closed, not merged) | GPL-3.0 | The product IDs of the G733 family, the endpoint, and the fixed bytes it sends for lights on and off. Read through a summarizing web fetch, so line numbers are not given. No code used. |
 | R | [libratbag](https://github.com/libratbag/libratbag) at commit `8235b5bb`: `src/hidpp20.h`, `src/hidpp20.c`, `src/hidpp-generic.h` | MIT | Field layout of the `0x8070` replies, effect IDs, extended capability bits, the persistence byte, error codes. No code ported. |
 | K | The receiver's USB and HID descriptors on the owner's machine, as cached by the Linux kernel in sysfs | Own observation | Interfaces, endpoints, report IDs and sizes. Reading sysfs performs no device I/O. |
+| W | HID++ queries and RAM-only color writes to the owner's headset, 2026-12-28, with the owner watching the LEDs | Own observation | Results of checks 2 to 7 of section 9. |
 
 The Linux kernel thread proposing `0x8070` support in `hid-logitech-hidpp`
 (2022) was found but could not be fetched; nothing here comes from it.
@@ -126,9 +127,14 @@ Source facts (O, R; seen in C):
   after the request, median about **61 ms** (audio-fixed capture, 212 writes;
   screen sampler, 76 writes). G HUB waits for each reply before the next
   request, so it updates both zones about every 140 ms.
-- Unknown: what the receiver answers while the headset is off or out of
-  range. H treats `B[2]` = `FF` in a reply as "offline". Hardware check,
-  section 9.
+- **Headset switched off.** Seen (W), the same in three runs: the receiver
+  itself still answers the protocol ping, the feature lookups, the model ID,
+  the name and the device type, each within about 7 ms. `getInfo` of `0x8070`
+  gets an HID++ error reply with code 5. So a ping does **not** show that the
+  headset is there; a lighting query does. H treats `B[2]` = `FF` in a reply
+  as "offline", which agrees.
+- Unknown: whether out of range or asleep looks the same as switched off, and
+  what a `setZoneEffect` gets while the headset is off.
 
 ## 5. Identification
 
@@ -225,8 +231,9 @@ no "get effect settings".
 | 1 | `01 00 01 04 00` | `0001` **primary** | 4 |
 
 `P[4]`, the persistency capabilities, is `00` on both zones. Source fact (H):
-zone 0 is the logo and zone 1 the strips on the earcups. Unknown: which
-physical LEDs are which on the owner's headset. Hardware check, section 9.
+zone 0 is the logo and zone 1 the strips on the earcups. Seen (W): the
+owner's headset has **no lit logo**. Zone 0 lights the **bottom** of the strips
+and zone 1 the **top**.
 
 ### Effects (fn 2, C), the same list on both zones
 
@@ -301,9 +308,14 @@ plugin finds the fixed-color index from this table.
   profiles and persistence stays `00`, nothing a plugin sends should survive
   a power cycle, but no source says so for this headset. Hardware check,
   section 9.
-- Unknown: whether the headset drops software control by itself after a
-  time without writes, and whether it keeps the last color or reverts when
-  it goes to sleep, is switched off, or reconnects to the receiver.
+- Seen (W): `setSwControl(1, 0)` is echoed as `01 00`. Fixed colors stayed for
+  60 s without writes and later writes still showed, although `getSwControl`
+  answered `00 00` after that minute. Do not use `getSwControl` to decide
+  whether the plugin still drives the LEDs.
+- Seen (W): after `setSwControl(0, 0)` the headset **keeps the last color**; it
+  does not return to its own lighting at once.
+- Seen (W): switching the headset off and on brings its own lighting back.
+- Unknown: what it shows after sleep or coming back into range.
 - Recommendation for the plugin: Initialize runs the gate and sends
   `setSwControl(1, 0)`; Render sends `setZoneEffect` with the fixed-color
   index, persistence `00`, only for zones whose color changed (and rewrites
@@ -331,22 +343,28 @@ stopped first. Note the headset's current lighting before starting.
 1. **Passive.** Confirm interface 3, collection `FF43`/`0202` and the 20-byte
    report `11` from the report descriptor. (Done for these notes from sysfs:
    section 3.)
-2. **Identification only, headset on.** Run the gate of section 5 and record
+2. **Identification only, headset on. Done 2026-12-28 (W).** HID++ 4.2,
+   indices, model ID, type and name as in section 5; round trips 3 to 81 ms,
+   median 45 ms over 21 requests (checks 2 and 4 together). Run the gate of section 5 and record
    the protocol version, the feature table, the model ID and the name,
    without the unit ID. Record each round-trip time. The lighting must not
    change.
-3. **Identification, headset off.** Repeat step 2 with the headset switched
+3. **Identification, headset off. Done 2026-12-28 (W).** Result in section 4.
+   Repeat step 2 with the headset switched
    off, and record what the receiver answers (an error code, `B[2]` = `FF`,
    or nothing).
-4. **Zones and control state.** Record `getInfo`, both `getZoneInfo`, all
+4. **Zones and control state. Done 2026-12-28 (W).** Everything matches
+   section 6, and `getSwControl` answered `00 00`. Record `getInfo`, both `getZoneInfo`, all
    `getZoneEffectInfo` replies and `getSwControl`. Compare with section 6.
-5. **One color.** Send `setSwControl(1, 0)`, then one fixed color to both
+5. **One color. Done 2026-12-28 (W).** Results in sections 6 and 7. Send `setSwControl(1, 0)`, then one fixed color to both
    zones, persistence `00`. Confirm which LEDs are zone 0 and which zone 1.
    Leave it a minute without writes to see whether the headset drops control.
-6. **Hand back.** Send `setSwControl(0, 0)` and note what the headset shows.
+6. **Hand back. Done 2026-12-28 (W).** Results in section 7.
+   Send `setSwControl(0, 0)` and note what the headset shows.
    Then switch the headset off and on, and confirm it shows the lighting
    noted before step 1.
-7. **Rate.** Stream fixed colors to both zones for 30 seconds, waiting for
+7. **Rate. Done 2026-12-28 (W).** 478 writes in 30 s without errors; round
+   trips 49 to 82 ms, median 63 ms; the owner saw smooth changes. Stream fixed colors to both zones for 30 seconds, waiting for
    each reply, and record the round-trip times and any error.
 
 ## 10. Open points for the plugin issue
@@ -358,8 +376,9 @@ stopped first. Note the headset's current lighting before starting.
    budget; that is a host design choice, not settled by the docs.
 2. **A device behind a receiver.** The receiver stays present while the
    headset sleeps, is switched off or is out of range. How a plugin reports
-   "temporarily absent" without failing its host is not settled by
-   DECISIONS.md or PLUGIN-API.md, and depends on check 3.
+   "temporarily absent" without failing its host is settled by
+   `device.setAbsent` in PLUGIN-API.md. After check 3, the plugin decides
+   presence with `getInfo` of `0x8070`, never with a ping.
 3. **Render rate.** Two zones at ~61 ms per write take ~120 ms, longer than a
    30 fps frame. The plugin writes only changed zones and relies on the
    mailbox dropping frames; check 7 decides whether that is enough.

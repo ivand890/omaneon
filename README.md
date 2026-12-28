@@ -14,8 +14,9 @@ the window and is restored after suspend.
 | Nollie 8 v2 | Solid colors verified on the owner's hardware, 2026-11-14 |
 | MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`) | Onboard LEDs and JRAINBOW, verified 2026-11-14 |
 | ASUS NVIDIA Aura GPU, ENE at `0x67` | RTX 3060, AUMA0-E6K5-0107, 19 LEDs, verified 2026-11-14 |
-| Logitech G502 HERO (`046d:c08b`), primary and logo zones | Not tested on hardware yet; virtual-transport tests only |
+| Logitech G502 HERO (`046d:c08b`), primary and logo zones | Protocol checked on the owner's mouse; colors, hand-back and reconnect confirmed |
 | Aula F75 (`258a:010c`, model `0xCD`, wired) | Virtual transport tests only; hardware verification pending |
+| Logitech G733 (`046d:0ab5` receiver, interface 3) | Protocol checked on the owner's headset; keeps the last color after Omaneon stops, until a power cycle |
 | Virtual strip | Hardware-free automated tests |
 
 Other MSI boards are not supported by the verified board-specific plugin.

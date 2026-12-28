@@ -7,5 +7,8 @@ SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="7d30", TAG+="ua
 SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter*", ATTRS{class}=="0x03????", TAG+="uaccess"
 # Aula F75: interface 1 carries the vendor lighting collection; interface 0 is the boot keyboard.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="258a", ATTRS{idProduct}=="010c", IMPORT{builtin}="usb_id", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess"
+# Logitech G733 receiver: interface 3 carries HID++ lighting (interfaces 0-2 are USB audio).
+# Interface 3 also carries the headset's volume and mute reports, which this rule exposes to the user's programs.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="0ab5", IMPORT{builtin}="usb_id", ENV{ID_USB_INTERFACE_NUM}=="03", TAG+="uaccess"
 # Logitech G502 HERO: interface 1 carries HID++; interface 0 is the pointer.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c08b", IMPORT{builtin}="usb_id", ENV{ID_USB_INTERFACE_NUM}=="01", TAG+="uaccess"

@@ -634,6 +634,11 @@ private slots:
                 QVERIFY(line.contains("ENV{ID_USB_INTERFACE_NUM}==\"01\""));
                 QVERIFY(!line.contains("ENV{ID_USB_INTERFACE_NUM}==\"00\""));
             }
+            if (id == "046d:0ab5") {
+                // Restrict receiver access to HID++ interface 3; interfaces 0-2 are USB audio.
+                QVERIFY(line.contains("IMPORT{builtin}=\"usb_id\""));
+                QVERIFY(line.contains("ENV{ID_USB_INTERFACE_NUM}==\"03\""));
+            }
             QVERIFY(!rules.contains(id));
             rules.insert(id);
         }

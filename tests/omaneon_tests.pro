@@ -27,6 +27,7 @@ SOURCES += msi_tests.cpp
 SOURCES += logitech_tests.cpp
 SOURCES += aula_tests.cpp
 SOURCES += asus_tests.cpp
+SOURCES += logitech_g733_tests.cpp
 
 QT += opengl
 HEADERS += ../src/parameters.h ../src/effectrenderer.h ../src/layout.h ../src/sampler.h

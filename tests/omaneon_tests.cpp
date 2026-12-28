@@ -365,6 +365,7 @@ int runMsiTests(int argc, char **argv);
 int runLogitechTests(int argc, char **argv);
 int runAulaTests(int argc, char **argv);
 int runAsusTests(int argc, char **argv);
+int runLogitechG733Tests(int argc, char **argv);
 
 int runEffectTests(int argc, char **argv);
 int runAudioTests(int argc, char **argv);
@@ -398,6 +399,7 @@ int main(int argc, char **argv)
         {"PluginTests", runPluginTests}, {"DeviceTests", runDeviceTests},
         {"HidrawTests", runHidrawTests}, {"SmbusTests", runSmbusTests},
         {"LogitechTests", runLogitechTests}, {"NollieTests", runNollieTests}, {"MsiTests", runMsiTests}, {"AulaTests", runAulaTests}, {"AsusTests", runAsusTests},
+        {"LogitechG733Tests", runLogitechG733Tests},
         {"AudioTests", runAudioTests}, {"ScreenTests", runScreenTests}, {"EffectTests", runEffectTests},
         {"InstallationTests", runInstallationTests}, {"ProductTests", runProductTests}
     };
@@ -418,6 +420,7 @@ int main(int argc, char **argv)
     result |= runLogitechTests(argc, argv);
     result |= runAulaTests(argc, argv);
     result |= runAsusTests(argc, argv);
+    result |= runLogitechG733Tests(argc, argv);
     result |= runEffectTests(argc, argv);
     result |= runAudioTests(argc, argv);
     result |= runScreenTests(argc, argv);

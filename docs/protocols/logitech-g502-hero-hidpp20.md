@@ -5,9 +5,9 @@ Research date: **2026-11-20**. Target: **Logitech G502 HERO, wired, USB
 
 These are protocol facts written in prose and byte tables for an implementer
 who has not seen the sources. **No source code was copied, translated or
-adapted into this document.** Nothing was sent to the mouse for this research,
-and **nothing here has been tested on hardware**. No serial number or unit ID
-is recorded.
+adapted into this document.** Nothing was sent to the mouse for the
+original research; the checks of section 8 ran on the owner's mouse on
+2026-12-28. No serial number or unit ID is recorded.
 
 Scope set by the owner for the plugin that follows (issue #15): direct color
 for the zones the mouse reports, nothing written to its onboard profiles or
@@ -333,12 +333,24 @@ profile and its lighting before starting.
    returns at once; then unplug and replug and confirm that the onboard
    profile and its lighting are exactly as noted before step 1.
 
+**Results, 2026-12-28, on the owner's mouse.** Checks 2 to 5 passed:
+
+- HID++ 4.2, `0x8070` at index 2 version 3, model ID, name and type as in
+  section 4; 20 queries took 43 ms in total.
+- Zone 0 is primary and zone 1 logo, each with four effects: `0000`, `0001`
+  (index 1, capabilities `0005`), `000A` and `0003`.
+- Both zones took RAM-only fixed colors on the expected LEDs and kept them for
+  60 s without writes. `setSwControl(1, 0)` is answered with `00 00`, not an
+  echo, so the reply must not be compared with the request.
+- After `setSwControl(0, 0)` the usual lighting returned at once, and it was
+  also there after unplugging and replugging.
+
 ## 9. Open points
 
-1. Whether `setSwControl` is needed at all on c08b, or answered "invalid
+1. (Check 4: it is accepted.) Whether `setSwControl` is needed at all on c08b, or answered "invalid
    function". Recommendation: treat any error from it as failure, so the
    plugin never drives LEDs it does not own; revisit after check 4.
-2. The behavior after hand-back (check 5). If the RAM color stays until a
+2. (Settled by check 5: not needed.) The behavior after hand-back. If the RAM color stays until a
    reconnect, the plugin could read the zone's stored effect at startup
    (`getZoneEffect`, function 14, persistence 1, when extended capability
    bit `0x0001` is set) and write it back with persistence 0 at shutdown.
