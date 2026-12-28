@@ -4,6 +4,7 @@
 #include <QMap>
 #include <QPointF>
 #include <QPolygonF>
+#include <functional>
 
 struct Placement
 {
@@ -28,6 +29,43 @@ struct ZoneLayout
 class Layout
 {
 public:
+    struct Target {
+        QString device;
+        QString zone;
+        bool isEmpty() const { return device.isEmpty(); }
+        bool operator==(const Target &other) const
+        {
+            return device == other.device && zone == other.zone;
+        }
+        bool operator<(const Target &other) const
+        {
+            return device == other.device ? zone < other.zone : device < other.device;
+        }
+    };
+    struct Group {
+        QString name;
+        QList<Target> members;
+        bool operator==(const Group &other) const
+        {
+            return name == other.name && members == other.members;
+        }
+    };
+    using Groups = QMap<QString, Group>;
+    using Items = QMap<Target, Placement>;
+    using Filter = std::function<bool(const Target &)>;
+    static constexpr int MaxGroups = 128;
+    static constexpr int MaxGroupSize = 256;
+    static constexpr int MaxMembers = 1024;
+    Groups groups;
+    static QJsonObject groupsToJson(const Groups &groups);
+    static bool groupsFromJson(const QJsonValue &value, Groups *out, const Filter &known);
+    static void removeMembers(Groups &groups, const Filter &remove);
+    bool loadGroups(const QJsonObject &state);
+    static Placement bounds(const Items &items);
+    static Items moveItems(Items items, QPointF delta, bool snap);
+    static Items resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap);
+    static Items scaleItems(Items items, double factor, QPointF anchor);
+    static Items rotateItems(Items items, double degrees, bool snap);
     QMap<QString, Placement> placements;
     QMap<QString, ZoneLayout> zones;
     QJsonObject toJson() const;

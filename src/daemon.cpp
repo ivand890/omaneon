@@ -130,6 +130,10 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
                 .arg(layoutError);
         }
     }
+    if (!m_layout.loadGroups(layoutState)) {
+        m_layoutSettings.backup();
+        qWarning().noquote() << tr("Invalid saved groups. Keeping valid groups and placements.");
+    }
     m_devices = std::make_unique<DeviceManager>(enumerator, pluginPaths);
     const auto savedOutput = m_settings.state().value("output").toObject();
     for (auto it = savedOutput.begin(); it != savedOutput.end(); ++it) {
@@ -737,6 +741,11 @@ void Daemon::registerMethods()
             reply({{}, "invalid_params", tr("Expected a boolean for includeZones.")});
             return;
         }
+        if (params.contains("includeGroups") && !params.value("includeGroups").isBool()) {
+            reply({{}, "invalid_params", tr("Expected a boolean for includeGroups.")});
+            return;
+        }
+        const bool groups = params.value("includeGroups").toBool();
         const auto zones = params.value("includeZones").toBool() ? m_layout.zonesToJson() : QJsonObject{};
         Layout effective = m_layout;
         const auto devices = m_devices->devices();
@@ -748,6 +757,16 @@ void Daemon::registerMethods()
         for (auto it = zones.begin(); it != zones.end(); ++it) {
             if (!effective.placements.contains(it.key())) {
                 effective.placements.insert(it.key(), Placement{});
+            }
+        }
+        if (groups) {
+            // Even an automatic member needs a list entry while unplugged.
+            for (const auto &group : std::as_const(m_layout.groups)) {
+                for (const auto &target : group.members) {
+                    if (!effective.placements.contains(target.device)) {
+                        effective.placements.insert(target.device, {});
+                    }
+                }
             }
         }
         auto result = effective.toJson();
@@ -774,11 +793,14 @@ void Daemon::registerMethods()
             }
             it.value() = entry;
         }
+        if (groups) {
+            result = {{"devices", result}, {"groups", Layout::groupsToJson(m_layout.groups)}};
+        }
         reply({result, {}, {}});
     });
     m_methods.insert("layout.restore", [this](const QJsonObject &params, Reply reply) {
         const auto entries = params.value("devices").toObject();
-        if (entries.isEmpty()) {
+        if (!params.value("devices").isObject() || (entries.isEmpty() && !params.contains("groups"))) {
             reply({{}, "invalid_params", tr("Expected device layouts.")});
             return;
         }
@@ -856,6 +878,41 @@ void Daemon::registerMethods()
             zoneNames.insert(id, known);
             if (parsed.value(id).split || !parsed.value(id).placements.isEmpty()) {
                 candidate.zones.insert(id, parsed.value(id));
+            }
+        }
+        if (params.contains("groups")) {
+            const auto known = [&](const Layout::Target &target) {
+                const auto &id = target.device;
+                const auto saved = candidate.zones.value(id);
+                if (saved.split == target.zone.isEmpty()) {
+                    return false;
+                }
+                for (const auto &value : devices) {
+                    const auto device = value.toObject();
+                    if (device.value("id") != id) {
+                        continue;
+                    }
+                    names.insert(id, device.value("name"));
+                    if (target.zone.isEmpty()) {
+                        return true;
+                    }
+                    for (const auto &z : device.value("zones").toArray()) {
+                        if (z.toObject().value("id") == target.zone) {
+                            auto labels = zoneNames.value(id).toObject();
+                            labels.insert(target.zone, z.toObject().value("name"));
+                            zoneNames.insert(id, labels);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                return target.zone.isEmpty()
+                    ? names.value(id).isString() || candidate.placements.contains(id) || candidate.zones.contains(id)
+                    : saved.placements.contains(target.zone) || zoneNames.value(id).toObject().contains(target.zone);
+            };
+            if (!Layout::groupsFromJson(params.value("groups"), &candidate.groups, known)) {
+                reply({{}, "invalid_params", tr("Invalid layout groups.")});
+                return;
             }
         }
         m_layout = std::move(candidate);
@@ -1012,6 +1069,9 @@ void Daemon::registerMethods()
         }
         const auto devices = m_devices->devices();
         bool found = m_layout.placements.contains(id) || m_layout.zones.contains(id);
+        for (const auto &group : std::as_const(m_layout.groups)) {
+            found |= group.members.contains({id, {}});
+        }
         QJsonObject connectedDevice;
         auto names = m_layoutSettings.state().value("names").toObject();
         auto zoneNames = m_layoutSettings.state().value("zoneNames").toObject();
@@ -1516,6 +1576,9 @@ void Daemon::saveState()
 
 void Daemon::saveLayout(const QJsonObject &names, const QJsonObject &zoneNames)
 {
+    Layout::removeMembers(m_layout.groups, [this](const Layout::Target &target) {
+        return m_layout.zones.value(target.device).split == target.zone.isEmpty();
+    });
     m_layoutSettings.setState(layoutState(names, zoneNames));
 }
 
@@ -1528,6 +1591,9 @@ QJsonObject Daemon::currentLayout() const
 QJsonObject Daemon::layoutState(const QJsonObject &names, const QJsonObject &zoneNames) const
 {
     QJsonObject state{{"version", 1}, {"placements", m_layout.toJson()}, {"names", names}};
+    if (!m_layout.groups.isEmpty()) {
+        state.insert("groups", Layout::groupsToJson(m_layout.groups));
+    }
     const auto zones = m_layout.zonesToJson();
     if (!zones.isEmpty()) {
         state.insert("zones", zones);
@@ -1864,6 +1930,9 @@ Daemon::Result Daemon::applyProfile(const QString &id)
     if (!Layout::fromJson(layout.value("placements").toObject(), &parsed, &error)
         || !Layout::zonesFromJson(layout.value("zones").toObject(), &parsed.zones, &error)) {
         return {{}, "invalid_profile", error};
+    }
+    if (!parsed.loadGroups(layout)) {
+        return {{}, "invalid_profile", tr("Invalid layout groups.")};
     }
     auto state = currentState(id);
     auto effects = m_effectValues;

@@ -1036,6 +1036,73 @@ private slots:
         }
     }
 
+    void groupGeometry()
+    {
+        const Layout::Target device{"a", {}}, zone{"b", "left"};
+        const Layout::Items items{{device, {.1, .4, .2, .2, 30}}, {zone, {.75, .45, .1, .1, 30}}};
+        const auto center = [](const Placement &p) { return Layout::map(p, {.5, .5}); };
+        const auto valid = [](const Layout::Items &result) {
+            for (auto it = result.begin(); it != result.end(); ++it) {
+                Placement p;
+                QVERIFY(Layout::placementFromJson(Layout::json(it.value()), &p, nullptr, !it.key().zone.isEmpty()));
+            }
+        };
+        const auto moved = Layout::moveItems(items, {-5, 5}, true);
+        valid(moved);
+        QCOMPARE(center(moved[device]), QPointF(0, 1));
+        QCOMPARE(center(moved[zone]), QPointF(.6, 1));
+        const auto snapped = Layout::moveItems(items, {.033, .019}, true);
+        const auto box = Layout::bounds(snapped);
+        QCOMPARE(box.x * 40, std::round(box.x * 40));
+        QCOMPARE(center(snapped[zone]) - center(snapped[device]), QPointF(.6, 0));
+        const auto anchored = Layout::resizeItems(items, {1, 1}, {.1, .05}, true);
+        valid(anchored);
+        const auto originalBox = Layout::bounds(items);
+        const auto newBox = Layout::bounds(anchored);
+        QCOMPARE(newBox.x, originalBox.x);
+        QCOMPARE(newBox.y, originalBox.y);
+        QCOMPARE(newBox.width * 40, std::round(newBox.width * 40));
+        QCOMPARE(newBox.width / newBox.height, originalBox.width / originalBox.height);
+        const auto small = Layout::scaleItems(items, 0, {.5, .5});
+        valid(small);
+        QCOMPARE(small[device].width, .02);
+        QCOMPARE(small[zone].width, .01);
+        QCOMPARE(center(small[zone]).x() - center(small[device]).x(), .06);
+        const auto large = Layout::scaleItems(items, 100, {.8, .5});
+        valid(large);
+        QCOMPARE(center(large[device]).x(), 0.);
+        QCOMPARE(large[zone].width * 2, large[device].width);
+        auto equal = items;
+        equal[zone] = {.7, .4, .2, .2, 30};
+        const auto rotated = Layout::rotateItems(equal, 88, true);
+        valid(rotated);
+        QCOMPARE(center(rotated[device]), QPointF(.5, .2));
+        QCOMPARE(center(rotated[zone]), QPointF(.5, .8));
+        QCOMPARE(rotated[device].rotation, 120.);
+        QCOMPARE(rotated[zone].rotation, 120.);
+        const Layout::Items wide{{device, {.1, .4, .2, .2, 0}}, {zone, {1.7, .4, .2, .2, 0}}};
+        for (const double sign : {-1., 1.}) {
+            const auto limited = Layout::rotateItems(wide, sign * 180, false);
+            valid(limited);
+            QCOMPARE(center(limited[device]).y(), sign > 0 ? 0. : 1.);
+            QCOMPARE(limited[device].rotation, limited[zone].rotation);
+            QCOMPARE(QLineF(center(limited[device]), center(limited[zone])).length(), 1.6);
+        }
+        auto tiny = items;
+        tiny[zone] = {3.99, -3., 1e-7, .01, 45};
+        const auto edge = Layout::moveItems(tiny, {2, -1}, false);
+        valid(edge);
+        QCOMPARE(center(edge[zone]), QPointF(4, -3));
+        QCOMPARE(center(edge[device]) - center(tiny[device]), center(edge[zone]) - center(tiny[zone]));
+        QCOMPARE(Layout::scaleItems(tiny, .5, {.5, .5}), tiny);
+        auto broad = items;
+        broad[zone] = {.1, .1, 2.8502492658857532, 2.8502492658857532, 0};
+        valid(Layout::moveItems({{zone, broad[zone]}}, {-10, -10}, false));
+        const auto huge = Layout::scaleItems(items, 100, {.2, .5});
+        valid(huge);
+        QCOMPARE(center(huge[zone]).x(), 4.);
+    }
+
     void workspaceTransform()
     {
         QTemporaryDir runtime;
@@ -2340,12 +2407,16 @@ export function Shutdown() {}
         QVERIFY(ordered);
     }
 
-    void windowZones()
+    void windowGroups() { windowLayout(true); }
+    void windowZones() { windowLayout(false); }
+
+private:
+    void windowLayout(bool groups)
     {
         QTemporaryDir runtime("/tmp/omz.XXXXXX");
         QTemporaryDir plugins;
         QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
-        VirtualEnumerator enumerator(1);
+        VirtualEnumerator enumerator(groups ? 3 : 1);
         Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
         QString error;
         QVERIFY2(daemon.start(&error), qPrintable(error));
@@ -2356,7 +2427,7 @@ export function Shutdown() {}
         QVERIFY(call(socket, "output.set", {{"gamma", 1}}).contains("result"));
         const QString id = "virtual:0";
         const auto snapshot = [&] {
-            return call(socket, "layout.get", {{"includeZones", true}})["result"].toObject();
+            return call(socket, "layout.get", {{"includeZones", true}, {"includeGroups", groups}})["result"].toObject();
         };
         const auto zones = [&] {
             return call(socket, "layout.zones")["result"].toObject()[id].toObject();
@@ -2418,7 +2489,205 @@ export function Shutdown() {}
             QTRY_COMPARE(snapshot(), after);
             QCOMPARE(client.m_undo.size(), count + 1);
         };
-        QTRY_VERIFY(!client.previewImage().isNull() && client.devices().size() == 1);
+        QTRY_VERIFY(!client.previewImage().isNull() && client.devices().size() == (groups ? 3 : 1));
+        if (groups) {
+            const auto mouse = [&](double x, double y, Qt::KeyboardModifiers mods = {}) {
+                QTest::mouseClick(window, Qt::LeftButton, mods, point(x, y));
+            };
+            const auto dir = QDir(QFINDTESTDATA("../build")).filePath("screenshots");
+            QVERIFY(QDir().mkpath(dir));
+            const auto capture = [&](const QString &state) {
+                QTest::mouseMove(window, {1, 1});
+                for (const auto &size : {QSize(1160, 800), QSize(640, 460)}) {
+                    window->resize(size);
+                    if (size.width() == 640) {
+                        window->setProperty("compactTab", "inspector");
+                    }
+                    QTest::qWait(120);
+                    QCOMPARE(window->size(), size);
+                    QVERIFY(window->grabWindow().save(dir + QString("/%1-%2x%3.png")
+                        .arg(state).arg(size.width()).arg(size.height())));
+                }
+                window->resize(1160, 800);
+                QTest::qWait(80);
+            };
+            QTRY_COMPARE(client.layout().size(), 3);
+            mouse(.25, .25);
+            mouse(.75, .25, Qt::ShiftModifier);
+            QCOMPARE(editor->selectionCount(), 2);
+            mouse(.25, .25, Qt::ShiftModifier);
+            QCOMPARE(editor->selectionCount(), 1);
+            mouse(.5, .1);
+            QCOMPARE(editor->selectionCount(), 0);
+            QTest::mousePress(window, Qt::LeftButton, {}, point(.03, .05));
+            QTest::mouseMove(window, point(.95, .4));
+            QTest::mouseRelease(window, Qt::LeftButton, {}, point(.95, .4));
+            QCOMPARE(editor->selectionCount(), 2);
+            QVERIFY(item("lightsDevice-virtual:0")->property("selected").toBool());
+            QVERIFY(item("lightsDevice-virtual:1")->property("selected").toBool());
+            QVERIFY(!item("inspectorDeviceSection")->isVisible());
+            capture("multi-selection");
+            action([&] { key(Qt::Key_Down); });
+            key(Qt::Key_Escape);
+            key(Qt::Key_Tab);
+            key(Qt::Key_N);
+            QCOMPARE(editor->selectionCount(), 2);
+            key(Qt::Key_N, Qt::ShiftModifier);
+            QCOMPARE(editor->selected(), "virtual:2");
+            QCOMPARE(editor->selectionCount(), 2);
+            const auto beforeGroup = snapshot().value("devices");
+            action([&] { key(Qt::Key_G, Qt::ControlModifier); });
+            QCOMPARE(snapshot()["devices"], beforeGroup);
+            QCOMPARE(editor->groupName(), "Group 1");
+            action([&] {
+                item("groupName")->forceActiveFocus();
+                QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+                for (const auto c : QByteArray("case fans")) {
+                    QTest::keyClick(window, c);
+                }
+                QTest::keyClick(window, Qt::Key_Return);
+            });
+            QCOMPARE(editor->groupName(), "case fans");
+            key(Qt::Key_Escape);
+            click("lightsDevice-virtual:0");
+            QCOMPARE(editor->selectionCount(), 2);
+            capture("group");
+            const auto dragStart = snapshot();
+            QTest::mousePress(window, Qt::LeftButton, {}, point(.25, .275));
+            QTest::mouseMove(window, point(.3, .3));
+            QVERIFY(client.layoutDragging());
+            key(Qt::Key_I);
+            QVERIFY(!client.layoutDragging());
+            QTest::mouseRelease(window, Qt::LeftButton, {}, point(.3, .3));
+            QCOMPARE(snapshot(), dragStart);
+            click("lightsDevice-virtual:0");
+            action([&] {
+                const auto before = snapshot();
+                QTest::mousePress(window, Qt::LeftButton, {}, point(.25, .275));
+                QTest::mouseMove(window, point(.98, .98));
+                QTest::mouseMove(window, point(.35, .35));
+                QVERIFY(client.layoutDragging());
+                QTest::qWait(120);
+                QCOMPARE(snapshot(), before);
+                QTest::mouseRelease(window, Qt::LeftButton, {}, point(.35, .35));
+            });
+            const auto moved = snapshot()["devices"].toObject();
+            QCOMPARE(moved[id].toObject()["x"].toDouble(), .15);
+            QCOMPARE(moved["virtual:2"].toObject()["x"].toDouble(), .4);
+            // Save while the pointer is still down. Later motion cannot alter the snapshot.
+            QTest::mousePress(window, Qt::LeftButton, {}, point(.35, .35));
+            QTest::mouseMove(window, point(.4, .35));
+            QVERIFY(client.layoutDragging());
+            client.profile("save", "Grouped");
+            QVERIFY(!client.layoutDragging());
+            QTest::mouseMove(window, point(.6, .35));
+            QTest::mouseRelease(window, Qt::LeftButton, {}, point(.6, .35));
+            QTRY_VERIFY(!client.profileBusy());
+            const auto saved = snapshot();
+            QCOMPARE(saved["devices"].toObject()[id].toObject()["x"].toDouble(), .2);
+            QCOMPARE(saved["devices"].toObject()["virtual:2"].toObject()["x"].toDouble(), .45);
+            key(Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+            client.profile("apply", "Grouped");
+            QTRY_VERIFY(!client.profileBusy() && !client.groups().isEmpty());
+            QCOMPARE(snapshot(), saved);
+            QVERIFY(!client.canUndoLayout() && !client.canRedoLayout());
+            action([&] { key(Qt::Key_Plus); });
+            action([&] { key(Qt::Key_BracketRight); });
+            action([&] { key(Qt::Key_0); });
+            QCOMPARE(editor->groupName(), "case fans");
+            mouse(.5, .75, Qt::ControlModifier);
+            QCOMPARE(editor->selectionCount(), 1);
+            QCOMPARE(editor->selected(), "virtual:2");
+            capture("group-member");
+            key(Qt::Key_Escape);
+            mouse(.25, .25);
+            QCOMPARE(editor->selectionCount(), 2);
+            key(Qt::Key_I);
+            QCOMPARE(editor->selectionCount(), 1);
+            QCOMPARE(editor->selected(), id);
+            action([&] { key(Qt::Key_S); });
+            QVERIFY(client.groups().isEmpty());
+            key(Qt::Key_Tab);
+            key(Qt::Key_N);
+            key(Qt::Key_N);
+            QCOMPARE(editor->selectionCount(), 3);
+            action([&] { click("groupButton"); });
+            action([&] { key(Qt::Key_Right); });
+            action([&] { key(Qt::Key_0); });
+            action([&] { click("ungroupButton"); });
+            action([&] { key(Qt::Key_G, Qt::ControlModifier); });
+            action([&] { key(Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier); });
+            key(Qt::Key_G, Qt::ControlModifier);
+            click("lightsDevice-virtual:0");
+            action([&] { key(Qt::Key_S); });
+            QVERIFY(client.groups().isEmpty());
+            client.undoLayout();
+            QTRY_COMPARE(client.groups().size(), 1);
+            action([&] { click("resetPlacementButton"); });
+            QVERIFY(client.groups().isEmpty());
+
+            key(Qt::Key_N);
+            key(Qt::Key_N);
+            key(Qt::Key_G, Qt::ControlModifier);
+            QCOMPARE(editor->selectionCount(), 3);
+            action([&] {
+                Layout::Items items;
+                const auto entries = client.layout();
+                for (auto it = entries.begin(); it != entries.end(); ++it) {
+                    Placement p;
+                    QVERIFY(Layout::placementFromJson(Layout::geometry(it.value().toMap()), &p, nullptr));
+                    items.insert({it.key(), {}}, p);
+                }
+                const auto box = Layout::bounds(items);
+                QTest::mousePress(window, Qt::LeftButton, {}, point(box.x, box.y));
+                QTest::mouseMove(window, point(box.x + .1, box.y + .1));
+                QTest::mouseRelease(window, Qt::LeftButton, {}, point(box.x + .1, box.y + .1));
+            });
+            key(Qt::Key_0);
+            item("groupName")->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+            QCOMPARE(client.groups().size(), 1);
+            editor->forceActiveFocus();
+            mouse(.25, .25, Qt::ControlModifier);
+            mouse(.75, .25, Qt::ControlModifier | Qt::ShiftModifier);
+            QCOMPARE(editor->selectionCount(), 2);
+            QVERIFY(editor->groupName().isEmpty() && editor->canGroup());
+
+            // Changes made by another client while the window holds older edits.
+            const auto external = [&](const Layout::Groups &groups) {
+                QVERIFY(call(socket, "layout.restore", {{"devices", QJsonObject{}},
+                    {"groups", Layout::groupsToJson(groups)}}).contains("result"));
+                QTRY_COMPARE(client.groups(), groups);
+            };
+            mouse(.25, .25, Qt::ControlModifier);
+            const auto whole = client.groups().first();
+            external({{QString(32, 'a'), whole}});
+            QCOMPARE(editor->selectionCount(), 1);
+            key(Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QVERIFY(call(socket, "layout.split", {{"id", id}}).contains("result"));
+            QTRY_VERIFY(editor->split());
+            client.undoLayout();
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(client.groups().first().members.size(), 2);
+            QCOMPARE(snapshot()["groups"].toObject(), Layout::groupsToJson(client.groups()));
+            client.toggleSplit(id);
+            client.toggleSplit(id);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            external({{QString(32, 'b'), {"Mixed", {{id, "left"}, {"virtual:1", {}}}}}});
+            client.undoLayout();
+            QVERIFY(client.groups().isEmpty());
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QVERIFY(snapshot()["groups"].toObject().isEmpty());
+            window->resize(640, 460);
+            window->setProperty("helpVisible", true);
+            QTest::qWait(100);
+            auto *help = item("shortcutHelpLabel");
+            QVERIFY(help->property("contentHeight").toReal() <= help->height());
+            QCOMPARE(warnings.size(), 0);
+            return;
+        }
+
         click("lightsDevice-virtual:0");
         QCOMPARE(editor->selected(), id);
         QTRY_VERIFY(editor->canSplit());
@@ -2587,6 +2856,7 @@ export function Shutdown() {}
         QCOMPARE(warnings.size(), 0);
     }
 
+private slots:
     void window()
     {
         QTemporaryDir runtime("/tmp/omp.XXXXXX");

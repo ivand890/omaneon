@@ -1,5 +1,7 @@
 #pragma once
 
+#include "layout.h"
+#include <optional>
 #include <QImage>
 #include <QJsonObject>
 #include <QLocalSocket>
@@ -56,6 +58,10 @@ public:
     Q_INVOKABLE void setPlacement(const QString &id, const QVariantMap &placement, bool commit = true,
                                   const QString &zone = {});
     Q_INVOKABLE void resetPlacement(const QString &id = {}, const QString &zone = {});
+    Layout::Groups groups() const { return m_groups; }
+    void setGroups(const Layout::Groups &groups);
+    void setItems(const Layout::Items &items, bool commit);
+    void resetItems(const QList<Layout::Target> &targets);
     void toggleSplit(const QString &id);
     Q_INVOKABLE void undoLayout();
     Q_INVOKABLE void redoLayout();
@@ -100,9 +106,17 @@ private:
     void pollPreview();
     void applyQueued();
     void sendPlacements();
-    struct LayoutEdit { QVariantMap before; QVariantMap after; };
-    void rememberLayout(const QVariantMap &before);
-    void restoreLayout(const QVariantMap &state);
+    struct LayoutState {
+        QVariantMap devices;
+        std::optional<Layout::Groups> groups;
+    };
+    struct LayoutEdit { LayoutState before; LayoutState after; };
+    void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {});
+    void restoreLayout(const LayoutState &state);
+    void sendRestore(const LayoutState &state);
+    void updateZones(const QString &id, const QString &resetZone);
+    void resetDevice(const QString &id);
+    Layout::Groups m_groups;
     QList<LayoutEdit> m_undo, m_redo;
     void writeLayout(const QString &method, const QJsonObject &params);
     void changeZones(const QString &id, const QString &resetZone);

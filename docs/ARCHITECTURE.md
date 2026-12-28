@@ -194,6 +194,16 @@ keeps the before and after entries for changed devices, including hidden zone
 placements on rejoined controllers. Restoring the stored values together keeps
 automatic placements automatic across reset, undo and redo.
 
+Groups are named sets of whole devices and split zones. Each target keeps its
+own placement, including automatic placement, and belongs to at most one group.
+The sampler never consults groups. The editor computes one transform from the
+placements at press time in normalized canvas coordinates. It snaps the bounding
+box, scale or angle once and limits the common transform against every member's
+size and center limits. Rotation stops at the first boundary crossing. Corner
+drags scale uniformly about the opposite corner. Keyboard scaling and rotation
+use the center of the combined bounds. Multi-item edits use one restore request
+on release. Undo records group changes alongside affected device entries.
+
 ## Window
 
 The Qt Quick window (`Main.qml`, `ProfileMenu.qml`, `InspectorPanel.qml`, `DevicesPage.qml`,
@@ -219,6 +229,16 @@ pressing `Escape` deselects. In compact layouts (640 × 460), the canvas stays o
 top while `Effects`, `Devices` and the inspector become tabs below, reusing the
 same `LayoutEditor` instance; unselected canvas labels are hidden and small boxes
 use compact corner handles.
+
+Shift+click toggles items or groups. Dragging from empty canvas selects intersecting
+items. Tab cycles targets, N adds the next one and Shift+N replaces the last one.
+Ctrl+click or I isolates a member for editing. Ctrl+G groups the selection,
+flattening selected groups, and Ctrl+Shift+G dissolves the selected groups.
+The list shows membership and highlights all selected rows. The inspector
+offers a name field for a group and reset for all selected placements.
+Placement resets retain membership. Splitting removes a whole-device member.
+Rejoining (including reset of a connected split device) removes zone members.
+Groups with fewer than two members disappear. Unplugging preserves membership.
 
 The `Devices` page uses a master-detail layout with `All devices` (global output
 correction and white balance) above a divider followed by individual devices.
@@ -489,8 +509,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}`. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout` (and `zoneNames` for disconnected devices) where present |
-| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. Returns `{}` |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}`. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` wraps this result as `{devices, groups}` and includes unplugged automatic members |
+| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. Optional `groups` replaces the complete group map atomically with the device edits. With groups, `devices` may be empty. Returns `{}` |
 | `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, size, ledCount, x, y, width, height, rotation, automatic}]}` |
 | `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement) and returns its zone entry |
 | `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
@@ -583,7 +603,9 @@ and resets its stored geometry to the full canvas so it stays arrangeable.
 Restore validates every entry before changing any device, using the same
 placement limits and known IDs. The daemon supplies names, retaining remembered
 names for disconnected controllers. Omitting a zone from the stored placements
-leaves it automatic. Set, split, rejoin, reset and restore change the layout
+leaves it automatic. Restore validates membership against the resulting split state
+and known device and zone IDs. Omitting groups preserves existing groups except
+for members invalidated by splitting or rejoining. Set, split, rejoin, reset and restore change the layout
 used by the very next rendered frame.
 
 The `omaneon layout` CLI exposes zone operations alongside whole-device
@@ -628,7 +650,12 @@ independently of the snapshot, preserving unsaved changes.
 Apply restores the whole layout and correction overrides for each known ID,
 including unplugged devices. Missing entries mean automatic placement,
 whole device and inherited correction respectively. Other IDs keep their
-settings. The daemon validates the saved values and merged layout, writes
+settings. A missing group map (including in older profiles) means the known
+devices are ungrouped. Apply detaches known devices from current groups before
+restoring saved groups, retaining groups of at least two other members. If their
+ID conflicts with a restored group they receive a new ID. The unsaved indicator
+compares groups touching known devices, including names and membership.
+The daemon validates the saved values and merged layout, writes
 both settings files synchronously and loads the effect before the next frame.
 It retains the previous files for rollback if a write or effect load fails.
 Each file is replaced atomically. Ordinary edits never rewrite a profile.
@@ -646,12 +673,17 @@ can still manage the profile.
 set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
 fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
-`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}}`.
+`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
 Existing `layout.json` files without `zones` load without loss. Disconnected
 device and zone placements are retained. Invalid layout files are renamed
 to `layout.json.bad`; automatic bands are then used. Invalid `zones` entries log a
 warning and are skipped; the valid ones are kept and the original file is copied
-to `layout.json.bad`.
+to `layout.json.bad`. The same recovery applies to corrupt groups. Each group
+ID is 32 lowercase hexadecimal digits and the trimmed name has 1–64 Unicode
+characters without control characters. There are at most 128 groups, 2–256
+distinct targets per group and 1024 members total. A member supplies its
+device ID and, only for a split device, its zone ID. Remembered names identify
+automatic members across restarts.
 Changes are debounced for 500 ms, committed with QSaveFile, and flushed on clean
 shutdown. Corrupt or unsupported state is renamed to `state.json.bad`; defaults
 are used. Storage failures warn once and leave the daemon running in memory.

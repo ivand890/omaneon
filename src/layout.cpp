@@ -1,6 +1,9 @@
 #include "layout.h"
+#include "profiles.h"
+#include <QRegularExpression>
 #include <QObject>
 #include <cmath>
+#include <set>
 #include <QtMath>
 
 namespace {
@@ -14,6 +17,210 @@ constexpr double MinZoneSize = 1e-7;
 constexpr double MaxSize = 4.0;
 constexpr double MinZoneCenter = -3.0;
 constexpr double MaxZoneCenter = 4.0;
+}
+
+QJsonObject Layout::groupsToJson(const Groups &groups)
+{
+    QJsonObject result;
+    for (auto it = groups.begin(); it != groups.end(); ++it) {
+        QJsonArray members;
+        for (const auto &target : it->members) {
+            QJsonObject member{{"id", target.device}};
+            if (!target.zone.isEmpty()) {
+                member.insert("zone", target.zone);
+            }
+            members.append(member);
+        }
+        result.insert(it.key(), QJsonObject{{"name", it->name}, {"members", members}});
+    }
+    return result;
+}
+
+bool Layout::groupsFromJson(const QJsonValue &value, Groups *out, const Filter &known)
+{
+    static const QRegularExpression id(QRegularExpression::anchoredPattern("[0-9a-f]{32}"));
+    const auto object = value.toObject();
+    out->clear();
+    std::set<Target> used;
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        const auto entry = it.value().toObject();
+        Group group{entry.value("name").toString(), {}};
+        const auto members = entry.value("members").toArray();
+        if (out->size() >= MaxGroups || !id.match(it.key()).hasMatch() || entry.size() != 2
+            || !Profiles::validName(group.name) || group.name != group.name.trimmed()
+            || members.size() < 2 || members.size() > MaxGroupSize
+            || qsizetype(used.size()) + members.size() > MaxMembers) {
+            continue;
+        }
+        for (const auto &v : members) {
+            const auto m = v.toObject();
+            const Target target{m.value("id").toString(), m.value("zone").toString()};
+            if (target.isEmpty() || m.size() != (target.zone.isEmpty() ? 1 : 2)
+                || used.count(target) || group.members.contains(target) || !known(target)) {
+                break;
+            }
+            group.members.append(target);
+        }
+        if (group.members.size() == members.size()) {
+            used.insert(group.members.cbegin(), group.members.cend());
+            out->insert(it.key(), group);
+        }
+    }
+    return (value.isUndefined() || value.isObject()) && out->size() == object.size();
+}
+
+bool Layout::loadGroups(const QJsonObject &state)
+{
+    const auto names = state.value("names").toObject();
+    const auto zoneNames = state.value("zoneNames").toObject();
+    return groupsFromJson(state.value("groups"), &groups, [&](const Target &target) {
+        const auto &id = target.device;
+        const auto saved = zones.value(id);
+        if (target.zone.isEmpty()) {
+            return !saved.split && (names.value(id).isString() || placements.contains(id) || zones.contains(id));
+        }
+        return saved.split && (saved.placements.contains(target.zone)
+            || zoneNames.value(id).toObject().value(target.zone).isString());
+    });
+}
+
+void Layout::removeMembers(Groups &groups, const Filter &remove)
+{
+    for (auto it = groups.begin(); it != groups.end();) {
+        it->members.removeIf(remove);
+        if (it->members.size() < 2) {
+            it = groups.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+Placement Layout::bounds(const Items &items)
+{
+    QRectF box;
+    for (const auto &p : items) {
+        box |= polygon(p).boundingRect();
+    }
+    return {box.x(), box.y(), box.width(), box.height(), 0};
+}
+
+Layout::Items Layout::moveItems(Items items, QPointF delta, bool snap)
+{
+    if (snap) {
+        const auto box = bounds(items);
+        delta = {std::round((box.x + delta.x()) * 40) / 40 - box.x,
+                 std::round((box.y + delta.y()) * 40) / 40 - box.y};
+    }
+    for (auto it = items.cbegin(); it != items.cend(); ++it) {
+        const bool zone = !it.key().zone.isEmpty();
+        const double low = zone ? MinZoneCenter : 0;
+        const double high = zone ? MaxZoneCenter : 1;
+        const auto c = map(it.value(), {.5, .5});
+        delta = {qBound(low - c.x(), delta.x(), high - c.x()),
+                 qBound(low - c.y(), delta.y(), high - c.y())};
+    }
+    for (auto it = items.begin(); it != items.end(); ++it) {
+        it.value() = move(it.value(), delta, false, !it.key().zone.isEmpty());
+    }
+    return items;
+}
+
+Layout::Items Layout::resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap)
+{
+    const auto box = bounds(items);
+    const QPointF diagonal(edges.x() * box.width, edges.y() * box.height);
+    const auto anchor = map(box, {.5, .5}) - diagonal / 2;
+    const auto lengthSquared = QPointF::dotProduct(diagonal, diagonal);
+    if (lengthSquared == 0) {
+        return items;
+    }
+    double factor = 1 + QPointF::dotProduct(delta, diagonal) / lengthSquared;
+    if (snap) {
+        const double units = qMax(box.width, box.height) * 40;
+        factor = std::round(factor * units) / units;
+    }
+    return scaleItems(items, factor, anchor);
+}
+
+Layout::Items Layout::scaleItems(Items items, double factor, QPointF anchor)
+{
+    // Both dimensions and both center coordinates are linear in the same factor.
+    for (auto it = items.cbegin(); it != items.cend(); ++it) {
+        const bool zone = !it.key().zone.isEmpty();
+        const double minimum = zone ? MinZoneSize : MinDeviceSize;
+        const double low = zone ? MinZoneCenter : 0;
+        const double high = zone ? MaxZoneCenter : 1;
+        factor = qBound(minimum / qMin(it->width, it->height), factor,
+                        MaxSize / qMax(it->width, it->height));
+        const auto c = map(it.value(), {.5, .5});
+        const auto limit = [&](double origin, double distance) {
+            if (distance != 0) {
+                const double a = (low - origin) / distance;
+                const double b = (high - origin) / distance;
+                factor = qBound(qMin(a, b), factor, qMax(a, b));
+            }
+        };
+        limit(anchor.x(), c.x() - anchor.x());
+        limit(anchor.y(), c.y() - anchor.y());
+    }
+    if (factor != 1) {
+        for (auto it = items.begin(); it != items.end(); ++it) {
+            auto &p = it.value();
+            p.x = anchor.x() + (p.x - anchor.x()) * factor;
+            p.y = anchor.y() + (p.y - anchor.y()) * factor;
+            p.width *= factor;
+            p.height *= factor;
+            p = constrained(p, false, !it.key().zone.isEmpty());
+        }
+    }
+    return items;
+}
+
+Layout::Items Layout::rotateItems(Items items, double degrees, bool snap)
+{
+    const auto pivot = map(bounds(items), {.5, .5});
+    if (snap) {
+        degrees = std::round(degrees / 15) * 15;
+    }
+    const double sign = degrees < 0 ? -1 : 1;
+    double angle = qDegreesToRadians(std::abs(degrees));
+    for (auto it = items.cbegin(); it != items.cend(); ++it) {
+        const bool zone = !it.key().zone.isEmpty();
+        const double low = zone ? MinZoneCenter : 0;
+        const double high = zone ? MaxZoneCenter : 1;
+        const auto d = map(it.value(), {.5, .5}) - pivot;
+        const double radius = std::hypot(d.x(), d.y());
+        // Find the first outward crossing, even if a long arc ends back inside.
+        // Each half-plane requires a*cos(t) + b*sin(t) <= limit.
+        const auto limitAngle = [&](double a, double b, double limit) {
+            if (radius <= limit || radius == 0) {
+                return;
+            }
+            double crossing = std::atan2(b, a) - std::acos(qBound(-1., limit / radius, 1.));
+            if (crossing < -1e-12) {
+                crossing += 2 * M_PI;
+            }
+            angle = qMin(angle, qMax(0., crossing));
+        };
+        limitAngle(d.x(), -sign * d.y(), high - pivot.x());
+        limitAngle(-d.x(), sign * d.y(), pivot.x() - low);
+        limitAngle(d.y(), sign * d.x(), high - pivot.y());
+        limitAngle(-d.y(), -sign * d.x(), pivot.y() - low);
+    }
+    if (angle == 0) {
+        return items;
+    }
+    angle *= sign;
+    for (auto it = items.begin(); it != items.end(); ++it) {
+        auto &p = it.value();
+        const auto d = map(p, {.5, .5}) - pivot;
+        p.x = pivot.x() + d.x() * std::cos(angle) - d.y() * std::sin(angle) - p.width / 2;
+        p.y = pivot.y() + d.x() * std::sin(angle) + d.y() * std::cos(angle) - p.height / 2;
+        p.rotation += qRadiansToDegrees(angle);
+        p = constrained(p, false, !it.key().zone.isEmpty());
+    }
+    return items;
 }
 
 QJsonObject Layout::toJson() const
@@ -242,8 +449,13 @@ Placement Layout::constrained(Placement p, bool snap, bool zone)
     }
     const double low = zone ? MinZoneCenter : 0;
     const double high = zone ? MaxZoneCenter : 1;
-    p.x = qBound(low - p.width / 2, p.x, high - p.width / 2);
-    p.y = qBound(low - p.height / 2, p.y, high - p.height / 2);
+    const auto position = [&](double x, double half) {
+        const double result = qBound(low - half, x, high - half);
+        // Reconstructing a center at -3 can round one ulp outside the wire limits.
+        return result + half < low ? std::nextafter(result, high) : result;
+    };
+    p.x = position(p.x, p.width / 2);
+    p.y = position(p.y, p.height / 2);
     return rotate(p, 0, false);
 }
 

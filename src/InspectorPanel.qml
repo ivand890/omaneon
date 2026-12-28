@@ -34,6 +34,7 @@ Rectangle {
         return state || ""
     }
 
+    readonly property bool multiple: !!editor && editor.selectionCount > 1
     readonly property bool hasSelection: selectedDeviceId.length > 0
     readonly property var activeEffect: {
         const id = daemonClient.effect.id ?? ""
@@ -46,19 +47,25 @@ Rectangle {
     readonly property string selectedName: {
         if (!hasSelection)
             return activeEffect ? dynamicText(activeEffect.name) : dynamicText(daemonClient.effect.id ?? "")
+        if (multiple)
+            return qsTr("%1 items selected").arg(editor.selectionCount)
         return editor ? editor.selectedName : selectedDeviceId
     }
     readonly property bool zoneSelected: !!editor && editor.selectedZone.length > 0
-    readonly property bool showPlacement: hasSelection && (zoneSelected || !editor.split)
+    readonly property bool showPlacement: !multiple && hasSelection && (zoneSelected || !editor.split)
     readonly property bool selectedHasError: hasSelection && selectedDevice !== null
         && (selectedDevice.error || "").length > 0
     readonly property string subtitleText: {
         if (!hasSelection)
             return activeEffect ? dynamicText(activeEffect.description) : ""
+        if (multiple)
+            return ""
         if (selectedHasError && selectedDevice)
             return qsTr("Device error: %1").arg(errorText(selectedDevice.error))
         if (!selectedDevice || (editor && editor.absent))
             return qsTr("Not connected")
+        if (editor?.groupName)
+            return qsTr("Group · %1").arg(editor.groupName)
         return deviceStateText(selectedDevice.state)
     }
     readonly property var deviceOverrides: (daemonClient.output.devices ?? {})[selectedDeviceId] ?? {}
@@ -189,38 +196,93 @@ Rectangle {
                     }
                 }
 
+                component PlacementButton: Button {
+                    Accessible.name: text
+                    flat: true
+                    topInset: 0
+                    bottomInset: 0
+                    leftInset: 0
+                    rightInset: 0
+                    topPadding: 6
+                    bottomPadding: 6
+                    leftPadding: 12
+                    rightPadding: 12
+                    background: Rectangle {
+                        radius: Math.max(4, theme.radius)
+                        color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
+                        border.width: parent.visualFocus ? 2 : 1
+                        border.color: parent.visualFocus ? theme.accent : theme.border
+                    }
+                    contentItem: Label {
+                        text: parent.text
+                        color: theme.foreground
+                        font.pixelSize: 13
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+
+                ColumnLayout {
+                    visible: root.multiple
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        visible: groupField.visible
+                        text: qsTr("Group name")
+                        color: theme.secondaryText
+                        font.pixelSize: 12
+                    }
+                    ModelTextField {
+                        id: groupField
+                        objectName: "groupName"
+                        Layout.fillWidth: true
+                        implicitHeight: 36
+                        visible: modelText.length > 0
+                        modelText: root.editor?.groupName ?? ""
+                        Accessible.name: qsTr("Group name")
+                        onCommitted: value => root.editor.renameGroup(value)
+                        Connections {
+                            target: root.editor
+                            function onSelectedChanged() { groupField.synchronize() }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        PlacementButton {
+                            objectName: "groupButton"
+                            visible: !!root.editor?.canGroup
+                            text: qsTr("Group")
+                            onClicked: {
+                                root.editor.group()
+                                root.editor.forceActiveFocus()
+                            }
+                        }
+                        PlacementButton {
+                            objectName: "ungroupButton"
+                            visible: !!root.editor?.canUngroup
+                            text: qsTr("Ungroup")
+                            onClicked: {
+                                root.editor.ungroup()
+                                root.editor.forceActiveFocus()
+                            }
+                        }
+                    }
+                    PlacementButton {
+                        objectName: "resetSelectionButton"
+                        text: qsTr("Reset placements")
+                        onClicked: root.editor.resetSelection()
+                    }
+                }
+
                 // Device selected: placement + device brightness + shortcut to Devices page.
                 ColumnLayout {
                     objectName: "inspectorDeviceSection"
-                    visible: root.hasSelection
+                    visible: root.hasSelection && !root.multiple
                     Layout.fillWidth: true
                     spacing: 12
-
-                    component PlacementButton: Button {
-                        Accessible.name: text
-                        flat: true
-                        topInset: 0
-                        bottomInset: 0
-                        leftInset: 0
-                        rightInset: 0
-                        topPadding: 6
-                        bottomPadding: 6
-                        leftPadding: 12
-                        rightPadding: 12
-                        background: Rectangle {
-                            radius: Math.max(4, theme.radius)
-                            color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
-                            border.width: parent.visualFocus ? 2 : 1
-                            border.color: parent.visualFocus ? theme.accent : theme.border
-                        }
-                        contentItem: Label {
-                            text: parent.text
-                            color: theme.foreground
-                            font.pixelSize: 13
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                    }
 
                     PlacementButton {
                         objectName: "splitButton"

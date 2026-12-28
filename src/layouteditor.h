@@ -14,6 +14,10 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(QString selected READ selected WRITE setSelected NOTIFY selectedChanged)
     Q_PROPERTY(QString selectedZone READ selectedZone NOTIFY selectedChanged)
     Q_PROPERTY(QString selectedName READ selectedName NOTIFY changed)
+    Q_PROPERTY(int selectionCount READ selectionCount NOTIFY selectedChanged)
+    Q_PROPERTY(QString groupName READ groupName NOTIFY changed)
+    Q_PROPERTY(bool canGroup READ canGroup NOTIFY changed)
+    Q_PROPERTY(bool canUngroup READ canUngroup NOTIFY changed)
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
@@ -34,7 +38,16 @@ public:
     QString selectedZone() const { return m_selected.zone; }
     QString selectedName() const { return deviceName(m_selected); }
     bool split() const;
-    bool canSplit() const { return split() || m_zoned.contains(selected()); }
+    bool canSplit() const { return selectionCount() == 1 && (split() || m_zoned.contains(selected())); }
+    int selectionCount() const { return m_selection.size(); }
+    QString groupName() const;
+    bool canGroup() const;
+    bool canUngroup() const;
+    Q_INVOKABLE void group();
+    Q_INVOKABLE void ungroup();
+    Q_INVOKABLE void renameGroup(const QString &name);
+    Q_INVOKABLE void isolate();
+    Q_INVOKABLE void extend(bool skip);
     QVariantList rows() const { return m_rows; }
     Q_INVOKABLE void select(const QString &id, const QString &zone);
     Q_INVOKABLE void toggleSplit();
@@ -70,20 +83,14 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
 private:
-    struct Target {
-        QString device;
-        QString zone;
-        bool isEmpty() const { return device.isEmpty(); }
-        bool operator==(const Target &other) const
-        {
-            return device == other.device && zone == other.zone;
-        }
-        bool operator<(const Target &other) const
-        {
-            return device == other.device ? zone < other.zone : device < other.device;
-        }
-    };
-    void selectTarget(const Target &target);
+    using Target = Layout::Target;
+    void selectTarget(const Target &target, bool toggle = false, bool single = false);
+    void setSelection(QList<Target> targets, Target primary);
+    void updateRows();
+    QList<Target> members(const Target &target) const;
+    Layout::Items selectedItems() const;
+    Placement selectionBox() const;
+    void drawHandles(QPainter *painter, const Placement &box) const;
     QList<Target> hits(QPointF point) const;
     Placement current() const;
     void setView(double scale, QPointF offset);
@@ -100,6 +107,10 @@ private:
     QPointer<Translator> m_translator;
     DaemonClient *m_client = nullptr;
     Target m_selected;
+    QList<Target> m_selection;
+    Layout::Groups m_groups;
+    QMap<Target, QString> m_membership;
+    QVariantList m_baseRows;
     bool m_selectedPlaced = false;
     QColor m_accent = Qt::cyan;
     bool m_compact = false;
@@ -109,14 +120,15 @@ private:
     QVariantList m_rows;
     QSet<QString> m_zoned;
     QMap<Target, QString> m_zoneNames;
-    QMap<Target, Placement> m_placements;
+    Layout::Items m_placements;
+    Layout::Items m_inactive;
     QMap<Target, QList<QPointF>> m_leds;
     double m_zoom = 1;
     QPointF m_offset;
     QPointF m_pointer{-1, -1};
     Target m_hovered;
     bool m_spaceHeld = false;
-    enum class Gesture { Idle, Pan, Press, Drag };
+    enum class Gesture { Idle, Pan, Rectangle, Press, Drag };
     Gesture m_gesture = Gesture::Idle;
     Qt::MouseButton m_button = Qt::NoButton;
     QPointF m_press;
@@ -124,6 +136,8 @@ private:
     Target m_clicked;
     Target m_next;
     Placement m_origin;
+    Layout::Items m_origins;
+    QPointF m_corner;
     QPointF m_start;
     QPointF m_edges;
     bool m_rotating = false;

@@ -8,6 +8,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSet>
+#include <QUuid>
 #include <algorithm>
 
 namespace {
@@ -65,7 +66,8 @@ bool validProfile(const QJsonObject &profile, Layout *geometry = nullptr)
     Layout parsed;
     if (layout.value("version") != 1 || !layout.value("placements").isObject()
         || !Layout::fromJson(layout.value("placements").toObject(), &parsed, nullptr)
-        || !Layout::zonesFromJson(layout.value("zones").toObject(), &parsed.zones, nullptr)) {
+        || !Layout::zonesFromJson(layout.value("zones").toObject(), &parsed.zones, nullptr)
+        || !parsed.loadGroups(layout)) {
         return false;
     }
     for (const QString field : {"placements", "zones", "names", "zoneNames"}) {
@@ -204,7 +206,19 @@ bool Profiles::matches(const QJsonObject &profile, const QJsonObject &output,
             }
         }
     }
-    return true;
+    const auto known = profile.value("knownDevices").toArray();
+    auto relevant = layout.value("groups").toObject();
+    for (auto it = relevant.begin(); it != relevant.end();) {
+        const auto members = it.value().toObject().value("members").toArray();
+        if (std::none_of(members.begin(), members.end(), [&](const QJsonValue &member) {
+                return known.contains(member.toObject().value("id"));
+            })) {
+            it = relevant.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return relevant == geometry.value("groups").toObject();
 }
 
 void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObject *layout)
@@ -230,5 +244,28 @@ void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObj
         } else {
             layout->insert(field, entries);
         }
+    }
+    // Split mixed groups at the snapshot boundary. A surviving group of newer
+    // devices may share its original ID with one being restored.
+    auto groups = saved.value("groups").toObject();
+    const auto current = layout->value("groups").toObject();
+    for (auto it = current.begin(); it != current.end(); ++it) {
+        auto group = it.value().toObject();
+        QJsonArray remaining;
+        for (const auto &member : group.value("members").toArray()) {
+            if (!known.contains(member.toObject().value("id"))) {
+                remaining.append(member);
+            }
+        }
+        if (remaining.size() >= 2) {
+            group.insert("members", remaining);
+            const auto id = groups.contains(it.key()) ? QUuid::createUuid().toString(QUuid::Id128) : it.key();
+            groups.insert(id, group);
+        }
+    }
+    if (groups.isEmpty()) {
+        layout->remove("groups");
+    } else {
+        layout->insert("groups", groups);
     }
 }

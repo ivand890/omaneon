@@ -75,13 +75,25 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "?"
-        enabled: !profiles.menuVisible
+        enabled: !profiles.menuVisible && !(win.activeFocusItem instanceof TextInput)
         onActivated: win.helpVisible = !win.helpVisible
     }
     Shortcut {
         sequence: "Q"
-        enabled: !profiles.menuVisible
+        enabled: !profiles.menuVisible && !(win.activeFocusItem instanceof TextInput)
         onActivated: Qt.quit()
+    }
+    Shortcut {
+        sequence: "Ctrl+G"
+        enabled: !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canGroup
+                 && !(win.activeFocusItem instanceof TextInput)
+        onActivated: editor.group()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+G"
+        enabled: !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canUngroup
+                 && !(win.activeFocusItem instanceof TextInput)
+        onActivated: editor.ungroup()
     }
     Shortcut {
         sequence: "Ctrl+Z"
@@ -607,8 +619,7 @@ ApplicationWindow {
                                         required property int index
                                         readonly property var modelData: editor.rows[index] ?? ({})
                                         readonly property bool isZone: !!modelData.zone
-                                        readonly property bool selected: editor.selected === modelData.id
-                                            && editor.selectedZone === modelData.zone
+                                        readonly property bool selected: !!modelData.selected
                                         readonly property string label: win.dynamicText(modelData.name)
                                         readonly property bool hasError: (modelData.error || "").length > 0
                                         objectName: isZone ? "lightsZone-" + modelData.id + "-" + modelData.zone
@@ -632,7 +643,8 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         Layout.leftMargin: isZone ? 18 : 0
                                         opacity: modelData.state === "absent" ? 0.6 : 1.0
-                                        Accessible.name: modelData.empty ? qsTr("%1 (empty)").arg(label) : label
+                                        Accessible.name: modelData.group ? qsTr("%1 · %2").arg(label).arg(modelData.group)
+                                            : modelData.empty ? qsTr("%1 (empty)").arg(label) : label
                                         onClicked: {
                                             editor.select(modelData.id, modelData.zone)
                                             if (win.compact)
@@ -642,7 +654,9 @@ ApplicationWindow {
                                             radius: Math.max(4, theme.radius)
                                             color: lightsDevItem.selected ? theme.selection
                                                 : (lightsDevItem.hovered ? theme.surface : "transparent")
-                                            border.width: lightsDevItem.visualFocus ? 2 : 0
+                                            border.width: lightsDevItem.visualFocus ? 2
+                                                : editor.selectionCount > 1 && editor.selected === lightsDevItem.modelData.id
+                                                && editor.selectedZone === lightsDevItem.modelData.zone ? 1 : 0
                                             border.color: theme.accent
                                         }
                                         contentItem: RowLayout {
@@ -657,6 +671,15 @@ ApplicationWindow {
                                                     color: lightsDevItem.selected ? theme.accentText : theme.foreground
                                                     font.bold: lightsDevItem.selected
                                                     font.pixelSize: 13
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                                Label {
+                                                    visible: !!lightsDevItem.modelData.group
+                                                    textFormat: Text.PlainText
+                                                    text: qsTr("Group · %1").arg(lightsDevItem.modelData.group ?? "")
+                                                    color: theme.secondaryText
+                                                    font.pixelSize: 11
                                                     elide: Text.ElideRight
                                                     Layout.fillWidth: true
                                                 }
@@ -810,6 +833,8 @@ ApplicationWindow {
                                     const step = alt ? 0.0025 : shift ? 0.125 : 0.025
                                     event.accepted = true
                                     switch (event.key) {
+                                    case Qt.Key_N: editor.extend(shift); break
+                                    case Qt.Key_I: editor.isolate(); break
                                     case Qt.Key_F: editor.fit(); break
                                     case Qt.Key_S:
                                         if (!event.isAutoRepeat) editor.toggleSplit()
@@ -962,7 +987,8 @@ ApplicationWindow {
                                 {id: "effects", name: "compactTabEffects", label: qsTr("Effects")},
                                 {id: "devices", name: "compactTabDevices", label: qsTr("Devices")},
                                 {id: "inspector", name: "compactTabInspector",
-                                 label: editor.selectedZone.length > 0 ? qsTr("Selected zone")
+                                 label: editor.selectionCount > 1 ? qsTr("Selection")
+                                     : editor.selectedZone.length > 0 ? qsTr("Selected zone")
                                      : editor.selected.length > 0 ? qsTr("Selected device") : qsTr("Effect")}
                             ]
                             Button {
@@ -1138,11 +1164,15 @@ ApplicationWindow {
                         wrapMode: Text.Wrap
                         color: theme.foreground
                         text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices and zones\n"
+                            + "Shift+click — Toggle selection; Drag empty canvas — Select area\n"
+                            + "N — Add next item; Shift+N — Replace last with next\n"
+                            + "Ctrl+click or I — Select one member\n"
+                            + "Ctrl+G — Group; Ctrl+Shift+G — Ungroup\n"
                             + "Ctrl+Tab — Leave canvas for controls\n"
                             + "Wheel or Ctrl++ / Ctrl+- — Zoom view\n"
                             + "Ctrl+Arrows — Pan view; F — Fit all\n"
                             + "Middle drag or Space+drag — Pan view\n"
-                            + "Ctrl+wheel — Scale device or zone\n"
+                            + "Ctrl+wheel — Scale selection\n"
                             + "S — Split into zones or rejoin\n"
                             + "Arrows — Move (Shift: ×5, Alt: fine)\n"
                             + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
@@ -1154,8 +1184,8 @@ ApplicationWindow {
                             + "J / K — Next / previous effect; Enter — Apply effect\n"
                             + "Ctrl+P — Open profiles\n"
                             + "? — Show shortcuts; Q — Quit")
-                        lineHeight: 1.15
-                        font.pixelSize: 13
+                        lineHeight: 1.0
+                        font.pixelSize: 12
                     }
                 }
             }

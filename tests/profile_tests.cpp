@@ -124,6 +124,110 @@ private slots:
         qputenv("OMANEON_THEME_DIR", previousTheme);
     }
 
+    void groups()
+    {
+        add(0);
+        add(1);
+        start();
+        const auto snapshot = [&] {
+            return call("layout.get", {{"includeGroups", true}, {"includeZones", true}});
+        };
+        const auto restore = [&](const QJsonObject &groups) {
+            call("layout.restore", {{"devices", QJsonObject{}}, {"groups", groups}});
+        };
+        const QString first(32, 'a'), second(32, 'b');
+        const Layout::Target a{"virtual:0", {}}, b{"virtual:1", {}};
+        const Layout::Target c{"virtual:2", {}}, d{"virtual:3", {}};
+        const auto pair = Layout::groupsToJson({{first, {"Pair", {a, b}}}});
+        call("profile.save", {{"name", "Legacy"}});
+        const auto initial = snapshot().value("devices");
+        restore(pair);
+        QCOMPARE(snapshot()["devices"], initial);
+        QCOMPARE(call("status")["unsavedChanges"], true);
+        call("profile.save", {{"name", "Pair"}});
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        restore(Layout::groupsToJson({{first, {"Desk", {a, b}}}}));
+        QCOMPARE(call("status")["unsavedChanges"], true);
+        restore(pair);
+        QCOMPARE(call("status")["unsavedChanges"], false);
+
+        stop();
+        devices.removeEndpoint(b.device);
+        start();
+        QCOMPARE(snapshot()["groups"], pair);
+        QCOMPARE(snapshot()["devices"].toObject()[b.device].toObject()["connected"], false);
+        call("layout.set", {{"id", b.device}, {"placement", Layout::json({.1, .2, .4, .5, 30})}});
+        QCOMPARE(snapshot()["groups"], pair);
+        call("layout.reset", {{"id", b.device}});
+        QCOMPARE(snapshot()["groups"], pair);
+        call("layout.split", {{"id", a.device}});
+        QCOMPARE(snapshot()["groups"], QJsonObject{});
+        const Layout::Target left{a.device, "left"}, right{a.device, "right"};
+        const auto mixed = Layout::groupsToJson({{first, {"Fans", {left, right, b}}}});
+        restore(mixed);
+        call("layout.reset", {{"id", a.device}, {"zone", "left"}});
+        QCOMPARE(snapshot()["groups"], mixed);
+        call("layout.rejoin", {{"id", a.device}});
+        QCOMPARE(snapshot()["groups"], QJsonObject{});
+        call("layout.split", {{"id", a.device}});
+        restore(mixed);
+        call("layout.reset", {{"id", a.device}});
+        QCOMPARE(snapshot()["groups"], QJsonObject{});
+        add(2);
+        add(3);
+        QTRY_COMPARE(call("status")["deviceStates"].toObject()["running"], 3);
+        call("layout.set", {{"id", c.device}, {"placement", Layout::json({.1, .3, .3, .5, 42})}});
+        restore(Layout::groupsToJson({{second, {"New", {a, c, d}}}}));
+        call("profile.apply", {{"name", "Legacy"}});
+        const auto newer = Layout::groupsToJson({{second, {"New", {c, d}}}});
+        QCOMPARE(snapshot()["groups"], newer);
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        call("profile.apply", {{"name", "Pair"}});
+        const auto both = Layout::groupsToJson({{first, {"Pair", {a, b}}}, {second, {"New", {c, d}}}});
+        QCOMPARE(snapshot()["groups"], both);
+        QCOMPARE(snapshot()["devices"].toObject()[c.device].toObject()["rotation"], 42);
+        QCOMPARE(call("status")["unsavedChanges"], false);
+
+        const auto before = snapshot();
+        const QJsonObject change{{a.device, QJsonObject{{"placement", Layout::json({})},
+                                                        {"zones", QJsonValue::Null}}}};
+        for (const auto &bad : QList<QJsonValue>{
+                 false, QJsonObject{{"bad", pair[first]}}, QJsonObject{{first, pair[first]}, {second, pair[first]}},
+                 Layout::groupsToJson({{first, {"", {a, b}}}}),
+                 Layout::groupsToJson({{first, {"a\nb", {a, b}}}}),
+                 Layout::groupsToJson({{first, {QString(65, 'x'), {a, b}}}}),
+                 Layout::groupsToJson({{first, {"Pair", {a, a}}}}),
+                 Layout::groupsToJson({{first, {"Pair", {a}}}}),
+                 Layout::groupsToJson({{first, {"Pair", {a, {"fake", {}}}}}}),
+                 Layout::groupsToJson({{first, {"Pair", {a, left}}}})}) {
+            call("layout.restore", {{"devices", change}, {"groups", bad}}, "invalid_params");
+            QCOMPARE(snapshot(), before);
+        }
+        const auto profile = call("status")["activeProfile"].toObject()["id"].toString();
+        stop();
+        const auto layoutPath = config + "/layout.json";
+        const auto corrupt = [&](const QString &file, bool profile) {
+            auto document = QJsonDocument::fromJson(read(file)).object();
+            auto layout = profile ? document["layout"].toObject() : document;
+            auto groups = layout["groups"].toObject();
+            groups.insert("broken", true);
+            layout.insert("groups", groups);
+            if (profile) {
+                document.insert("layout", layout);
+            }
+            write(file, QJsonDocument(profile ? document : layout).toJson());
+        };
+        corrupt(layoutPath, false);
+        corrupt(path(profile), true);
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression("Ignoring invalid profile .*"));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression("Invalid saved groups.*"));
+        start();
+        QCOMPARE(snapshot(), before);
+        QVERIFY(QFileInfo::exists(layoutPath + ".bad"));
+        QVERIFY(QFileInfo::exists(path(profile) + ".bad"));
+        call("profile.apply", {{"name", "Pair"}}, "profile_not_found");
+    }
+
     void client()
     {
         add(0);

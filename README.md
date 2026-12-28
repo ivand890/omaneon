@@ -109,7 +109,7 @@ failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 Save a setup with `omaneon profile save "Evening light"`. Use
 `omaneon profile apply "Evening light"` in a keybinding to return to it.
 A profile captures the current effect, its parameters and theme links,
-output correction, device placements and split zones. Hardware settings
+output correction, device placements, split zones and groups. Hardware settings
 such as LED counts and remembered values of other effects stay separate.
 Devices added later keep their own placements and correction overrides.
 
@@ -130,8 +130,18 @@ the parent device for brightness and setup or choose **Rejoin** to return to
 its whole placement. **Reset device** also clears saved zone placements on a
 connected controller. Undo restores them together.
 
+Shift+click devices or zones to add or remove them, or drag a rectangle from
+empty canvas. Drag any selected item to move the selection. Use a corner to
+scale it uniformly or the round handle above or below to rotate it. Choose
+**Group** to keep the selection together and edit its name in the inspector.
+Selecting any member selects the group. Ctrl+click a member to edit it alone.
+**Ungroup** separates the members. Grouping and ungrouping leave colors and
+placements unchanged. Resetting placements keeps membership. Splitting removes
+the whole device from its group, and rejoining removes its zones. Groups with
+fewer than two members disappear.
+
 Click the same spot again to select an item underneath. Double-click to reset
-only the device or zone chosen by the first click. Zoom and pan affect only the window.
+the selection. Zoom and pan affect only the window.
 Use **Fit** to see the entire canvas and any overhanging devices. Press `?` for shortcuts.
 
 Open **Profiles** in the header to save the current setup, rename, duplicate
@@ -142,18 +152,25 @@ the active profile. Applying any profile discards those changes.
 | Shortcut | Action |
 |---|---|
 | Tab / Shift+Tab | Canvas: cycle devices and zones |
+| Shift+click | Toggle an item or group in the selection |
+| Drag empty canvas | Select items intersecting the rectangle |
+| N | Add the next item or group |
+| Shift+N | Replace the last selected item or group with the next one |
+| Ctrl+click or I | Select just the clicked member or the member reached with Tab |
+| Ctrl+G | Group selected items |
+| Ctrl+Shift+G | Ungroup selected groups |
 | S | Split into zones or rejoin |
 | Ctrl+Tab | Leave canvas for controls |
 | Wheel or Ctrl++ / Ctrl+- | Zoom around the pointer (canvas center when outside) |
 | Ctrl+Arrows | Pan view |
 | F | Fit all |
 | Middle drag or Space+drag | Pan view |
-| Ctrl+wheel | Scale device or zone |
+| Ctrl+wheel | Scale selection |
 | Arrows | Move (Shift: ×5, Alt: fine) |
 | + / - | Scale |
 | [ / ] | Rotate (Alt: 1°) |
 | W / H | Shrink width / height (Shift: grow) |
-| 0 | Reset the selected device or zone |
+| 0 | Reset selected placements |
 | Escape | Deselect |
 | Ctrl+Z | Undo |
 | Ctrl+Shift+Z | Redo |
@@ -177,7 +194,7 @@ overridden by `OMANEON_CONFIG_DIR`.
 | File | Contents |
 |---|---|
 | `state.json` | Saved effect selection, per-effect values, device parameters and output correction |
-| `layout.json` | Remembered device and zone placements and split state |
+| `layout.json` | Remembered device and zone placements, split state and groups |
 | `profiles/<id>.json` | One named lighting setup per file |
 | `config.json` | Optional host configuration; settings below apply on daemon restart |
 

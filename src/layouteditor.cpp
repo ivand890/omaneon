@@ -1,7 +1,10 @@
 #include "layouteditor.h"
+#include "profiles.h"
+#include <QUuid>
 #include <QCoreApplication>
 #include <QFontMetricsF>
 #include <QHoverEvent>
+#include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QQmlEngine>
@@ -88,7 +91,11 @@ void LayoutEditor::toggleSplit()
 void LayoutEditor::resetSelection()
 {
     if (m_client && !m_selected.isEmpty()) {
-        m_client->resetPlacement(selected(), selectedZone());
+        if (selectionCount() > 1) {
+            m_client->resetItems(m_selection);
+        } else {
+            m_client->resetPlacement(selected(), selectedZone());
+        }
     }
 }
 
@@ -105,25 +112,212 @@ void LayoutEditor::setSelected(const QString &id)
 void LayoutEditor::select(const QString &id, const QString &zone)
 {
     if (zone.isEmpty() || m_placements.contains({id, zone})) {
-        selectTarget({id, zone});
+        const auto mods = QGuiApplication::keyboardModifiers();
+        selectTarget({id, zone}, mods & Qt::ShiftModifier, mods & Qt::ControlModifier);
     }
 }
 
-void LayoutEditor::selectTarget(const Target &target)
+QList<LayoutEditor::Target> LayoutEditor::members(const Target &target) const
 {
-    if (m_selected == target) {
+    QList<Target> result;
+    const auto group = m_groups.value(m_membership.value(target));
+    for (const auto &member : group.members) {
+        if (m_placements.contains(member) || m_inactive.contains(member)) {
+            result.append(member);
+        }
+    }
+    if (group.members.isEmpty() && !target.isEmpty()) {
+        result.append(target);
+    }
+    return result;
+}
+
+QString LayoutEditor::groupName() const
+{
+    const auto id = m_membership.value(m_selected);
+    // Several members picked one by one are not the group.
+    if (selectionCount() > 1 && selectionCount() != members(m_selected).size()) {
+        return {};
+    }
+    for (const auto &target : m_selection) {
+        if (m_membership.value(target) != id) {
+            return {};
+        }
+    }
+    return m_groups.value(id).name;
+}
+
+bool LayoutEditor::canGroup() const
+{
+    if (selectionCount() < 2 || selectionCount() > Layout::MaxGroupSize || !groupName().isEmpty()) {
+        return false;
+    }
+    auto remaining = m_groups;
+    Layout::removeMembers(remaining, [this](const Target &t) { return m_selection.contains(t); });
+    int count = selectionCount();
+    for (const auto &group : std::as_const(remaining)) {
+        count += group.members.size();
+    }
+    return remaining.size() < Layout::MaxGroups && count <= Layout::MaxMembers;
+}
+
+bool LayoutEditor::canUngroup() const
+{
+    return std::any_of(m_selection.begin(), m_selection.end(),
+                       [this](const Target &t) { return m_membership.contains(t); });
+}
+
+void LayoutEditor::group()
+{
+    if (!m_client || !canGroup()) {
         return;
     }
-    // A press or drag holds the previous item's geometry.
-    if (m_gesture == Gesture::Press || m_gesture == Gesture::Drag) {
+    auto groups = m_groups;
+    Layout::removeMembers(groups, [this](const Target &t) { return m_selection.contains(t); });
+    int number = 1;
+    QString name;
+    do {
+        name = tr("Group %1").arg(number++);
+    } while (std::any_of(groups.cbegin(), groups.cend(),
+                         [&](const auto &group) { return group.name == name; }));
+    groups.insert(QUuid::createUuid().toString(QUuid::Id128), {name, m_selection});
+    m_client->setGroups(groups);
+}
+
+void LayoutEditor::ungroup()
+{
+    if (m_client && canUngroup()) {
+        auto groups = m_groups;
+        for (const auto &target : std::as_const(m_selection)) {
+            groups.remove(m_membership.value(target));
+        }
+        m_client->setGroups(groups);
+    }
+}
+
+void LayoutEditor::renameGroup(const QString &name)
+{
+    if (m_client && !groupName().isEmpty() && Profiles::validName(name)) {
+        auto groups = m_groups;
+        groups[m_membership.value(m_selected)].name = name.trimmed();
+        m_client->setGroups(groups);
+    }
+}
+
+void LayoutEditor::isolate()
+{
+    selectTarget(m_selected, false, true);
+}
+
+void LayoutEditor::extend(bool skip)
+{
+    if (!m_placements.contains(m_selected)) {
+        cycle(1);
+        return;
+    }
+    auto selection = m_selection;
+    if (skip) {
+        for (const auto &member : members(m_selected)) {
+            selection.removeOne(member);
+        }
+    }
+    auto it = m_placements.upperBound(m_selected);
+    for (int i = 0; i < m_placements.size(); ++i) {
+        if (it == m_placements.end()) {
+            it = m_placements.begin();
+        }
+        if (!m_selection.contains(it.key())) {
+            for (const auto &target : members(it.key())) {
+                if (!selection.contains(target)) {
+                    selection.append(target);
+                }
+            }
+            setSelection(selection, it.key());
+            return;
+        }
+        ++it;
+    }
+}
+
+void LayoutEditor::selectTarget(const Target &target, bool toggle, bool single)
+{
+    const auto picked = single && !target.isEmpty() ? QList<Target>{target} : members(target);
+    if (!toggle || !m_placements.contains(m_selected) || !m_placements.contains(target)) {
+        setSelection(picked, target);
+        return;
+    }
+    auto selection = m_selection;
+    const bool remove = selection.contains(target);
+    for (const auto &item : picked) {
+        selection.removeOne(item);
+        if (!remove) {
+            selection.append(item);
+        }
+    }
+    setSelection(selection, remove ? selection.value(selection.size() - 1) : target);
+}
+
+void LayoutEditor::setSelection(QList<Target> targets, Target primary)
+{
+    // An empty zone stays in its group but cannot take keyboard focus.
+    if (m_inactive.contains(primary) || (targets.isEmpty() && !primary.isEmpty())) {
+        const auto active = std::find_if(targets.cbegin(), targets.cend(),
+            [this](const Target &t) { return m_placements.contains(t); });
+        if (active == targets.cend()) {
+            primary = {primary.device, {}};
+            targets = {primary};
+        } else {
+            primary = *active;
+        }
+    }
+    if (m_selected == primary && m_selection == targets) {
+        return;
+    }
+    if (m_gesture != Gesture::Idle && m_gesture != Gesture::Pan) {
         mouseUngrabEvent();
     }
     m_clicked = {};
-    m_selected = target;
+    m_selection = targets;
+    m_selected = primary;
     m_selectedPlaced = m_entries.contains(selected());
+    updateRows();
     updateHover(m_pointer);
     emit selectedChanged();
     emit changed();
+}
+
+void LayoutEditor::updateRows()
+{
+    auto rows = m_baseRows;
+    for (auto &value : rows) {
+        auto row = value.toMap();
+        const Target target{row.value("id").toString(), row.value("zone").toString()};
+        row.insert("selected", m_selection.contains(target));
+        row.insert("group", m_groups.value(m_membership.value(target)).name);
+        value = row;
+    }
+    if (rows != m_rows) {
+        m_rows = rows;
+        emit rowsChanged();
+    }
+}
+
+Layout::Items LayoutEditor::selectedItems() const
+{
+    Layout::Items items;
+    for (const auto &target : m_selection) {
+        if (m_placements.contains(target)) {
+            items.insert(target, m_placements.value(target));
+        } else if (m_inactive.contains(target)) {
+            items.insert(target, m_inactive.value(target));
+        }
+    }
+    return items;
+}
+
+Placement LayoutEditor::selectionBox() const
+{
+    return selectionCount() > 1 ? Layout::bounds(selectedItems()) : current();
 }
 
 void LayoutEditor::clientChanged()
@@ -137,12 +331,25 @@ void LayoutEditor::clientChanged()
     // conversion and LED mapping off the paint path.
     const auto entries = m_client ? m_client->layout() : QVariantMap{};
     const auto devices = m_client ? m_client->devices() : QVariantList{};
-    if (entries == m_entries && devices == m_devices) {
+    const auto groups = m_client ? m_client->groups() : Layout::Groups{};
+    if (entries == m_entries && devices == m_devices && groups == m_groups) {
         return;
+    }
+    const auto previousMembership = m_membership;
+    const auto previousGroups = m_groups;
+    if (m_groups != groups) {
+        m_groups = groups;
+        m_membership.clear();
+        for (auto it = groups.begin(); it != groups.end(); ++it) {
+            for (const auto &member : it->members) {
+                m_membership.insert(member, it.key());
+            }
+        }
     }
     m_entries = entries;
     m_devices = devices;
     m_placements.clear();
+    m_inactive.clear();
     m_leds.clear();
     m_zoneNames.clear();
     m_zoned.clear();
@@ -165,8 +372,14 @@ void LayoutEditor::clientChanged()
         if (!detailed) {
             zones = {};
             const auto names = entry.value("zoneNames").toMap();
-            for (auto z = stored.begin(); z != stored.end(); ++z) {
-                zones.append(QJsonObject{{"id", z.key()}, {"name", names.value(z.key(), z.key()).toString()}});
+            auto keys = stored.keys();
+            for (auto it = m_membership.cbegin(); it != m_membership.cend(); ++it) {
+                if (it.key().device == id && !it.key().zone.isEmpty() && !keys.contains(it.key().zone)) {
+                    keys.append(it.key().zone);
+                }
+            }
+            for (const auto &key : keys) {
+                zones.append(QJsonObject{{"id", key}, {"name", names.value(key, key).toString()}});
             }
         }
         if (!zones.isEmpty()) {
@@ -196,13 +409,17 @@ void LayoutEditor::clientChanged()
             const bool empty = indices.isEmpty() && (detailed || !stored.contains(key.zone));
             rows.append(QVariantMap{{"id", id}, {"zone", key.zone}, {"name", name},
                                     {"connected", connected}, {"empty", empty}});
-            if (empty) {
+            if (empty && !m_membership.contains(key)) {
                 continue;
             }
             const auto seed = Layout::zonePlacementFromWhole(device, zone, whole);
             Placement p = seed;
             if (stored.contains(key.zone) && !Layout::placementFromJson(
                     QJsonObject::fromVariantMap(stored.value(key.zone).toMap()), &p, nullptr, true)) {
+                continue;
+            }
+            if (empty) {
+                m_inactive.insert(key, p);
                 continue;
             }
             m_zoneNames.insert(key, name);
@@ -222,21 +439,37 @@ void LayoutEditor::clientChanged()
             }
         }
     }
-    if (rows != m_rows) {
-        m_rows = rows;
-        emit rowsChanged();
-    }
+    m_baseRows = rows;
+    updateRows();
     updateHover(m_pointer);
-    const bool placed = entries.contains(selected());
-    if (m_selectedPlaced && !placed) {
-        setSelected({});
+    auto remaining = m_selection;
+    remaining.removeIf([&](const Target &t) {
+        return !m_placements.contains(t) && !m_inactive.contains(t)
+            && (selectionCount() > 1 || !t.zone.isEmpty()
+            || (m_selectedPlaced && !entries.contains(t.device)));
+    });
+    if (previousMembership != m_membership) {
+        for (const auto &t : m_selection) {
+            // A change to another group must not undo the isolation of a member.
+            if (m_groups.value(m_membership.value(t)).members
+                != previousGroups.value(previousMembership.value(t)).members) {
+                for (const auto &member : members(t)) {
+                    if (!remaining.contains(member)) {
+                        remaining.append(member);
+                    }
+                }
+            }
+        }
+    }
+    if (remaining != m_selection || m_inactive.contains(m_selected)) {
+        if (remaining.isEmpty() && entries.contains(selected())) {
+            setSelected(selected());
+        } else {
+            setSelection(remaining, remaining.contains(m_selected) ? m_selected : remaining.value(0));
+        }
         return;
     }
-    if (!selectedZone().isEmpty() && !m_placements.contains(m_selected)) {
-        setSelected(selected());
-        return;
-    }
-    m_selectedPlaced = placed;
+    m_selectedPlaced = entries.contains(selected());
     emit changed();
 }
 
@@ -286,11 +519,11 @@ QList<QPointF> LayoutEditor::handlesFor(const Placement &p) const
     // Omit edge-midpoint handles on small boxes so corners remain usable without covering the box.
     const double boxWidth = QLineF(pixel(Layout::map(p, {0, 0.5})), pixel(Layout::map(p, {1, 0.5}))).length();
     const double boxHeight = QLineF(pixel(Layout::map(p, {0.5, 0})), pixel(Layout::map(p, {0.5, 1}))).length();
-    if (boxWidth >= 56.0) {
+    if (selectionCount() == 1 && boxWidth >= 56.0) {
         handles.append({0.5, 0});
         handles.append({0.5, 1});
     }
-    if (boxHeight >= 56.0) {
+    if (selectionCount() == 1 && boxHeight >= 56.0) {
         handles.append({1, 0.5});
         handles.append({0, 0.5});
     }
@@ -448,7 +681,7 @@ void LayoutEditor::apply(const Placement &p, bool commit)
 
 void LayoutEditor::edit(const QString &field, double value)
 {
-    if (!std::isfinite(value)) {
+    if (selectionCount() != 1 || !std::isfinite(value)) {
         return;
     }
     auto object = Layout::json(current());
@@ -465,6 +698,18 @@ void LayoutEditor::edit(const QString &field, double value)
 void LayoutEditor::manipulate(const QString &operation, double x, double y, bool snap)
 {
     if (!std::isfinite(x) || !std::isfinite(y)) {
+        return;
+    }
+    if (selectionCount() > 1 && m_client) {
+        const auto items = selectedItems();
+        if (operation == "move") {
+            m_client->setItems(Layout::moveItems(items, {x, y}, snap), true);
+        } else if (operation == "rotate") {
+            m_client->setItems(Layout::rotateItems(items, x, snap), true);
+        } else if (operation == "scale") {
+            const auto anchor = Layout::map(Layout::bounds(items), {.5, .5});
+            m_client->setItems(Layout::scaleItems(items, x, anchor), true);
+        }
         return;
     }
     auto p = current();
@@ -507,14 +752,26 @@ void LayoutEditor::paint(QPainter *painter)
         painter->setPen(Qt::white);
         painter->drawText(pill, Qt::AlignCenter, elided);
     };
+    const auto selection = selectionBox();
+    if (selectionCount() > 1) {
+        const QRectF rect(pixel({selection.x, selection.y}),
+                          pixel({selection.x + selection.width, selection.y + selection.height}));
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(Qt::black, 2));
+        painter->drawRect(rect);
+        painter->setPen(QPen(Qt::white, 1, Qt::DashLine));
+        painter->drawRect(rect);
+    }
     auto ids = m_placements.keys();
     // Keep the selected handles above overlapping boxes, independent of hit order.
-    if (ids.removeOne(m_selected)) {
-        ids.append(m_selected);
+    for (const auto &target : std::as_const(m_selection)) {
+        if (ids.removeOne(target)) {
+            ids.append(target);
+        }
     }
     for (const auto &id : ids) {
         const auto p = m_placements.value(id);
-        const bool selected = id == m_selected;
+        const bool selected = m_selection.contains(id);
         const bool hovered = id == m_hovered;
         const auto entry = m_entries.value(id.device).toMap();
         const bool absent = !entry.value("connected", true).toBool();
@@ -572,13 +829,14 @@ void LayoutEditor::paint(QPainter *painter)
                 painter->drawEllipse(dot, dotRadius, dotRadius);
             }
         }
-        if (selected ? box.intersects(boundingRect()) : !m_compact && boundingRect().contains(box.center())) {
+        if ((selectionCount() <= 1 || !m_compact)
+            && (selected ? box.intersects(boundingRect()) : !m_compact && boundingRect().contains(box.center()))) {
             const auto center = box.intersected(boundingRect()).center();
             double yOffset = -22.0;
             if (!id.zone.isEmpty() || m_compact || box.height() < 48 || box.width() < 160
                 || m_leds.value(id).size() > 8) {
                 auto bounds = box;
-                if (selected) {
+                if (selected && selectionCount() == 1) {
                     const auto handle = pixel(Layout::map(p, rotationHandle(p)));
                     bounds |= QRectF(handle, QSizeF(1, 1));
                 }
@@ -587,27 +845,39 @@ void LayoutEditor::paint(QPainter *painter)
                 yOffset = (top < 4 && bottom + 26 <= height() ? bottom : top) - center.y();
             }
             // Elide against the unzoomed width so labels keep their screen size.
-            const double limit = selected ? 200.0 : qBound(64.0, box.width() / m_zoom + 24, 180.0);
+            const double limit = selected && selectionCount() == 1 ? 200.0 : qBound(64.0, box.width() / m_zoom + 24, 180.0);
             drawLabel(center, yOffset, deviceName(id), limit, !id.zone.isEmpty());
             if (absent) {
                 drawLabel(center, yOffset + 24.0, tr("not connected"));
             }
         }
-        if (selected) {
-            painter->setPen(Qt::NoPen);
-            const double outer = m_compact ? 4.5 : 6.5;
-            const double middle = m_compact ? 3.5 : 5.2;
-            const double inner = m_compact ? 2.5 : 3.8;
-            for (const auto &local : handlesFor(p)) {
-                const QPointF handle = handlePixel(p, local);
-                painter->setBrush(Qt::black);
-                painter->drawEllipse(handle, outer, outer);
-                painter->setBrush(Qt::white);
-                painter->drawEllipse(handle, middle, middle);
-                painter->setBrush(m_accent);
-                painter->drawEllipse(handle, inner, inner);
-            }
-        }
+    }
+    if (m_placements.contains(m_selected)) {
+        drawHandles(painter, selection);
+    }
+    if (m_gesture == Gesture::Rectangle) {
+        auto fill = m_accent;
+        fill.setAlpha(55);
+        painter->setBrush(fill);
+        painter->setPen(QPen(Qt::white, 1));
+        painter->drawRect(QRectF(m_press, m_corner).normalized());
+    }
+}
+
+void LayoutEditor::drawHandles(QPainter *painter, const Placement &p) const
+{
+    painter->setPen(Qt::NoPen);
+    const double outer = m_compact ? 4.5 : 6.5;
+    const double middle = m_compact ? 3.5 : 5.2;
+    const double inner = m_compact ? 2.5 : 3.8;
+    for (const auto &local : handlesFor(p)) {
+        const QPointF handle = handlePixel(p, local);
+        painter->setBrush(Qt::black);
+        painter->drawEllipse(handle, outer, outer);
+        painter->setBrush(Qt::white);
+        painter->drawEllipse(handle, middle, middle);
+        painter->setBrush(m_accent);
+        painter->drawEllipse(handle, inner, inner);
     }
 }
 
@@ -631,8 +901,12 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
     }
     m_edges = {};
     m_rotating = false;
-    if (m_placements.contains(m_selected)) {
-        const auto cur = current();
+    const auto hits = this->hits(point);
+    const bool single = event->modifiers() & Qt::ControlModifier;
+    const bool toggle = event->modifiers() & Qt::ShiftModifier;
+    const bool adding = toggle && !hits.isEmpty() && !hits.contains(m_selected);
+    if (m_placements.contains(m_selected) && !single && !adding) {
+        const auto cur = selectionBox();
         // Keep the center draggable even when the handles of a thin strip overlap.
         const auto center = pixel(Layout::map(cur, {0.5, 0.5}));
         double nearest = qMin(m_compact ? 8.0 : 10.0, QLineF(point, center).length());
@@ -645,14 +919,28 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
             }
         }
     }
-    const auto hits = this->hits(point);
-    const int index = hits.indexOf(m_selected);
-    if (index >= 0 && m_clicked == m_selected && QLineF(m_lastClick, point).length() <= 4) {
-        // Defer cycling until release: dragging still moves the selected lower box,
-        // and a double click must reset exactly the target of its first click.
-        m_next = hits[(index + 1) % hits.size()];
-    } else if (m_edges.isNull() && index < 0) {
-        selectTarget(hits.value(0));
+    if (m_edges.isNull()) {
+        if (hits.isEmpty()) {
+            selectTarget({});
+            m_corner = point;
+            m_gesture = Gesture::Rectangle;
+            return;
+        }
+        const auto target = hits.contains(m_selected) ? m_selected : hits.first();
+        if (single || toggle) {
+            selectTarget(target, toggle, single);
+            if (!m_selection.contains(target)) {
+                return;
+            }
+        } else if (hits.size() > 1 && hits.contains(m_clicked) && QLineF(m_lastClick, point).length() <= 4) {
+            // Defer cycling until release so dragging a lower box keeps the selection.
+            m_next = hits[(hits.indexOf(m_clicked) + 1) % hits.size()];
+        } else if (!m_selection.contains(target)) {
+            selectTarget(target);
+        } else {
+            // Click to narrow a selection, but keep every member through a drag.
+            m_next = target;
+        }
     }
     m_start = normalized(point);
     m_gesture = Gesture::Press;
@@ -666,6 +954,11 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         m_press = event->position();
         return;
     }
+    if (m_gesture == Gesture::Rectangle) {
+        m_corner = event->position();
+        update();
+        return;
+    }
     if (m_gesture == Gesture::Idle || !m_placements.contains(m_selected) || !m_client) {
         return;
     }
@@ -673,7 +966,8 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         if (QLineF(m_press, event->position()).length() < 3) {
             return;
         }
-        m_origin = current();
+        m_origins = selectedItems();
+        m_origin = selectionBox();
         m_client->beginLayoutDrag();
         m_gesture = Gesture::Drag;
     } else if (!m_client->layoutDragging()) {
@@ -688,8 +982,20 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         const auto center = Layout::map(m_origin, {0.5, 0.5});
         const auto a = m_start - center;
         const auto b = point - center;
-        p = Layout::rotate(m_origin, qRadiansToDegrees(std::atan2(b.y(), b.x())
-                            - std::atan2(a.y(), a.x())), snap);
+        const double angle = std::remainder(qRadiansToDegrees(std::atan2(b.y(), b.x())
+                                            - std::atan2(a.y(), a.x())), 360.);
+        if (m_origins.size() > 1) {
+            m_client->setItems(Layout::rotateItems(m_origins, angle, snap), false);
+            return;
+        }
+        p = Layout::rotate(m_origin, angle, snap);
+    } else if (m_origins.size() > 1) {
+        if (m_edges.isNull()) {
+            m_client->setItems(Layout::moveItems(m_origins, point - m_start, snap), false);
+        } else {
+            m_client->setItems(Layout::resizeItems(m_origins, m_edges, point - m_start, snap), false);
+        }
+        return;
     } else if (!m_edges.isNull()) {
         p = Layout::resize(m_origin, m_edges, point - m_start,
                             event->modifiers() & Qt::ShiftModifier, snap, !selectedZone().isEmpty());
@@ -709,11 +1015,29 @@ void LayoutEditor::mouseReleaseEvent(QMouseEvent *event)
     if (gesture == Gesture::Drag && m_client) {
         m_client->endLayoutDrag();
         m_clicked = {};
+    } else if (gesture == Gesture::Rectangle) {
+        if (QLineF(m_press, event->position()).length() >= 3) {
+            const auto rect = QRectF(normalized(m_press), normalized(event->position())).normalized();
+            QPolygonF area(rect);
+            QList<Target> selection;
+            for (auto it = m_placements.cbegin(); it != m_placements.cend(); ++it) {
+                if (area.intersects(Layout::polygon(it.value()))) {
+                    for (const auto &member : members(it.key())) {
+                        if (!selection.contains(member)) {
+                            selection.append(member);
+                        }
+                    }
+                }
+            }
+            setSelection(selection, selection.value(0));
+        }
+        update();
     } else if (gesture == Gesture::Press) {
         if (!m_next.isEmpty() && m_placements.contains(m_next)) {
             selectTarget(m_next);
         }
-        m_clicked = m_selected;
+        const auto under = hits(m_press);
+        m_clicked = under.contains(m_selected) ? m_selected : under.value(0);
         m_lastClick = m_press;
     }
     updateHover(event->position());
@@ -726,7 +1050,7 @@ void LayoutEditor::mouseDoubleClickEvent(QMouseEvent *event)
     if (m_gesture != Gesture::Press || event->button() != m_button) {
         return;
     }
-    if (m_client && !m_clicked.isEmpty() && m_clicked == m_selected) {
+    if (m_client && !m_clicked.isEmpty() && m_selection.contains(m_clicked)) {
         resetSelection();
     }
     m_gesture = Gesture::Idle;
@@ -755,6 +1079,7 @@ void LayoutEditor::mouseUngrabEvent()
     // Qt also releases the grab after a completed click. Keep its cycle position.
     if (m_gesture != Gesture::Idle) {
         m_clicked = {};
+        update();
     }
     m_gesture = Gesture::Idle;
     if (m_client) {

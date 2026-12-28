@@ -197,12 +197,19 @@ void DaemonClient::refresh()
         }
     });
     const auto revision = m_layoutRevision;
-    requestLighting("layout.get", {{"includeZones", true}},
+    requestLighting("layout.get", {{"includeZones", true}, {"includeGroups", true}},
         [this, revision](const QJsonObject &result, const QString &error) {
             if (error.isEmpty() && revision == m_layoutRevision && !m_dragging
                 && m_layoutPending == 0 && m_layoutEdits.isEmpty()) {
-                const auto layout = result.toVariantMap();
-                if (m_layout != layout) {
+                const bool wrapped = result.contains("groups") && result.contains("devices");
+                const auto layout = (wrapped ? result.value("devices").toObject() : result).toVariantMap();
+                Layout::Groups groups;
+                if (wrapped && !Layout::groupsFromJson(result.value("groups"), &groups,
+                        [](const Layout::Target &) { return true; })) {
+                    return;
+                }
+                if (m_layout != layout || m_groups != groups) {
+                    m_groups = groups;
                     m_layout = layout;
                     emit changed();
                 }
@@ -550,23 +557,32 @@ void DaemonClient::setPlacement(const QString &id, const QVariantMap &placement,
         emit changed();
         return;
     }
-    const auto object = Layout::json(candidate);
+    setItems({{{id, zone}, candidate}}, commit);
+}
+
+void DaemonClient::setItems(const Layout::Items &items, bool commit)
+{
     const auto before = m_layout;
-    auto local = m_layout.value(id).toMap();
-    QJsonObject params{{"id", id}, {"placement", object}};
-    if (zone.isEmpty()) {
-        local.insert(object.toVariantMap());
-        local.insert("automatic", false);
-    } else {
-        auto state = local.value("zoneLayout").toMap();
-        auto placements = state.value("placements").toMap();
-        placements.insert(zone, object.toVariantMap());
-        state.insert("placements", placements);
-        local.insert("zoneLayout", state);
-        params.insert("zone", zone);
+    for (auto it = items.begin(); it != items.end(); ++it) {
+        const auto &id = it.key().device;
+        const auto &zone = it.key().zone;
+        const auto object = Layout::json(it.value());
+        auto local = m_layout.value(id).toMap();
+        QJsonObject params{{"id", id}, {"placement", object}};
+        if (zone.isEmpty()) {
+            local.insert(object.toVariantMap());
+            local.insert("automatic", false);
+        } else {
+            auto state = local.value("zoneLayout").toMap();
+            auto placements = state.value("placements").toMap();
+            placements.insert(zone, object.toVariantMap());
+            state.insert("placements", placements);
+            local.insert("zoneLayout", state);
+            params.insert("zone", zone);
+        }
+        m_layout.insert(id, local);
+        m_layoutEdits.insert({id, zone}, params);
     }
-    m_layout.insert(id, local);
-    m_layoutEdits.insert({id, zone}, params);
     if (!m_dragging) {
         rememberLayout(before);
     }
@@ -595,8 +611,15 @@ void DaemonClient::sendPlacements()
     m_layoutTimer.stop();
     const auto edits = m_layoutEdits;
     m_layoutEdits.clear();
-    for (const auto &params : edits) {
-        writeLayout("layout.set", params);
+    if (edits.size() == 1) {
+        writeLayout("layout.set", edits.first());
+    } else if (!edits.isEmpty()) {
+        LayoutState state;
+        for (auto it = edits.begin(); it != edits.end(); ++it) {
+            const auto &id = it.key().first;
+            state.devices.insert(id, m_layout.value(id));
+        }
+        sendRestore(state);
     }
 }
 
@@ -635,19 +658,37 @@ void DaemonClient::endLayoutDrag()
     sendPlacements();
     m_dragging = false;
     m_dragOrigin.clear();
+    emit changed();
 }
 
-void DaemonClient::rememberLayout(const QVariantMap &before)
+void DaemonClient::setGroups(const Layout::Groups &groups)
+{
+    cancelLayoutDrag();
+    sendPlacements();
+    if (groups != m_groups) {
+        const auto before = m_groups;
+        m_groups = groups;
+        rememberLayout(m_layout, before);
+        sendRestore({{}, groups});
+        emit changed();
+    }
+}
+
+void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups)
 {
     LayoutEdit edit;
+    if (groups && *groups != m_groups) {
+        edit.before.groups = groups;
+        edit.after.groups = m_groups;
+    }
     // Store only edited devices so undo cannot revert unrelated hotplug or polling state.
     for (auto it = before.begin(); it != before.end(); ++it) {
         if (it.value() != m_layout.value(it.key())) {
-            edit.before.insert(it.key(), it.value());
-            edit.after.insert(it.key(), m_layout.value(it.key()));
+            edit.before.devices.insert(it.key(), it.value());
+            edit.after.devices.insert(it.key(), m_layout.value(it.key()));
         }
     }
-    if (edit.before.isEmpty()) {
+    if (edit.before.devices.isEmpty() && !edit.before.groups) {
         return;
     }
     m_undo.append(edit);
@@ -657,11 +698,10 @@ void DaemonClient::rememberLayout(const QVariantMap &before)
     m_redo.clear();
 }
 
-void DaemonClient::restoreLayout(const QVariantMap &state)
+void DaemonClient::restoreLayout(const LayoutState &state)
 {
     sendPlacements();
-    QJsonObject devices;
-    for (auto it = state.begin(); it != state.end(); ++it) {
+    for (auto it = state.devices.begin(); it != state.devices.end(); ++it) {
         auto entry = it.value().toMap();
         const auto current = m_layout.value(it.key()).toMap();
         for (const auto key : {"name", "connected", "zoneNames"}) {
@@ -670,13 +710,38 @@ void DaemonClient::restoreLayout(const QVariantMap &state)
             }
         }
         m_layout.insert(it.key(), entry);
+    }
+    if (state.groups) {
+        m_groups = *state.groups;
+    }
+    // Another client may have split or rejoined a member since this edit.
+    Layout::removeMembers(m_groups, [this](const Layout::Target &target) {
+        const auto zones = m_layout.value(target.device).toMap().value("zoneLayout").toMap();
+        return zones.value("split").toBool() == target.zone.isEmpty();
+    });
+    auto restored = state;
+    if (restored.groups) {
+        restored.groups = m_groups;
+    }
+    sendRestore(restored);
+    emit changed();
+}
+
+void DaemonClient::sendRestore(const LayoutState &state)
+{
+    QJsonObject devices;
+    for (auto it = state.devices.begin(); it != state.devices.end(); ++it) {
+        const auto entry = it.value().toMap();
         const QJsonValue whole = entry.value("automatic").toBool()
             ? QJsonValue::Null : QJsonValue(Layout::geometry(entry));
         devices.insert(it.key(), QJsonObject{{"placement", whole},
             {"zones", QJsonValue::fromVariant(entry.value("zoneLayout"))}});
     }
-    writeLayout("layout.restore", {{"devices", devices}});
-    emit changed();
+    QJsonObject params{{"devices", devices}};
+    if (state.groups) {
+        params.insert("groups", Layout::groupsToJson(*state.groups));
+    }
+    writeLayout("layout.restore", params);
 }
 
 void DaemonClient::undoLayout()
@@ -709,6 +774,25 @@ void DaemonClient::changeZones(const QString &id, const QString &resetZone)
     cancelLayoutDrag();
     sendPlacements();
     const auto before = m_layout;
+    const auto groups = m_groups;
+    updateZones(id, resetZone);
+    const bool split = m_layout.value(id).toMap().value("zoneLayout").toMap().value("split").toBool();
+    if (resetZone.isEmpty()) {
+        Layout::removeMembers(m_groups, [&](const Layout::Target &target) {
+            return target.device == id && target.zone.isEmpty() == split;
+        });
+    }
+    rememberLayout(before, groups);
+    if (!resetZone.isEmpty()) {
+        writeLayout("layout.reset", {{"id", id}, {"zone", resetZone}});
+    } else {
+        writeLayout(split ? "layout.split" : "layout.rejoin", {{"id", id}});
+    }
+    emit changed();
+}
+
+void DaemonClient::updateZones(const QString &id, const QString &resetZone)
+{
     auto entry = m_layout.value(id).toMap();
     const auto state = entry.value("zoneLayout").toMap();
     auto placements = state.value("placements").toMap();
@@ -742,13 +826,6 @@ void DaemonClient::changeZones(const QString &id, const QString &resetZone)
         entry.insert("zoneLayout", QVariantMap{{"split", split}, {"placements", placements}});
     }
     m_layout.insert(id, entry);
-    rememberLayout(before);
-    if (reset) {
-        writeLayout("layout.reset", {{"id", id}, {"zone", resetZone}});
-    } else {
-        writeLayout(split ? "layout.split" : "layout.rejoin", {{"id", id}});
-    }
-    emit changed();
 }
 
 void DaemonClient::resetPlacement(const QString &id, const QString &zone)
@@ -760,35 +837,61 @@ void DaemonClient::resetPlacement(const QString &id, const QString &zone)
     cancelLayoutDrag();
     sendPlacements();
     const auto before = m_layout;
-    Layout automatic;
-    const auto devices = QJsonArray::fromVariantList(m_devices);
-    for (auto it = m_layout.begin(); it != m_layout.end(); ++it) {
-        if (!id.isEmpty() && it.key() != id) {
-            continue;
+    const auto groups = m_groups;
+    for (const auto &key : m_layout.keys()) {
+        if (id.isEmpty() || key == id) {
+            resetDevice(key);
         }
-        auto entry = it.value().toMap();
-        if (entry.value("connected", true).toBool()) {
-            entry.insert(Layout::json(automatic.placement(it.key(), devices)).toVariantMap());
-            entry.insert("automatic", true);
-            entry.remove("zoneLayout");
-        } else {
-            const auto full = Layout::json({}).toVariantMap();
-            entry.insert(full);
-            if (entry.contains("zoneLayout")) {
-                auto state = entry.value("zoneLayout").toMap();
-                auto placements = state.value("placements").toMap();
-                for (auto &placement : placements) {
-                    placement = full;
-                }
-                state.insert("placements", placements);
-                entry.insert("zoneLayout", state);
-            }
-        }
-        it.value() = entry;
     }
-    rememberLayout(before);
+    rememberLayout(before, groups);
     writeLayout("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}});
     emit changed();
+}
+
+void DaemonClient::resetItems(const QList<Layout::Target> &targets)
+{
+    cancelLayoutDrag();
+    sendPlacements();
+    const auto before = m_layout;
+    LayoutState state;
+    for (const auto &target : targets) {
+        if (target.zone.isEmpty()) {
+            resetDevice(target.device);
+        } else {
+            updateZones(target.device, target.zone);
+        }
+        state.devices.insert(target.device, m_layout.value(target.device));
+    }
+    rememberLayout(before);
+    sendRestore(state);
+    emit changed();
+}
+
+void DaemonClient::resetDevice(const QString &id)
+{
+    auto entry = m_layout.value(id).toMap();
+    if (entry.value("connected", true).toBool()) {
+        const auto devices = QJsonArray::fromVariantList(m_devices);
+        entry.insert(Layout::json(Layout{}.placement(id, devices)).toVariantMap());
+        entry.insert("automatic", true);
+        entry.remove("zoneLayout");
+        Layout::removeMembers(m_groups, [&](const Layout::Target &target) {
+            return target.device == id && !target.zone.isEmpty();
+        });
+    } else {
+        const auto full = Layout::json({}).toVariantMap();
+        entry.insert(full);
+        if (entry.contains("zoneLayout")) {
+            auto state = entry.value("zoneLayout").toMap();
+            auto placements = state.value("placements").toMap();
+            for (auto &placement : placements) {
+                placement = full;
+            }
+            state.insert("placements", placements);
+            entry.insert("zoneLayout", state);
+        }
+    }
+    m_layout.insert(id, entry);
 }
 
 void DaemonClient::setStartCommand(const QString &binary, const QStringList &arguments)
