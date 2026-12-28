@@ -1,0 +1,410 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+Rectangle {
+    id: root
+    property var editor: null
+    property bool compact: false
+    property string selectedDeviceId: ""
+    property var selectedDevice: null
+    signal openDeviceSetup(string deviceId)
+
+    color: theme.background
+
+    function dynamicText(source) {
+        const language = translator.language
+        return translator.dynamic(source || "")
+    }
+    function errorText(source) {
+        const parts = translator.displayError(source || "")
+        const message = dynamicText(parts.message)
+        return parts.file ? qsTr("%1 (%2:%3)").arg(message).arg(parts.file).arg(parts.line) : message
+    }
+    function deviceStateText(state) {
+        const language = translator.language
+        if (state === "running")
+            return qsTr("Running")
+        if (state === "starting")
+            return qsTr("Starting")
+        if (state === "absent")
+            return qsTr("Device off (receiver connected)")
+        if (state === "failed")
+            return qsTr("Failed")
+        return state || ""
+    }
+
+    readonly property bool hasSelection: selectedDeviceId.length > 0
+    readonly property var activeEffect: {
+        const id = daemonClient.effect.id ?? ""
+        for (let i = 0; i < daemonClient.effects.length; ++i) {
+            if (daemonClient.effects[i].id === id)
+                return daemonClient.effects[i]
+        }
+        return null
+    }
+    readonly property string selectedName: {
+        if (!hasSelection)
+            return activeEffect ? dynamicText(activeEffect.name) : dynamicText(daemonClient.effect.id ?? "")
+        if (selectedDevice)
+            return dynamicText(selectedDevice.name)
+        const entry = editor ? editor.placement : ({})
+        return dynamicText(entry.name || selectedDeviceId)
+    }
+    readonly property bool selectedHasError: hasSelection && selectedDevice !== null
+        && (selectedDevice.error || "").length > 0
+    readonly property string subtitleText: {
+        if (!hasSelection)
+            return activeEffect ? dynamicText(activeEffect.description) : ""
+        if (selectedHasError && selectedDevice)
+            return qsTr("Device error: %1").arg(errorText(selectedDevice.error))
+        if (!selectedDevice || (editor && editor.absent))
+            return qsTr("Not connected")
+        return deviceStateText(selectedDevice.state)
+    }
+    readonly property var deviceOverrides: (daemonClient.output.devices ?? {})[selectedDeviceId] ?? {}
+    readonly property bool brightnessInherited: deviceOverrides.brightness === undefined
+    readonly property real effectiveDeviceBrightness: brightnessInherited
+        ? (daemonClient.output.brightness ?? 1.0)
+        : deviceOverrides.brightness
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // Inspector header stays visible in both desktop and compact layouts so the
+        // selected device's full name (or active effect name) is always shown.
+        Rectangle {
+            objectName: "inspectorHeader"
+            Layout.fillWidth: true
+            implicitHeight: headerContent.implicitHeight + (root.compact ? 14 : 22)
+            color: theme.background
+            ColumnLayout {
+                id: headerContent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: root.compact ? 14 : 16
+                anchors.rightMargin: root.compact ? 14 : 16
+                spacing: 3
+                Label {
+                    objectName: "inspectorTitle"
+                    text: root.selectedName
+                    color: theme.foreground
+                    font.pixelSize: root.compact ? 14 : 16
+                    font.bold: true
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "inspectorSubtitle"
+                    visible: text.length > 0
+                    text: root.subtitleText
+                    color: root.selectedHasError ? theme.error : theme.secondaryText
+                    font.pixelSize: 12
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+            }
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 1
+                color: theme.border
+            }
+        }
+
+        PanelScrollView {
+            id: inspectorScroll
+            objectName: "inspectorScroll"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            horizontalInset: root.compact ? 14 : 16
+            verticalInset: root.compact ? 10 : 14
+
+            ColumnLayout {
+                width: inspectorScroll.availableWidth
+                spacing: 14
+
+                // Nothing selected: active effect parameters + global brightness.
+                ColumnLayout {
+                    objectName: "inspectorEffectSection"
+                    visible: !root.hasSelection
+                    Layout.fillWidth: true
+                    spacing: 12
+
+                    Repeater {
+                        model: (daemonClient.effect.parameters ?? []).length
+                        ParameterControl {
+                            required property int index
+                            spec: daemonClient.effect.parameters[index]
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: theme.border
+                    }
+
+                    Label {
+                        text: qsTr("Output")
+                        color: theme.secondaryText
+                        font.pixelSize: 11
+                        font.bold: true
+                        font.capitalization: Font.AllUppercase
+                        Layout.fillWidth: true
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                text: qsTr("Global brightness")
+                                color: theme.foreground
+                                font.pixelSize: 13
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            Label {
+                                text: Number(daemonClient.output.brightness ?? 1.0).toFixed(2)
+                                color: theme.secondaryText
+                                font.pixelSize: 12
+                            }
+                        }
+                        Slider {
+                            objectName: "inspectorGlobalBrightness"
+                            Layout.fillWidth: true
+                            from: 0
+                            to: 1
+                            stepSize: 0.01
+                            value: daemonClient.output.brightness ?? 1.0
+                            Accessible.name: qsTr("Global brightness")
+                            onMoved: daemonClient.setOutput("", "brightness", value)
+                        }
+                    }
+                }
+
+                // Device selected: placement + device brightness + shortcut to Devices page.
+                ColumnLayout {
+                    objectName: "inspectorDeviceSection"
+                    visible: root.hasSelection
+                    Layout.fillWidth: true
+                    spacing: 12
+
+                    Label {
+                        text: qsTr("Placement")
+                        color: theme.secondaryText
+                        font.pixelSize: 11
+                        font.bold: true
+                        font.capitalization: Font.AllUppercase
+                        Layout.fillWidth: true
+                    }
+
+                    GridLayout {
+                        columns: 2
+                        columnSpacing: 10
+                        rowSpacing: 8
+                        Layout.fillWidth: true
+                        Repeater {
+                            model: !root.hasSelection ? [] : [
+                                {field: "x", label: qsTr("X")},
+                                {field: "y", label: qsTr("Y")},
+                                {field: "width", label: qsTr("Width")},
+                                {field: "height", label: qsTr("Height")},
+                                {field: "rotation", label: qsTr("Rotation")}
+                            ]
+                            ColumnLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 3
+                                Label {
+                                    text: modelData.label
+                                    color: theme.secondaryText
+                                    font.pixelSize: 12
+                                    Layout.fillWidth: true
+                                }
+                                ModelTextField {
+                                    Layout.fillWidth: true
+                                    implicitHeight: 36
+                                    enabled: root.hasSelection
+                                    objectName: "placement-" + modelData.field
+                                    modelText: Number((root.editor ? root.editor.placement[modelData.field] : 0) ?? 0).toFixed(4)
+                                    validator: DoubleValidator { locale: "C" }
+                                    onCommitted: value => {
+                                        if (root.editor)
+                                            root.editor.edit(modelData.field, Number(value))
+                                    }
+                                    Accessible.name: modelData.label
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        objectName: "resetPlacementButton"
+                        flat: true
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        topPadding: 6
+                        bottomPadding: 6
+                        leftPadding: 12
+                        rightPadding: 12
+                        text: qsTr("Reset placement")
+                        enabled: root.hasSelection
+                        Accessible.name: qsTr("Reset placement")
+                        onClicked: daemonClient.resetPlacement(root.selectedDeviceId)
+                        background: Rectangle {
+                            radius: Math.max(4, theme.radius)
+                            color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
+                            border.width: parent.visualFocus ? 2 : 1
+                            border.color: parent.visualFocus ? theme.accent : theme.border
+                        }
+                        contentItem: Label {
+                            text: parent.text
+                            color: theme.foreground
+                            font.pixelSize: 13
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+
+                    Rectangle {
+                        visible: root.selectedDevice !== null
+                        Layout.fillWidth: true
+                        height: 1
+                        color: theme.border
+                    }
+
+                    ColumnLayout {
+                        visible: root.selectedDevice !== null
+                        Layout.fillWidth: true
+                        spacing: 4
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Label {
+                                text: qsTr("Device brightness")
+                                color: theme.foreground
+                                font.pixelSize: 13
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            Label {
+                                objectName: "deviceBrightnessValue"
+                                text: Number(root.effectiveDeviceBrightness).toFixed(2)
+                                color: theme.secondaryText
+                                font.pixelSize: 12
+                            }
+                            Rectangle {
+                                objectName: "deviceBrightnessInherited"
+                                visible: root.brightnessInherited
+                                radius: Math.max(4, theme.radius)
+                                color: theme.selection
+                                implicitWidth: inheritedLabel.implicitWidth + 10
+                                implicitHeight: inheritedLabel.implicitHeight + 4
+                                Label {
+                                    id: inheritedLabel
+                                    anchors.centerIn: parent
+                                    text: qsTr("Inherited")
+                                    color: theme.secondaryText
+                                    font.pixelSize: 11
+                                }
+                            }
+                            Button {
+                                objectName: "deviceBrightnessInheritButton"
+                                visible: !root.brightnessInherited
+                                flat: true
+                                topInset: 0
+                                bottomInset: 0
+                                leftInset: 0
+                                rightInset: 0
+                                topPadding: 3
+                                bottomPadding: 3
+                                leftPadding: 7
+                                rightPadding: 7
+                                text: qsTr("Inherit")
+                                Accessible.name: qsTr("Inherit device brightness")
+                                onClicked: daemonClient.setOutput(root.selectedDeviceId, "brightness", null)
+                                background: Rectangle {
+                                    radius: Math.max(4, theme.radius)
+                                    color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
+                                    border.width: parent.visualFocus ? 2 : 0
+                                    border.color: theme.accent
+                                }
+                                contentItem: Label {
+                                    text: parent.text
+                                    color: theme.accentText
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+                        Slider {
+                            objectName: "inspectorDeviceBrightness"
+                            Layout.fillWidth: true
+                            from: 0
+                            to: 1
+                            stepSize: 0.01
+                            value: root.effectiveDeviceBrightness
+                            Accessible.name: qsTr("Device brightness")
+                            onMoved: daemonClient.setOutput(root.selectedDeviceId, "brightness", value)
+                        }
+                    }
+
+                    Rectangle {
+                        visible: root.selectedDevice !== null
+                        Layout.fillWidth: true
+                        height: 1
+                        color: theme.border
+                    }
+
+                    Button {
+                        objectName: "setupDeviceButton"
+                        visible: root.selectedDevice !== null
+                        flat: true
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        topPadding: 8
+                        bottomPadding: 8
+                        leftPadding: 12
+                        rightPadding: 12
+                        Layout.fillWidth: true
+                        text: qsTr("Set up device")
+                        Accessible.name: qsTr("Set up device")
+                        onClicked: root.openDeviceSetup(root.selectedDeviceId)
+                        background: Rectangle {
+                            radius: Math.max(4, theme.radius)
+                            color: parent.visualFocus || parent.hovered ? theme.selection : theme.surface
+                            border.width: parent.visualFocus ? 2 : 1
+                            border.color: parent.visualFocus ? theme.accent : theme.border
+                        }
+                        contentItem: RowLayout {
+                            spacing: 8
+                            Label {
+                                text: parent.parent.text
+                                color: theme.foreground
+                                font.pixelSize: 13
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: Qt.application.layoutDirection === Qt.RightToLeft ? "←" : "→"
+                                color: theme.secondaryText
+                                font.pixelSize: 14
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

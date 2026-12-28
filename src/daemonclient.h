@@ -25,6 +25,7 @@ class DaemonClient : public QObject
     Q_PROPERTY(QString error READ error NOTIFY changed)
 public:
     Q_INVOKABLE void startDaemon();
+    Q_INVOKABLE static bool integerParameter(const QVariantMap &spec);
     void setStartCommand(const QString &binary, const QStringList &arguments);
     using Reply = std::function<void(const QJsonObject &, const QString &)>;
     using ValueReply = std::function<void(const QJsonValue &, const QString &)>;
@@ -40,6 +41,7 @@ public:
     QVariantMap output() const { return m_output; }
     Q_INVOKABLE void setOutput(const QString &device, const QString &key, const QVariant &value);
     Q_INVOKABLE void resetOutput();
+    Q_INVOKABLE void resetDeviceOutput(const QString &device);
     Q_INVOKABLE void resetWhiteBalance();
     QVariantMap layout() const { return m_layout; }
     QString preview() const;

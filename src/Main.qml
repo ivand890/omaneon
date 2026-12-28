@@ -18,6 +18,24 @@ ApplicationWindow {
     Material.foreground: theme.foreground
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
+
+    property string page: "lights"
+    property string compactTab: "effects"
+    property string setupDeviceId: ""
+    property bool conflictsDismissed: false
+    property bool helpVisible: false
+    readonly property bool compact: width < 820 || height < 560
+
+    readonly property var selectedDevice: {
+        if (!editor.selected)
+            return null
+        for (let i = 0; i < daemonClient.devices.length; ++i) {
+            if (daemonClient.devices[i].id === editor.selected)
+                return daemonClient.devices[i]
+        }
+        return null
+    }
+
     function dynamicText(source) {
         const language = translator.language
         return translator.dynamic(source || "")
@@ -39,25 +57,17 @@ ApplicationWindow {
             return qsTr("Failed")
         return state || ""
     }
-    property bool conflictsDismissed: false
-    property bool helpVisible: false
+    function hasOutputOverrides(deviceId) {
+        const map = (daemonClient.output.devices ?? {})[deviceId] ?? {}
+        return Object.keys(map).length > 0
+    }
+
     Binding {
         target: daemonClient
         property: "previewEnabled"
         value: win.visible && win.visibility !== Window.Minimized
     }
-    onActiveFocusItemChanged: Qt.callLater(() => {
-        const item = activeFocusItem
-        const flick = page.contentItem
-        if (!item || !flick.contentItem || !item.visible)
-            return
-        const point = item.mapToItem(flick.contentItem, 0, 0)
-        if (point.y < flick.contentY)
-            flick.contentY = Math.max(0, point.y)
-        else if (point.y + item.height > flick.contentY + flick.height)
-            flick.contentY = Math.min(flick.contentHeight - flick.height,
-                                     point.y + item.height - flick.height)
-    })
+
     Shortcut {
         sequence: "?"
         onActivated: win.helpVisible = !win.helpVisible
@@ -74,161 +84,619 @@ ApplicationWindow {
         sequence: "Ctrl+Shift+Z"
         onActivated: daemonClient.redoLayout()
     }
+    Shortcut {
+        sequence: "Escape"
+        enabled: win.helpVisible
+        onActivated: win.helpVisible = false
+    }
+    Shortcut {
+        sequence: "Escape"
+        enabled: !win.helpVisible && win.page === "lights" && editor.selected.length > 0
+                 && !(win.activeFocusItem instanceof TextInput)
+        onActivated: editor.selected = ""
+    }
+
     Item {
         anchors.fill: parent
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
-        ScrollView {
-            id: page
-            objectName: "page"
-            // Material draws the bar inside the view, over the content. Give it a strip of
-            // the page margin instead: the content keeps its width whether or not it scrolls.
-            readonly property real barWidth: ScrollBar.vertical.width
+
+        ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 24
-            anchors.leftMargin: 24 - barWidth
-            anchors.rightMargin: 24 - barWidth
-            leftPadding: barWidth
-            rightPadding: barWidth
-            clip: true
-            contentWidth: availableWidth
-            ColumnLayout {
-                width: page.availableWidth
-                spacing: 16
+            spacing: 0
+
+            // Header bar: brand + Lights | Devices on the left, open center for profiles (#67),
+            // daemon status + Shortcuts on the right.
+            Rectangle {
+                objectName: "headerBar"
+                Layout.fillWidth: true
+                Layout.preferredHeight: win.compact ? 42 : 52
+                color: theme.background
+
                 RowLayout {
-                    Layout.fillWidth: true
-                    Label { text: qsTr("Omaneon"); font.pixelSize: 30; font.bold: true }
-                    Item { Layout.fillWidth: true }
+                    anchors.fill: parent
+                    anchors.leftMargin: win.compact ? 12 : 18
+                    anchors.rightMargin: win.compact ? 12 : 18
+                    spacing: win.compact ? 10 : 18
+
                     Label {
-                        objectName: "daemonStatus"
-                        text: daemonClient.connected ? qsTr("Daemon is running") : qsTr("Daemon is not running")
-                        color: daemonClient.connected ? theme.accentText : theme.secondaryText
+                        text: qsTr("Omaneon")
+                        color: theme.foreground
+                        font.pixelSize: win.compact ? 16 : 19
+                        font.bold: true
                     }
-                    Button {
-                        flat: true
-                        text: qsTr("Shortcuts")
-                        onClicked: win.helpVisible = !win.helpVisible
-                    }
-                }
-                ColumnLayout {
-                    visible: !daemonClient.connected
-                    Layout.alignment: Qt.AlignHCenter
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Item { Layout.fillHeight: true }
-                    Label {
-                        text: qsTr("Daemon is not running")
-                        font.pixelSize: 26
-                        Layout.alignment: Qt.AlignHCenter
-                    }
-                    Label {
-                        text: qsTr("Start the daemon with:\nsystemctl --user start omaneon")
-                        horizontalAlignment: Text.AlignHCenter
-                        Layout.alignment: Qt.AlignHCenter
-                    }
-                    Button {
-                        text: qsTr("Start daemon")
-                        Layout.alignment: Qt.AlignHCenter
-                        onClicked: daemonClient.startDaemon()
-                    }
-                    Label {
-                        text: win.errorText(daemonClient.error)
-                        visible: text.length > 0
-                        color: theme.error
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                    }
-                    Item { Layout.fillHeight: true }
-                }
-                RowLayout {
-                    visible: daemonClient.connected && !win.conflictsDismissed
-                             && (daemonClient.status.conflicts || []).length > 0
-                    Layout.fillWidth: true
-                    Label {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        color: theme.warning
-                        text: qsTr("Competing RGB programs: %1. Stop them to avoid corrupted lighting.")
-                            .arg((daemonClient.status.conflicts || []).map(c => c.name).join(", "))
-                    }
-                    Button {
-                        text: qsTr("Dismiss")
-                        onClicked: win.conflictsDismissed = true
-                    }
-                }
-                GridLayout {
-                    visible: daemonClient.connected
-                    columns: page.availableWidth < 900 ? 1 : 3
-                    rowSpacing: 16
-                    Layout.fillWidth: true
-                    columnSpacing: 20
-                    ColumnLayout {
-                        Layout.preferredWidth: 200
-                        Layout.fillWidth: page.availableWidth < 900
-                        Layout.alignment: Qt.AlignTop
-                        Label { text: qsTr("Effects"); font.pixelSize: 20 }
-                        ListView {
-                            id: effectList
-                            Layout.fillWidth: true
-                            Layout.preferredHeight: contentHeight
-                            interactive: false
-                            clip: true
-                            spacing: 2
-                            model: daemonClient.effects
-                            activeFocusOnTab: true
-                            Keys.onPressed: event => {
-                                if (event.key === Qt.Key_J) {
-                                    incrementCurrentIndex()
-                                    event.accepted = true
-                                } else if (event.key === Qt.Key_K) {
-                                    decrementCurrentIndex()
-                                    event.accepted = true
-                                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                                    daemonClient.selectEffect(model[currentIndex].id)
-                                    event.accepted = true
-                                }
-                            }
-                            delegate: ItemDelegate {
+
+                    RowLayout {
+                        visible: daemonClient.connected
+                        Layout.fillHeight: true
+                        spacing: 2
+                        Repeater {
+                            model: [
+                                {id: "lights", name: "navLights", label: qsTr("Lights")},
+                                {id: "devices", name: "navDevices", label: qsTr("Devices")}
+                            ]
+                            Button {
                                 required property var modelData
-                                required property int index
-                                width: ListView.view.width
-                                height: modelData.description || modelData.error ? 58 : 38
-                                highlighted: daemonClient.effect.id === modelData.id
+                                readonly property bool active: win.page === modelData.id
+                                objectName: modelData.name
+                                flat: true
+                                topInset: 0
+                                bottomInset: 0
+                                leftInset: 0
+                                rightInset: 0
+                                topPadding: 0
+                                bottomPadding: 0
+                                leftPadding: win.compact ? 10 : 14
+                                rightPadding: win.compact ? 10 : 14
+                                Layout.fillHeight: true
+                                text: modelData.label
+                                Accessible.role: Accessible.PageTab
+                                Accessible.name: modelData.label
+                                onClicked: win.page = modelData.id
                                 background: Rectangle {
-                                    color: parent.highlighted ? theme.selection : "transparent"
-                                    radius: theme.radius
-                                    border.width: effectList.activeFocus
-                                        && effectList.currentIndex === index ? 2 : 0
+                                    color: parent.hovered ? theme.surface : "transparent"
+                                    border.width: parent.visualFocus ? 2 : 0
                                     border.color: theme.accent
-                                }
-                                enabled: !modelData.error
-                                contentItem: ColumnLayout {
-                                    Label { objectName: "effectName-" + modelData.id
-                                        text: win.dynamicText(modelData.name); font.bold: true
-                                        color: theme.foreground; Layout.fillWidth: true }
-                                    Label {
-                                        text: modelData.error ? qsTr("Effect error: %1").arg(win.errorText(modelData.error))
-                                            : win.dynamicText(modelData.description)
-                                        elide: Text.ElideRight
-                                        maximumLineCount: 1
-                                        Layout.fillWidth: true
-                                        color: modelData.error ? theme.error : theme.secondaryText
+                                    Rectangle {
+                                        visible: parent.parent.active
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        height: 2
+                                        color: theme.accent
                                     }
                                 }
-                                onClicked: {
-                                    effectList.currentIndex = index
-                                    daemonClient.selectEffect(modelData.id)
+                                contentItem: Label {
+                                    text: parent.text
+                                    color: parent.active ? theme.foreground : theme.secondaryText
+                                    font.bold: parent.active
+                                    font.pixelSize: win.compact ? 13 : 14
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
                                 }
                             }
                         }
                     }
-                    ColumnLayout {
+
+                    // Open middle space reserved for profiles (#67).
+                    Item { Layout.fillWidth: true }
+
+                    RowLayout {
+                        spacing: 7
+                        Accessible.name: daemonClient.connected
+                            ? qsTr("Daemon is running") : qsTr("Daemon is not running")
+                        Rectangle {
+                            objectName: "daemonStatusDot"
+                            width: 8
+                            height: 8
+                            radius: 4
+                            color: daemonClient.connected ? theme.accent : theme.secondaryText
+                        }
+                        Label {
+                            objectName: "daemonStatus"
+                            visible: !win.compact
+                            text: daemonClient.connected
+                                ? qsTr("Daemon is running") : qsTr("Daemon is not running")
+                            color: daemonClient.connected ? theme.accentText : theme.secondaryText
+                            font.pixelSize: 13
+                        }
+                    }
+
+                    Button {
+                        objectName: "shortcutsButton"
+                        flat: true
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        topPadding: 5
+                        bottomPadding: 5
+                        leftPadding: 10
+                        rightPadding: 10
+                        text: qsTr("Shortcuts")
+                        Accessible.name: qsTr("Shortcuts")
+                        onClicked: win.helpVisible = !win.helpVisible
+                        background: Rectangle {
+                            radius: Math.max(4, theme.radius)
+                            color: parent.hovered || parent.visualFocus ? theme.surface : "transparent"
+                            border.width: parent.visualFocus ? 2 : 0
+                            border.color: theme.accent
+                        }
+                        contentItem: Label {
+                            text: parent.text
+                            color: theme.secondaryText
+                            font.pixelSize: win.compact ? 12 : 13
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: theme.border
+                }
+            }
+
+            // Competing-programs warning banner
+            Rectangle {
+                objectName: "conflictsBanner"
+                visible: daemonClient.connected && !win.conflictsDismissed
+                         && (daemonClient.status.conflicts || []).length > 0
+                Layout.fillWidth: true
+                implicitHeight: conflictsRow.implicitHeight + 12
+                color: theme.surface
+                RowLayout {
+                    id: conflictsRow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: win.compact ? 12 : 18
+                    anchors.rightMargin: win.compact ? 12 : 18
+                    spacing: 12
+                    Label {
                         Layout.fillWidth: true
-                        Layout.alignment: Qt.AlignTop
-                        Label { text: qsTr("Canvas preview"); font.pixelSize: 20 }
-                        Item {
+                        wrapMode: Text.Wrap
+                        color: theme.warning
+                        font.pixelSize: win.compact ? 12 : 13
+                        text: qsTr("Competing RGB programs: %1. Stop them to avoid corrupted lighting.")
+                            .arg((daemonClient.status.conflicts || []).map(c => c.name).join(", "))
+                    }
+                    Button {
+                        flat: true
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        topPadding: 4
+                        bottomPadding: 4
+                        leftPadding: 10
+                        rightPadding: 10
+                        text: qsTr("Dismiss")
+                        Accessible.name: qsTr("Dismiss")
+                        onClicked: win.conflictsDismissed = true
+                        background: Rectangle {
+                            radius: Math.max(4, theme.radius)
+                            color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
+                            border.width: 1
+                            border.color: parent.visualFocus ? theme.accent : theme.warning
+                        }
+                        contentItem: Label {
+                            text: parent.text
+                            color: theme.warning
+                            font.pixelSize: 12
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: theme.border
+                }
+            }
+
+            // Daemon error banner (kept instantiated so tests can inspect daemonError).
+            Rectangle {
+                objectName: "daemonErrorBanner"
+                visible: daemonClient.connected && daemonClient.error.length > 0
+                Layout.fillWidth: true
+                implicitHeight: daemonErrorLabel.implicitHeight + 12
+                color: theme.surface
+                Label {
+                    id: daemonErrorLabel
+                    objectName: "daemonError"
+                    visible: daemonClient.connected && daemonClient.error.length > 0
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: win.compact ? 12 : 18
+                    anchors.rightMargin: win.compact ? 12 : 18
+                    text: win.errorText(daemonClient.error)
+                    color: theme.error
+                    font.pixelSize: win.compact ? 12 : 13
+                    wrapMode: Text.Wrap
+                }
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: theme.border
+                }
+            }
+
+            // Disconnected / offline view
+            ColumnLayout {
+                visible: !daemonClient.connected
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 12
+                Item { Layout.fillHeight: true }
+                Label {
+                    text: qsTr("Daemon is not running")
+                    color: theme.foreground
+                    font.pixelSize: win.compact ? 20 : 26
+                    font.bold: true
+                    Layout.alignment: Qt.AlignHCenter
+                }
+                Label {
+                    text: qsTr("Start the daemon with:\nsystemctl --user start omaneon")
+                    color: theme.secondaryText
+                    horizontalAlignment: Text.AlignHCenter
+                    Layout.alignment: Qt.AlignHCenter
+                }
+                Button {
+                    text: qsTr("Start daemon")
+                    Accessible.name: qsTr("Start daemon")
+                    Layout.alignment: Qt.AlignHCenter
+                    onClicked: daemonClient.startDaemon()
+                }
+                Label {
+                    text: win.errorText(daemonClient.error)
+                    visible: text.length > 0
+                    color: theme.error
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 24
+                    Layout.rightMargin: 24
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                }
+                Item { Layout.fillHeight: true }
+            }
+
+            // Lights page: 3-column desktop or stacked-tabbed compact using the same
+            // LayoutEditor and panels so resizing never resets state or focus.
+            Item {
+                id: lightsWorkspace
+                objectName: "lightsPage"
+                visible: daemonClient.connected && win.page === "lights"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                readonly property real sidebarWidth: 236
+                readonly property real inspectorWidth: 292
+                readonly property real effectsMaxHeight: Math.floor(height * 0.46)
+                readonly property real effectsIdealHeight: effectsHeader.implicitHeight + 16
+                    + effectList.contentHeight + effectsScroll.topPadding + effectsScroll.bottomPadding + 6
+                readonly property real compactCanvasHeight: Math.max(150, Math.min(200, Math.round(height * 0.44)))
+
+                // Effects panel
+                Rectangle {
+                    id: effectsPanel
+                    objectName: "effectsPanel"
+                    color: theme.background
+                    visible: !win.compact || win.compactTab === "effects"
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    width: lightsWorkspace.sidebarWidth
+                    height: Math.min(lightsWorkspace.effectsIdealHeight, lightsWorkspace.effectsMaxHeight)
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 0
+
+                        RowLayout {
+                            id: effectsHeader
+                            visible: !win.compact
                             Layout.fillWidth: true
-                            Layout.preferredHeight: width * 200 / 320
+                            Layout.leftMargin: 14
+                            Layout.rightMargin: 14
+                            Layout.topMargin: 12
+                            Layout.bottomMargin: 4
+                            Label {
+                                text: qsTr("Effects")
+                                color: theme.secondaryText
+                                font.pixelSize: 11
+                                font.bold: true
+                                font.capitalization: Font.AllUppercase
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: String(daemonClient.effects.length)
+                                color: theme.secondaryText
+                                font.pixelSize: 11
+                            }
+                        }
+
+                        PanelScrollView {
+                            id: effectsScroll
+                            objectName: "effectsScroll"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            horizontalInset: 8
+                            verticalInset: 4
+
+                            // Assigned directly: a child would land inside another scrolling view.
+                            contentItem: ListView {
+                                id: effectList
+                                objectName: "effectList"
+                                // The view scrolls itself, so J and K keep the current row in sight.
+                                spacing: 2
+                                // Rows differ in height; creating them all keeps contentHeight exact.
+                                cacheBuffer: 10000
+                                model: daemonClient.effects
+                                activeFocusOnTab: true
+                                Keys.onPressed: event => {
+                                    if (event.key === Qt.Key_J) {
+                                        incrementCurrentIndex()
+                                        event.accepted = true
+                                    } else if (event.key === Qt.Key_K) {
+                                        decrementCurrentIndex()
+                                        event.accepted = true
+                                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                        if (currentIndex >= 0 && currentIndex < model.length && !model[currentIndex].error) {
+                                            editor.selected = ""
+                                            daemonClient.selectEffect(model[currentIndex].id)
+                                        }
+                                        event.accepted = true
+                                    }
+                                }
+                                delegate: ItemDelegate {
+                                    required property var modelData
+                                    required property int index
+                                    width: ListView.view.width
+                                    height: modelData.error ? 48 : 30
+                                    padding: 0
+                                    leftPadding: 10
+                                    rightPadding: 10
+                                    highlighted: daemonClient.effect.id === modelData.id
+                                    enabled: !modelData.error
+                                    Accessible.name: win.dynamicText(modelData.name)
+                                    background: Rectangle {
+                                        color: parent.highlighted ? theme.selection
+                                            : (parent.hovered ? theme.surface : "transparent")
+                                        radius: Math.max(4, theme.radius)
+                                        border.width: effectList.activeFocus
+                                            && effectList.currentIndex === index ? 2 : 0
+                                        border.color: theme.accent
+                                    }
+                                    contentItem: ColumnLayout {
+                                        spacing: 1
+                                        Label {
+                                            objectName: "effectName-" + modelData.id
+                                            text: win.dynamicText(modelData.name)
+                                            color: parent.parent.highlighted ? theme.accentText : theme.foreground
+                                            font.bold: parent.parent.highlighted
+                                            font.pixelSize: 13
+                                            elide: Text.ElideRight
+                                            Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            visible: !!modelData.error
+                                            text: qsTr("Effect error: %1").arg(win.errorText(modelData.error))
+                                            color: theme.error
+                                            font.pixelSize: 11
+                                            elide: Text.ElideRight
+                                            maximumLineCount: 1
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+                                    onClicked: {
+                                        effectList.currentIndex = index
+                                        editor.selected = ""
+                                        daemonClient.selectEffect(modelData.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom and right dividers in desktop mode
+                    Rectangle {
+                        visible: !win.compact
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 1
+                        color: theme.border
+                    }
+                    Rectangle {
+                        visible: !win.compact
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.right: parent.right
+                        width: 1
+                        color: theme.border
+                    }
+                }
+
+                // Devices list panel on the Lights page (takes remaining sidebar height; room for #65 zones)
+                Rectangle {
+                    id: lightsDevicesPanel
+                    objectName: "lightsDevicesPanel"
+                    color: theme.background
+                    visible: !win.compact || win.compactTab === "devices"
+                    anchors.left: parent.left
+                    anchors.top: effectsPanel.bottom
+                    anchors.bottom: parent.bottom
+                    width: lightsWorkspace.sidebarWidth
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 0
+
+                        RowLayout {
+                            visible: !win.compact
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 14
+                            Layout.rightMargin: 14
+                            Layout.topMargin: 10
+                            Layout.bottomMargin: 4
+                            Label {
+                                text: qsTr("Devices")
+                                color: theme.secondaryText
+                                font.pixelSize: 11
+                                font.bold: true
+                                font.capitalization: Font.AllUppercase
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: String(daemonClient.devices.length)
+                                color: theme.secondaryText
+                                font.pixelSize: 11
+                            }
+                        }
+
+                        PanelScrollView {
+                            id: lightsDevicesScroll
+                            objectName: "lightsDevicesScroll"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            horizontalInset: 8
+                            verticalInset: 4
+
+                            ColumnLayout {
+                                width: lightsDevicesScroll.availableWidth
+                                spacing: 2
+
+                                Label {
+                                    visible: daemonClient.devices.length === 0
+                                    text: qsTr("No devices found")
+                                    color: theme.secondaryText
+                                    font.pixelSize: 12
+                                    leftPadding: 8
+                                    topPadding: 6
+                                }
+
+                                Repeater {
+                                    model: daemonClient.devices.length
+                                    Button {
+                                        id: lightsDevItem
+                                        required property int index
+                                        readonly property var modelData: daemonClient.devices[index]
+                                        readonly property bool selected: editor.selected === modelData.id
+                                        readonly property bool hasError: (modelData.error || "").length > 0
+                                        objectName: "lightsDevice-" + modelData.id
+                                        flat: true
+                                        topInset: 0
+                                        bottomInset: 0
+                                        leftInset: 0
+                                        rightInset: 0
+                                        topPadding: 6
+                                        bottomPadding: 6
+                                        leftPadding: 10
+                                        rightPadding: 10
+                                        Layout.fillWidth: true
+                                        opacity: modelData.state === "absent" ? 0.6 : 1.0
+                                        Accessible.name: win.dynamicText(modelData.name)
+                                        onClicked: {
+                                            editor.selected = modelData.id
+                                            if (win.compact)
+                                                win.compactTab = "inspector"
+                                        }
+                                        background: Rectangle {
+                                            radius: Math.max(4, theme.radius)
+                                            color: lightsDevItem.selected ? theme.selection
+                                                : (lightsDevItem.hovered ? theme.surface : "transparent")
+                                            border.width: lightsDevItem.visualFocus ? 2 : 0
+                                            border.color: theme.accent
+                                        }
+                                        contentItem: RowLayout {
+                                            id: devItemRow
+                                            spacing: 6
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 1
+                                                Label {
+                                                    text: win.dynamicText(lightsDevItem.modelData.name)
+                                                    color: lightsDevItem.selected ? theme.accentText : theme.foreground
+                                                    font.bold: lightsDevItem.selected
+                                                    font.pixelSize: 13
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                                Label {
+                                                    text: lightsDevItem.hasError
+                                                        ? qsTr("Device error: %1").arg(win.errorText(lightsDevItem.modelData.error))
+                                                        : win.deviceStateText(lightsDevItem.modelData.state)
+                                                    color: lightsDevItem.hasError ? theme.error : theme.secondaryText
+                                                    font.pixelSize: 11
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 6
+                                                height: 6
+                                                radius: 3
+                                                color: theme.accent
+                                                visible: win.hasOutputOverrides(lightsDevItem.modelData.id)
+                                                Accessible.name: qsTr("Customized output")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        visible: !win.compact
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.right: parent.right
+                        width: 1
+                        color: theme.border
+                    }
+                }
+
+                // Center canvas workspace (ready for zoom/pan in #62)
+                ColumnLayout {
+                    id: canvasPanel
+                    objectName: "canvasPanel"
+                    spacing: 0
+                    anchors.left: effectsPanel.right
+                    anchors.right: inspectorPanel.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+
+                    Rectangle {
+                        id: stage
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        color: theme.surface
+                        clip: true
+
+                        // Clicking empty workspace outside the canvas deselects.
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: editor.selected = ""
+                        }
+
+                        Item {
+                            readonly property real pad: win.compact ? 8 : 22
+                            readonly property real availW: Math.max(80, stage.width - pad * 2)
+                            readonly property real availH: Math.max(50, stage.height - pad * 2)
+                            width: Math.min(availW, availH * 320 / 200)
+                            height: width * 200 / 320
+                            anchors.centerIn: parent
+
                             LayoutEditor {
                                 id: editor
                                 objectName: "layoutEditor"
@@ -236,9 +704,14 @@ ApplicationWindow {
                                 client: daemonClient
                                 textTranslator: translator
                                 accent: theme.accent
+                                compact: win.compact
                                 activeFocusOnTab: true
                                 LayoutMirroring.enabled: false
                                 LayoutMirroring.childrenInherit: true
+                                onSelectedChanged: {
+                                    if (win.compact && selected.length > 0)
+                                        win.compactTab = "inspector"
+                                }
                                 Keys.onPressed: event => {
                                     const alt = (event.modifiers & Qt.AltModifier) !== 0
                                     const shift = (event.modifiers & Qt.ShiftModifier) !== 0
@@ -283,253 +756,308 @@ ApplicationWindow {
                                     }
                                 }
                             }
+
                             Rectangle {
                                 anchors.fill: parent
                                 color: "transparent"
-                                border.width: 1
-                                border.color: theme.border
+                                border.width: editor.activeFocus ? 2 : 1
+                                border.color: editor.activeFocus ? theme.accent : theme.border
                             }
                         }
-                        Label {
-                            text: qsTr("320 × 200 · %1 · %2 ms")
-                                .arg(daemonClient.status.renderBackend ?? "")
-                                .arg(Number(daemonClient.status.renderMs ?? 0).toFixed(2))
-                            color: theme.secondaryText
-                        }
                     }
-                    ColumnLayout {
-                        Layout.preferredWidth: 260
-                        Layout.fillWidth: page.availableWidth < 900
-                        Layout.alignment: Qt.AlignTop
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            Label { text: qsTr("Placement"); font.pixelSize: 20 }
+
+                    // Canvas bottom bar: contextual hint, render info, and Reset all
+                    Rectangle {
+                        objectName: "canvasBar"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: win.compact ? 28 : 34
+                        color: theme.background
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            height: 1
+                            color: theme.border
+                        }
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: win.compact ? 10 : 14
+                            anchors.rightMargin: win.compact ? 10 : 14
+                            spacing: 10
                             Label {
-                                text: editor.selected || qsTr("Select a device on the canvas")
+                                visible: !win.compact
+                                text: editor.selected.length === 0
+                                    ? qsTr("Select a device to place it")
+                                    : qsTr("Click empty canvas or press Esc for effect settings")
+                                color: theme.secondaryText
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
                                 Layout.fillWidth: true
+                            }
+                            Label {
+                                objectName: "renderMeta"
+                                text: qsTr("320 × 200 · %1 · %2 ms")
+                                    .arg(daemonClient.status.renderBackend ?? "")
+                                    .arg(Number(daemonClient.status.renderMs ?? 0).toFixed(2))
+                                color: theme.secondaryText
+                                font.pixelSize: win.compact ? 11 : 12
+                                Layout.fillWidth: win.compact
                                 elide: Text.ElideRight
                             }
-                            Repeater {
-                                model: editor.selected.length === 0 ? [] : [
-                                    {field: "x", label: qsTr("X")},
-                                    {field: "y", label: qsTr("Y")},
-                                    {field: "width", label: qsTr("Width")},
-                                    {field: "height", label: qsTr("Height")},
-                                    {field: "rotation", label: qsTr("Rotation")}
-                                ]
-                                RowLayout {
-                                    required property var modelData
-                                    Layout.fillWidth: true
-                                    Label { text: modelData.label; Layout.preferredWidth: 85 }
-                                    ModelTextField {
-                                        Layout.fillWidth: true
-                                        enabled: editor.selected.length > 0
-                                        objectName: "placement-" + modelData.field
-                                        modelText: Number(editor.placement[modelData.field] ?? 0).toFixed(4)
-                                        validator: DoubleValidator { locale: "C" }
-                                        onCommitted: value => editor.edit(modelData.field, Number(value))
-                                        Accessible.name: modelData.label
-                                    }
-                                }
-                            }
-                            RowLayout {
-                                visible: editor.selected.length > 0
-                                Button {
-                                    flat: true
-                                    text: qsTr("Reset")
-                                    enabled: editor.selected.length > 0
-                                    onClicked: daemonClient.resetPlacement(editor.selected)
-                                }
-                                Button {
-                                    flat: true
-                                    text: qsTr("Reset all")
-                                    onClicked: daemonClient.resetPlacement()
-                                }
-                            }
-                            Label { text: qsTr("Output"); font.pixelSize: 20 }
-                            OutputControls { }
                             Button {
-                                id: whiteBalanceToggle
-                                objectName: "whiteBalanceToggle"
-                                text: qsTr("White balance") + (checked ? " ▾" : " ▸")
-                                checkable: true
-                                checked: false
-                                Accessible.expanded: checked
-                            }
-                            ColumnLayout {
-                                visible: whiteBalanceToggle.checked
-                                Layout.fillWidth: true
-                                OutputControls { whiteBalance: true }
-                                Button {
-                                    text: qsTr("Reset white balance")
-                                    onClicked: daemonClient.resetWhiteBalance()
-                                }
-                            }
-                            Button {
-                                text: qsTr("Reset output defaults")
-                                onClicked: daemonClient.resetOutput()
-                            }
-                            Label {
-                                text: qsTr("Preview shows effect colors before LED correction.")
-                                color: theme.secondaryText
-                                Layout.fillWidth: true
-                                wrapMode: Text.Wrap
-                                font.pixelSize: 12
-                            }
-                            Label { text: qsTr("Effect parameters"); font.pixelSize: 20 }
-                            Repeater {
-                                model: (daemonClient.effect.parameters ?? []).length
-                                ParameterControl {
-                                    required property int index
-                                    spec: daemonClient.effect.parameters[index]
-                                }
-                            }
-                        }
-                    }
-                }
-                Label {
-                    visible: daemonClient.connected
-                    text: qsTr("Devices")
-                    font.pixelSize: 20
-                }
-                ColumnLayout {
-                    visible: daemonClient.connected
-                    Layout.fillWidth: true
-                    GridLayout {
-                        Layout.fillWidth: true
-                        columns: Math.max(1, Math.floor(page.availableWidth / 360))
-                        Label { visible: daemonClient.devices.length === 0; text: qsTr("No devices found") }
-                        Repeater {
-                            model: daemonClient.devices.length
-                            Frame {
-                                id: deviceFrame
-                                required property int index
-                                property var modelData: daemonClient.devices[index]
-                                readonly property bool absent: modelData ? modelData.state === "absent" : false
-                                objectName: "deviceCard-" + deviceFrame.modelData.id
-                                opacity: absent ? 0.55 : 1.0
-                                Material.background: theme.surface
-                                Material.foreground: theme.foreground
+                                objectName: "resetAllPlacementButton"
+                                flat: true
+                                topInset: 0
+                                bottomInset: 0
+                                leftInset: 0
+                                rightInset: 0
+                                topPadding: 3
+                                bottomPadding: 3
+                                leftPadding: 10
+                                rightPadding: 10
+                                text: qsTr("Reset all")
+                                Accessible.name: qsTr("Reset all")
+                                onClicked: daemonClient.resetPlacement()
                                 background: Rectangle {
-                                    radius: theme.radius
-                                    color: theme.surface
+                                    radius: Math.max(4, theme.radius)
+                                    color: parent.hovered || parent.visualFocus ? theme.surface : "transparent"
                                     border.width: 1
-                                    border.color: theme.border
+                                    border.color: parent.visualFocus ? theme.accent : theme.border
                                 }
-                                Layout.fillWidth: true
-                                Layout.maximumWidth: 420
-                                Layout.alignment: Qt.AlignTop
-                                ColumnLayout {
-                                    anchors.fill: parent
-                                    Label {
-                                        objectName: "deviceName-" + deviceFrame.modelData.id
-                                        text: qsTr("%1 · %2 · %3 LEDs").arg(win.dynamicText(modelData.name))
-                                            .arg(win.deviceStateText(modelData.state))
-                                            .arg(modelData.leds.length)
-                                        font.bold: true
-                                        Layout.fillWidth: true
-                                        wrapMode: Text.Wrap
-                                    }
-                                    Label {
-                                        visible: modelData.error.length > 0
-                                        objectName: "deviceError-" + deviceFrame.modelData.id
-                                        text: qsTr("Device error: %1").arg(win.errorText(modelData.error))
-                                        color: theme.error
-                                        Layout.fillWidth: true
-                                        wrapMode: Text.Wrap
-                                    }
-                                    ColumnLayout {
-                                        objectName: "deviceParameters-" + deviceFrame.modelData.id
-                                        enabled: !deviceFrame.absent
-                                        Repeater {
-                                            model: deviceFrame.modelData.parameters.length
-                                            ParameterControl {
-                                                required property int index
-                                                spec: deviceFrame.modelData.parameters[index]
-                                                deviceId: deviceFrame.modelData.id
-                                                Layout.preferredWidth: 240
-                                            }
-                                        }
-                                    }
-                                    Button {
-                                        id: advancedToggle
-                                        objectName: "advanced-" + deviceFrame.modelData.id
-                                        text: qsTr("Advanced") + (checked ? " ▾" : " ▸")
-                                        checkable: true
-                                        checked: false
-                                        Accessible.expanded: checked
-                                        RowLayout {
-                                            anchors.right: parent.right
-                                            anchors.rightMargin: 8
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            Rectangle {
-                                                width: 6
-                                                height: 6
-                                                radius: 3
-                                                color: theme.accent
-                                                visible: Object.keys((daemonClient.output.devices ?? {})[
-                                                    deviceFrame.modelData.id] ?? {}).length > 0
-                                                Accessible.name: qsTr("Customized output")
-                                            }
-                                        }
-                                    }
-                                    ColumnLayout {
-                                        visible: advancedToggle.checked
-                                        Layout.fillWidth: true
-                                        Label {
-                                            text: qsTr("Match this device to the others: lower the channel that looks "
-                                                + "too strong.")
-                                            color: theme.secondaryText
-                                            Layout.fillWidth: true
-                                            wrapMode: Text.Wrap
-                                            font.pixelSize: 12
-                                        }
-                                        OutputControls { deviceId: deviceFrame.modelData.id }
-                                        Label { text: qsTr("White balance"); font.bold: true }
-                                        OutputControls {
-                                            deviceId: deviceFrame.modelData.id
-                                            whiteBalance: true
-                                        }
-                                    }
+                                contentItem: Label {
+                                    text: parent.text
+                                    color: theme.foreground
+                                    font.pixelSize: win.compact ? 11 : 12
+                                    verticalAlignment: Text.AlignVCenter
                                 }
                             }
                         }
                     }
                 }
-                Label {
-                    objectName: "daemonError"
-                    visible: daemonClient.error.length > 0
-                    text: win.errorText(daemonClient.error)
-                    color: theme.error
-                    Layout.fillWidth: true
-                    wrapMode: Text.Wrap
+
+                // Compact tab bar below canvas
+                Rectangle {
+                    id: compactTabBar
+                    objectName: "compactTabs"
+                    visible: win.compact
+                    color: theme.background
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: canvasPanel.bottom
+                    height: 34
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        height: 1
+                        color: theme.border
+                    }
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        height: 1
+                        color: theme.border
+                    }
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        spacing: 4
+                        Repeater {
+                            model: [
+                                {id: "effects", name: "compactTabEffects", label: qsTr("Effects")},
+                                {id: "devices", name: "compactTabDevices", label: qsTr("Devices")},
+                                {id: "inspector", name: "compactTabInspector",
+                                 label: editor.selected.length > 0 ? qsTr("Selected device") : qsTr("Effect")}
+                            ]
+                            Button {
+                                required property var modelData
+                                readonly property bool active: win.compactTab === modelData.id
+                                objectName: modelData.name
+                                flat: true
+                                topInset: 0
+                                bottomInset: 0
+                                leftInset: 0
+                                rightInset: 0
+                                topPadding: 0
+                                bottomPadding: 0
+                                leftPadding: 12
+                                rightPadding: 12
+                                Layout.fillHeight: true
+                                text: modelData.label
+                                Accessible.role: Accessible.PageTab
+                                Accessible.name: modelData.label
+                                onClicked: win.compactTab = modelData.id
+                                background: Rectangle {
+                                    color: parent.hovered ? theme.surface : "transparent"
+                                    border.width: parent.visualFocus ? 2 : 0
+                                    border.color: theme.accent
+                                    Rectangle {
+                                        visible: parent.parent.active
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.bottom: parent.bottom
+                                        height: 2
+                                        color: theme.accent
+                                    }
+                                }
+                                contentItem: Label {
+                                    text: parent.text
+                                    color: parent.active ? theme.foreground : theme.secondaryText
+                                    font.bold: parent.active
+                                    font.pixelSize: 12
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+
+                // Right contextual inspector
+                InspectorPanel {
+                    id: inspectorPanel
+                    objectName: "inspectorPanel"
+                    editor: editor
+                    compact: win.compact
+                    selectedDeviceId: editor.selected
+                    selectedDevice: win.selectedDevice
+                    visible: !win.compact || win.compactTab === "inspector"
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    width: lightsWorkspace.inspectorWidth
+                    onOpenDeviceSetup: deviceId => {
+                        win.setupDeviceId = deviceId
+                        win.page = "devices"
+                    }
+
+                    Rectangle {
+                        visible: !win.compact
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.left: parent.left
+                        width: 1
+                        color: theme.border
+                    }
+                }
+
+                states: State {
+                    name: "compact"
+                    when: win.compact
+                    AnchorChanges {
+                        target: canvasPanel
+                        anchors.left: lightsWorkspace.left
+                        anchors.right: lightsWorkspace.right
+                        anchors.top: lightsWorkspace.top
+                        anchors.bottom: undefined
+                    }
+                    PropertyChanges {
+                        target: canvasPanel
+                        height: lightsWorkspace.compactCanvasHeight
+                    }
+                    AnchorChanges {
+                        target: effectsPanel
+                        anchors.left: lightsWorkspace.left
+                        anchors.right: lightsWorkspace.right
+                        anchors.top: compactTabBar.bottom
+                        anchors.bottom: lightsWorkspace.bottom
+                    }
+                    AnchorChanges {
+                        target: lightsDevicesPanel
+                        anchors.left: lightsWorkspace.left
+                        anchors.right: lightsWorkspace.right
+                        anchors.top: compactTabBar.bottom
+                        anchors.bottom: lightsWorkspace.bottom
+                    }
+                    AnchorChanges {
+                        target: inspectorPanel
+                        anchors.left: lightsWorkspace.left
+                        anchors.right: lightsWorkspace.right
+                        anchors.top: compactTabBar.bottom
+                        anchors.bottom: lightsWorkspace.bottom
+                    }
                 }
             }
+
+            // Separate Devices page (master-detail, All devices first)
+            DevicesPage {
+                id: devicesPage
+                objectName: "devicesPage"
+                visible: daemonClient.connected && win.page === "devices"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                compact: win.compact
+                selectedDeviceId: win.setupDeviceId
+                onSelectDevice: deviceId => win.setupDeviceId = deviceId
+            }
         }
+
+        // Shortcuts overlay
         Rectangle {
-            objectName: "shortcutHelp"
-            anchors.centerIn: parent
-            width: Math.min(510, parent.width - 24)
-            height: 400
-            radius: theme.radius
-            color: theme.surface
-            border.color: theme.accent
+            anchors.fill: parent
+            color: Qt.alpha(theme.background, 0.72)
             visible: win.helpVisible
-            Label {
-                objectName: "shortcutHelpLabel"
+            MouseArea {
+                anchors.fill: parent
+                onClicked: win.helpVisible = false
+            }
+            Rectangle {
+                objectName: "shortcutHelp"
                 anchors.centerIn: parent
-                color: theme.foreground
-                text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices\n"
-                    + "Ctrl+Tab — Leave canvas for controls\n"
-                    + "Arrows — Move (Shift: ×5, Alt: fine)\n"
-                    + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
-                    + "W / H — Shrink width / height (Shift: grow)\n"
-                    + "0 — Reset; Escape — Deselect\n"
-                    + "Ctrl+Z — Undo; Ctrl+Shift+Z — Redo\n"
-                    + "Drag handles — Resize / rotate\n"
-                    + "Alt — Disable snapping; Shift — Lock aspect ratio\n"
-                    + "? — Show shortcuts; Q — Quit")
-                lineHeight: 1.4
+                width: Math.min(510, parent.width - 24)
+                height: Math.min(410, parent.height - 24)
+                radius: Math.max(6, theme.radius)
+                color: theme.surface
+                border.width: 1
+                border.color: theme.accent
+                MouseArea {
+                    anchors.fill: parent
+                }
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 10
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label {
+                            text: qsTr("Keyboard shortcuts")
+                            color: theme.foreground
+                            font.pixelSize: 16
+                            font.bold: true
+                            Layout.fillWidth: true
+                        }
+                        Button {
+                            flat: true
+                            text: qsTr("Close")
+                            Accessible.name: qsTr("Close")
+                            onClicked: win.helpVisible = false
+                        }
+                    }
+                    Label {
+                        objectName: "shortcutHelpLabel"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        verticalAlignment: Text.AlignVCenter
+                        wrapMode: Text.Wrap
+                        color: theme.foreground
+                        text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices\n"
+                            + "Ctrl+Tab — Leave canvas for controls\n"
+                            + "Arrows — Move (Shift: ×5, Alt: fine)\n"
+                            + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
+                            + "W / H — Shrink width / height (Shift: grow)\n"
+                            + "0 — Reset; Escape — Deselect\n"
+                            + "Ctrl+Z — Undo; Ctrl+Shift+Z — Redo\n"
+                            + "Drag handles — Resize / rotate\n"
+                            + "Alt — Disable snapping; Shift — Lock aspect ratio\n"
+                            + "J / K — Next / previous effect; Enter — Apply effect\n"
+                            + "? — Show shortcuts; Q — Quit")
+                        lineHeight: 1.4
+                    }
+                }
             }
         }
     }

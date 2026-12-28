@@ -181,6 +181,35 @@ owns geometry and edits. Drag edits update locally immediately, coalesce every
 during a drag, while edits are queued/in flight, or after a newer local edit.
 The next successful poll reflects changes from other clients.
 
+## Window
+
+The Qt Quick window (`Main.qml`, `InspectorPanel.qml`, `DevicesPage.qml`,
+`ParameterControl.qml`, `OutputControls.qml`, `ModelTextField.qml` and
+`PanelScrollView.qml`) separates day-to-day lighting control from rarely changed
+hardware setup across two pages switched from the header (`Lights` and `Devices`).
+Warnings (competing RGB programs and daemon errors) sit in banners directly below
+the header.
+
+On the `Lights` page at desktop sizes (e.g. 1160 × 800), a left sidebar holds a
+compact single-line `Effects` list sized to its content above a `Devices` list;
+the center workspace keeps the 16:10 `LayoutEditor` canvas centered above a bottom
+bar with contextual hint, render timing and `Reset all`; and the right contextual
+inspector shows the active effect's description, parameters and global brightness
+when nothing is selected, or the selected device's full name, state, placement
+fields, `Reset placement`, per-device brightness (with inheritance status) and
+`Set up device →` jump when a device is selected. Clicking empty canvas or
+pressing `Escape` deselects. In compact layouts (640 × 460), the canvas stays on
+top while `Effects`, `Devices` and the inspector become tabs below, reusing the
+same `LayoutEditor` instance; unselected canvas labels are hidden and small boxes
+use compact corner handles.
+
+The `Devices` page uses a master-detail layout with `All devices` (global output
+correction and white balance) above a divider followed by individual devices.
+Integer plugin parameters (`step: 1`) render as `SpinBox` grids and display
+`Automatic` when `min === -1` and the value is `-1`. Every scrolling panel uses
+`PanelScrollView` to reserve vertical scrollbar space on both edges so scrollbars
+never overlap controls in LTR or RTL layouts.
+
 ## Device plugins
 
 One JavaScript file per device or device family, in `plugins/` (bundled) or

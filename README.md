@@ -5,7 +5,7 @@ across a shared canvas and samples it at each LED's position; the Qt Quick windo
 lets you choose effects and arrange devices. Lighting keeps running when you close
 the window and is restored after suspend.
 
-![Omaneon with Rainbow wave and a selected virtual strip](docs/screenshot.png)
+![Omaneon Lights view with Rainbow wave and a selected device](docs/screenshot.png)
 
 ## Supported devices
 
@@ -97,8 +97,11 @@ rejoined with `omaneon layout rejoin <id>`.
 Daemon commands normally exit 0 on success, 3 when unavailable, 1 on request
 failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 
-In the window, select a device on the canvas, drag or resize it, or edit its
-placement numerically. Press `?` for keyboard shortcuts.
+In the window, the **Lights** view centers the canvas between the Effects/Devices
+sidebar and a contextual inspector (effect parameters and global brightness when
+nothing is selected; placement, device brightness and a **Set up device** jump
+when a device is selected). Select a device on the canvas or in the list, drag or
+resize it, or edit its placement numerically. Press `?` for keyboard shortcuts.
 
 | Shortcut | Action |
 |---|---|
@@ -115,6 +118,8 @@ placement numerically. Press `?` for keyboard shortcuts.
 | Drag handles | Resize / rotate |
 | Alt | Disable snapping |
 | Shift | Lock aspect ratio |
+| J / K | Next / previous effect (in the effects list) |
+| Enter | Apply effect (in the effects list) |
 | ? | Show shortcuts |
 | Q | Quit |
 
@@ -161,8 +166,9 @@ identities rather than arbitrary GPUs. Disable SMBus with `{"smbus":false}` in
 `config.json`, or `OMANEON_SMBUS=0` in the daemon environment, then restart.
 
 **Colors look pale?** LED output uses gamma 2.2 by default to keep mid-tones and
-pastels from washing out. In Output, adjust gamma (1–3), saturation (0–2) and
-brightness (0–1); reset restores 2.2, 1 and 1. Gamma 1 disables the transfer curve.
+pastels from washing out. On the **Devices** page under **All devices**, adjust
+gamma (1–3), saturation (0–2) and brightness (0–1); **Reset output defaults**
+restores 2.2, 1 and 1. Gamma 1 disables the transfer curve.
 Saturation boosts or softens chroma, and brightness scales the final LED intensity.
 Each device can inherit global values or override individual controls. The canvas
 preview and LED dots show effect colors before correction. For example:
@@ -170,11 +176,13 @@ preview and LED dots show effect colors before correction. For example:
 `omaneon output --device virtual:0 gamma=2.0`, then
 `omaneon output --device virtual:0 gamma=inherit` to follow global gamma again.
 
-**Devices show different tones?** Open a device card's Advanced section and adjust
-White balance (red, green and blue, 0–1). Lower the channel that looks too strong
-to match the other devices. Plugin parameters stay at the top of each card;
-global Saturation remains visible in Output. Global White balance is collapsed
-by default and has its own reset. For example:
+**Devices show different tones?** Open the **Devices** page, choose a device (or
+click **Set up device →** from the inspector), and adjust **White balance** (red,
+green and blue, 0–1). Lower the channel that looks too strong to match the other
+devices; **Inherit all** clears every per-device override. Plugin parameters
+(such as LED counts and idle color) stay at the top of the device's setup view,
+while global output defaults and global white balance live under **All devices**.
+For example:
 `omaneon output --device virtual:0 red=0.85 green=1 blue=0.9`.
 Use `red=inherit` with `--device` to follow the global red gain again.
 

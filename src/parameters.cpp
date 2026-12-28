@@ -44,6 +44,15 @@ bool Parameters::value(const QVariantMap &spec, const QVariant &value)
     return true;
 }
 
+bool Parameters::integer(const QVariantMap &spec)
+{
+    // Valid values are min + n * step, so both must be whole for every value to be whole.
+    const double step = spec.value("step", 0).toDouble();
+    const double min = spec.value("min", 0).toDouble();
+    return spec.value("type").toString() == "number" && step >= 1
+        && step == std::floor(step) && min == std::floor(min);
+}
+
 bool Parameters::themeKey(const QVariant &value)
 {
     return value.metaType().id() == QMetaType::QString

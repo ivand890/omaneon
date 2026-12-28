@@ -2,12 +2,16 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-ColumnLayout {
+GridLayout {
     id: root
     property string deviceId: ""
     property bool whiteBalance: false
+    columns: 1
+    columnSpacing: 20
+    rowSpacing: 8
     readonly property var overrides: (daemonClient.output.devices ?? {})[deviceId] ?? {}
     Layout.fillWidth: true
+
     Repeater {
         model: root.whiteBalance ? [
             {key: "red", label: qsTr("Red"), min: 0, max: 1, fallback: 1},
@@ -26,14 +30,30 @@ ColumnLayout {
                 ? root.overrides[modelData.key]
                 : (daemonClient.output[modelData.key] ?? modelData.fallback)
             Layout.fillWidth: true
+            spacing: 2
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: control.modelData.label; Layout.fillWidth: true }
-                Label { text: Number(control.effective).toFixed(2) }
+                spacing: 6
+                Label {
+                    text: control.modelData.label
+                    color: theme.foreground
+                    font.pixelSize: 13
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+                Label {
+                    text: Number(control.effective).toFixed(2)
+                    color: theme.secondaryText
+                    font.pixelSize: 12
+                }
                 CheckBox {
+                    objectName: "inherit-" + root.deviceId + "-" + control.modelData.key
                     visible: root.deviceId.length > 0
                     text: qsTr("Inherit")
+                    font.pixelSize: 12
+                    padding: 0
                     checked: control.inherited
+                    Accessible.name: qsTr("Inherit %1").arg(control.modelData.label)
                     onClicked: daemonClient.setOutput(root.deviceId, control.modelData.key,
                         checked ? null : control.effective)
                 }

@@ -36,7 +36,7 @@ void LayoutEditor::setClient(DaemonClient *client)
     m_client = client;
     if (client) {
         m_image = client->previewImage();
-        connect(client, &DaemonClient::changed, this, &LayoutEditor::changed);
+        connect(client, &DaemonClient::changed, this, &LayoutEditor::clientChanged);
         connect(client, &DaemonClient::previewChanged, this, [this] {
             m_image = m_client->previewImage();
             update();
@@ -82,8 +82,72 @@ QMap<QString, Placement> LayoutEditor::placements() const
 
 void LayoutEditor::setSelected(const QString &id)
 {
+    if (m_selected == id) {
+        return;
+    }
     m_selected = id;
+    m_selectedPlaced = m_client && m_client->layout().contains(id);
+    emit selectedChanged();
     emit changed();
+}
+
+void LayoutEditor::clientChanged()
+{
+    const bool placed = m_client->layout().contains(m_selected);
+    // An unplugged device without a saved placement leaves the layout. A device can also be
+    // selected before the first layout arrives, so only a lost entry clears the selection.
+    if (m_selectedPlaced && !placed) {
+        setSelected(QString());
+        return;
+    }
+    m_selectedPlaced = placed;
+    emit changed();
+}
+
+void LayoutEditor::setCompact(bool compact)
+{
+    if (m_compact == compact) {
+        return;
+    }
+    m_compact = compact;
+    emit changed();
+}
+
+bool LayoutEditor::isSmallBox(const Placement &p) const
+{
+    return qMin(p.width * width(), p.height * height()) < 48.0;
+}
+
+QPointF LayoutEditor::rotationHandle(const Placement &p) const
+{
+    // Keep the handle a usable distance from the resize handles, however thin the box is.
+    const double side = QLineF(pixel(Layout::map(p, {0.5, 0})), pixel(Layout::map(p, {0.5, 1}))).length();
+    const double offset = qMax(0.15, 18.0 / qMax(1.0, side));
+    const QPointF above(0.5, -offset);
+    const QPointF below(0.5, 1 + offset);
+    const auto reachable = [&](const QPointF &local) {
+        return boundingRect().contains(pixel(Layout::map(p, local)));
+    };
+    return !reachable(above) && reachable(below) ? below : above;
+}
+
+QList<QPointF> LayoutEditor::handlesFor(const Placement &p) const
+{
+    QList<QPointF> handles{
+        {0, 0}, {1, 0}, {1, 1}, {0, 1}, rotationHandle(p)
+    };
+    // Omit edge-midpoint handles on small boxes so corners remain usable without covering the box.
+    const double boxWidth = p.width * width();
+    const double boxHeight = p.height * height();
+    if (boxWidth >= 56.0) {
+        handles.append({0.5, 0});
+        handles.append({0.5, 1});
+    }
+    if (boxHeight >= 56.0) {
+        handles.append({1, 0.5});
+        handles.append({0, 0.5});
+    }
+    return handles;
 }
 
 void LayoutEditor::cycle(int direction)
@@ -154,16 +218,21 @@ void LayoutEditor::paint(QPainter *painter)
 {
     painter->setRenderHint(QPainter::Antialiasing);
     painter->drawImage(boundingRect(), m_image);
-    auto drawLabel = [&](const QRectF &box, const QString &text) {
+    auto drawLabel = [&](const QPointF &center, double yOffset, const QString &text) {
         const QFontMetricsF metrics(painter->font());
-        const QString elided = metrics.elidedText(text, Qt::ElideRight, box.width() - 12);
-        const QRectF tight = metrics.boundingRect(box, Qt::AlignCenter, elided);
-        const QRectF pill = tight.adjusted(-6, -2, 6, 2);
+        const double maxWidth = qMin(m_compact ? 160.0 : 200.0, qMax(40.0, width() - 12.0));
+        const QString elided = metrics.elidedText(text, Qt::ElideRight, maxWidth - 12.0);
+        const double textWidth = metrics.horizontalAdvance(elided);
+        const double pillWidth = qMin(maxWidth, textWidth + 12.0);
+        const double pillHeight = qMax(18.0, metrics.height() + 4.0);
+        const double left = qBound(4.0, center.x() - pillWidth / 2.0, qMax(4.0, width() - pillWidth - 4.0));
+        const double top = qBound(4.0, center.y() + yOffset, qMax(4.0, height() - pillHeight - 4.0));
+        const QRectF pill(left, top, pillWidth, pillHeight);
         painter->setPen(QPen(QColor(255, 255, 255, 210), 1));
         painter->setBrush(QColor(16, 16, 20, 225));
         painter->drawRoundedRect(pill, 4, 4);
         painter->setPen(Qt::white);
-        painter->drawText(box, Qt::AlignCenter, elided);
+        painter->drawText(pill, Qt::AlignCenter, elided);
     };
     const auto all = placements();
     for (auto it = all.begin(); it != all.end(); ++it) {
@@ -200,6 +269,7 @@ void LayoutEditor::paint(QPainter *painter)
         }
         const auto sourceName = entry.value("name", it.key()).toString();
         QString name = m_translator ? m_translator->dynamic(sourceName) : sourceName;
+        const double dotRadius = m_compact ? 3.0 : 4.0;
         for (const auto &value : absent ? QVariantList{} : m_client->devices()) {
             const auto device = QJsonObject::fromVariantMap(value.toMap());
             if (device.value("id") != it.key()) {
@@ -214,30 +284,48 @@ void LayoutEditor::paint(QPainter *painter)
                                          qBound(0, int(point.y() * m_image.height()), m_image.height() - 1));
                 const QPointF dot = pixel(point);
                 painter->setBrush(Qt::NoBrush);
-                painter->setPen(QPen(Qt::black, 3));
-                painter->drawEllipse(dot, 4, 4);
-                painter->setPen(QPen(Qt::white, 1.5));
+                painter->setPen(QPen(Qt::black, m_compact ? 2.4 : 3.0));
+                painter->drawEllipse(dot, dotRadius, dotRadius);
+                painter->setPen(QPen(Qt::white, m_compact ? 1.2 : 1.5));
                 painter->setBrush(color);
-                painter->drawEllipse(dot, 4, 4);
+                painter->drawEllipse(dot, dotRadius, dotRadius);
             }
         }
-        const auto center = pixel(Layout::map(it.value(), {0.5, 0.5}));
-        drawLabel(QRectF(center.x() - 110, center.y() - 22, 220, 20), name);
-        if (absent) {
-            drawLabel(QRectF(center.x() - 110, center.y() + 2, 220, 20), tr("not connected"));
+        if (!m_compact || selected) {
+            const auto center = pixel(Layout::map(it.value(), {0.5, 0.5}));
+            double yOffset = -22.0;
+            if (selected && (m_compact || isSmallBox(it.value()))) {
+                // Keep the selected label clear of small-box LEDs and the rotation handle.
+                const double boxBottom = pixel(Layout::map(it.value(), {0.5, 1.0})).y();
+                const double boxTop = pixel(Layout::map(it.value(), {0.5, 0.0})).y();
+                const double rotY = pixel(Layout::map(it.value(), rotationHandle(it.value()))).y();
+                const double top = qMin(qMin(boxTop, boxBottom), rotY);
+                const double bottom = qMax(qMax(boxTop, boxBottom), rotY);
+                if (top - 30.0 < 4.0 && bottom + 26.0 <= height() - 4.0) {
+                    yOffset = (bottom + 8.0) - center.y();
+                } else {
+                    yOffset = (top - 26.0) - center.y();
+                }
+            }
+            drawLabel(center, yOffset, name);
+            if (absent) {
+                drawLabel(center, 2.0, tr("not connected"));
+            }
         }
         if (selected) {
             painter->setPen(Qt::NoPen);
-            for (const auto &local : {QPointF(0, 0), QPointF(0.5, 0), QPointF(1, 0),
-                                      QPointF(1, 0.5), QPointF(1, 1), QPointF(0.5, 1),
-                                      QPointF(0, 1), QPointF(0, 0.5), QPointF(0.5, -0.15)}) {
+            const bool compactHandle = m_compact || isSmallBox(it.value());
+            const double outer = compactHandle ? 4.5 : 6.5;
+            const double middle = compactHandle ? 3.5 : 5.2;
+            const double inner = compactHandle ? 2.5 : 3.8;
+            for (const auto &local : handlesFor(it.value())) {
                 const QPointF handle = pixel(Layout::map(it.value(), local));
                 painter->setBrush(Qt::black);
-                painter->drawEllipse(handle, 6.5, 6.5);
+                painter->drawEllipse(handle, outer, outer);
                 painter->setBrush(Qt::white);
-                painter->drawEllipse(handle, 5.2, 5.2);
+                painter->drawEllipse(handle, middle, middle);
                 painter->setBrush(m_accent);
-                painter->drawEllipse(handle, 3.8, 3.8);
+                painter->drawEllipse(handle, inner, inner);
             }
         }
     }
@@ -251,14 +339,15 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
     m_rotating = false;
     bool handle = false;
     if (!m_selected.isEmpty()) {
-        for (const auto &local : {QPointF(0, 0), QPointF(0.5, 0), QPointF(1, 0),
-                                  QPointF(1, 0.5), QPointF(1, 1), QPointF(0.5, 1),
-                                  QPointF(0, 1), QPointF(0, 0.5), QPointF(0.5, -0.15)}) {
-            if (QLineF(point, pixel(Layout::map(current(), local))).length() < 10) {
+        const auto cur = current();
+        double nearest = (m_compact || isSmallBox(cur)) ? 8.0 : 10.0;
+        for (const auto &local : handlesFor(cur)) {
+            const double distance = QLineF(point, pixel(Layout::map(cur, local))).length();
+            if (distance < nearest) {
+                nearest = distance;
                 handle = true;
-                m_rotating = local.y() < 0;
+                m_rotating = local.y() < 0 || local.y() > 1;
                 m_edges = {local.x() * 2 - 1, local.y() * 2 - 1};
-                break;
             }
         }
     }

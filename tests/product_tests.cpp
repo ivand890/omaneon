@@ -1942,6 +1942,13 @@ export function Shutdown() {}
             }
             return nullptr;
         };
+        auto clickItem = [&](const QString &name) {
+            auto *item = findItem(window->contentItem(), name);
+            QVERIFY2(item, qPrintable("Missing item: " + name));
+            QTRY_VERIFY2(item->isVisible(), qPrintable("Hidden item: " + name));
+            const auto pt = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt.toPoint());
+        };
         auto *toggle = findItem(window->contentItem(), "themeToggle");
         QVERIFY(toggle);
         QVERIFY(toggle->property("checked").toBool());
@@ -1954,13 +1961,10 @@ export function Shutdown() {}
         QTest::qWait(150);
         QCOMPARE(window->grabWindow().pixelColor(35, 12), QColor(theme.background()));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-theme.png"));
-        QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-output.png"));
-        auto *advanced = findItem(window->contentItem(), "advanced-virtual:0");
-        auto *whiteBalance = findItem(window->contentItem(), "whiteBalanceToggle");
-        QVERIFY(advanced);
-        QVERIFY(whiteBalance);
-        QVERIFY(!advanced->property("checked").toBool());
-        QVERIFY(!whiteBalance->property("checked").toBool());
+
+        // Global output and per-device output correction live on the Devices page.
+        clickItem("navDevices");
+        QTest::qWait(150);
         auto *saturation = findItem(window->contentItem(), "output--saturation");
         QVERIFY(saturation);
         QVERIFY(saturation->isVisible());
@@ -1973,13 +1977,10 @@ export function Shutdown() {}
         QCOMPARE(client.output().value("green").toDouble(), 1.0);
         QCOMPARE(client.output().value("blue").toDouble(), 1.0);
         QCOMPARE(client.output().value("gamma").toDouble(), 2.2);
-        whiteBalance->setProperty("checked", true);
-        window->setHeight(1500);
-        QTest::qWait(150);
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-output.png"));
-        whiteBalance->setProperty("checked", false);
-        advanced->setProperty("checked", true);
-        window->setHeight(1800);
+
+        clickItem("deviceList-virtual:0");
+        QTest::qWait(150);
         client.setOutput("virtual:0", "red", .75);
         QTRY_COMPARE(client.output().value("devices").toMap().value("virtual:0")
                          .toMap().value("red").toDouble(), .75);
@@ -1994,8 +1995,9 @@ export function Shutdown() {}
                          .toMap().value("red").toDouble(), .76);
         client.setOutput("virtual:0", "red", QVariant());
         QTRY_VERIFY(client.output().value("devices").toMap().isEmpty());
-        advanced->setProperty("checked", false);
+        clickItem("navLights");
         window->setHeight(800);
+        QTest::qWait(150);
 
         client.selectEffect("rainbow");
         QTRY_COMPARE(client.effect().value("id").toString(), QString("rainbow"));
@@ -2117,12 +2119,15 @@ export function Shutdown() {}
             "Rainbow wave":"Vague arc-en-ciel"})");
         write(runtime.filePath("language"), "fr\n");
         QTRY_COMPARE(translator.language(), QString("fr"));
-        auto *parameterLabel = findItem(window->contentItem(), "parameterLabel-virtual:0-ledCount");
-        QVERIFY(parameterLabel);
-        QTRY_COMPARE(parameterLabel->property("text").toString(), QString("Nombre de LED"));
         auto *effectName = findItem(window->contentItem(), "effectName-rainbow");
         QVERIFY(effectName);
         QTRY_COMPARE(effectName->property("text").toString(), QString("Vague arc-en-ciel"));
+        clickItem("navDevices");
+        clickItem("deviceList-virtual:0");
+        QTest::qWait(150);
+        auto *parameterLabel = findItem(window->contentItem(), "parameterLabel-virtual:0-ledCount");
+        QVERIFY(parameterLabel);
+        QTRY_COMPARE(parameterLabel->property("text").toString(), QString("Nombre de LED"));
         auto *deviceName = findItem(window->contentItem(), "deviceName-virtual:0");
         QVERIFY(deviceName);
         QTRY_VERIFY(deviceName->property("text").toString().startsWith("Bande virtuelle"));
@@ -2132,13 +2137,14 @@ export function Shutdown() {}
         QTRY_VERIFY2(deviceError->property("text").toString()
                          .startsWith("Erreur appareil : Ecriture incomplete"),
                      qPrintable(deviceError->property("text").toString()));
-        window->setHeight(2000);
         QTest::qWait(150);
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-i18n.png"));
         write(runtime.filePath("language"), "en\n");
         QTRY_COMPARE(parameterLabel->property("text").toString(), QString("LED count"));
         QTRY_COMPARE(effectName->property("text").toString(), QString("Rainbow wave"));
         QTRY_VERIFY(deviceError->property("text").toString().contains("Mystic Light short feature write"));
+        clickItem("navLights");
+        QTest::qWait(150);
 
         const auto original = editor->placement();
         for (int cancellation = 0; cancellation < 3; ++cancellation) {
@@ -2214,8 +2220,30 @@ export function Shutdown() {}
         const auto previousDirection = QGuiApplication::layoutDirection();
         const auto restoreDirection = qScopeGuard([&] { QGuiApplication::setLayoutDirection(previousDirection); });
         QTemporaryDir runtime("/tmp/oms.XXXXXX");
-        VirtualEnumerator enumerator(6);
-        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {QFINDTESTDATA("../plugins")});
+        QTemporaryDir plugins;
+        write(plugins.filePath("many.js"), R"JS(
+// Source: original test protocol for Omaneon; no external protocol.
+export function Name() { return "Omaneon Scroll Test Controller"; }
+export function Publisher() { return "Omaneon"; }
+export function Type() { return "virtual"; }
+export function Size() { return [4, 1]; }
+export function LedNames() { return ["LED 1", "LED 2", "LED 3", "LED 4"]; }
+export function LedPositions() { return [[0, 0], [1, 0], [2, 0], [3, 0]]; }
+export function ControllableParameters() {
+    const params = [];
+    for (let c = 1; c <= 12; ++c) {
+        params.push({property: "channel" + c + "Leds", label: "Channel " + c + " LEDs",
+                     type: "number", default: -1, min: -1, max: 126, step: 1});
+    }
+    params.push({property: "idleColor", label: "Idle color", type: "color", default: '#000000'});
+    return params;
+}
+export function Initialize() {}
+export function Render() {}
+export function Shutdown() {}
+)JS");
+        VirtualEnumerator enumerator(16);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
         QString error;
         QVERIFY2(daemon.start(&error), qPrintable(error));
         Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
@@ -2233,61 +2261,109 @@ export function Shutdown() {}
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(window);
         window->resize(size);
-        QTRY_COMPARE(client.devices().size(), 6);
-        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
-        QVERIFY(editor);
-        // The placement fields only exist while a device is selected.
-        editor->setSelected("virtual:0");
+        QTRY_COMPARE(client.devices().size(), 16);
 
-        auto *page = window->findChild<QQuickItem *>("page");
-        QVERIFY(page);
-        QQuickItem *bar = nullptr;
-        for (auto *child : page->childItems()) {
-            if (child->inherits("QQuickScrollBar") && child->property("orientation").toInt() == Qt::Vertical) {
-                bar = child;
-            }
-        }
-        QVERIFY(bar);
-        QTRY_VERIFY(bar->isVisible() && bar->property("size").toReal() < 1);
-        QTest::qWait(150);
-
-        const auto barRect = bar->mapRectToScene(bar->boundingRect());
-        QCOMPARE(barRect.center().x() < window->width() / 2.0, direction == Qt::RightToLeft);
-        QVERIFY(barRect.left() >= 0 && barRect.right() <= window->width());
-        int checked = 0;
-        std::function<void(QQuickItem *)> check = [&](QQuickItem *item) {
-            if (!item->isVisible()) {
-                return;
-            }
-            const auto rect = item->mapRectToScene(item->boundingRect());
-            // Material's shadow textures reach far beyond the buttons that own them, unseen.
-            const bool shown = item->inherits("QQuickControl") || item->inherits("QQuickText")
-                || item->inherits("QQuickTextInput") || item->inherits("LayoutEditor");
-            if (shown && !rect.isEmpty()) {
-                ++checked;
-                // Compare columns only: any row can be scrolled next to the bar.
-                QVERIFY2(rect.right() <= barRect.left() + .5 || rect.left() >= barRect.right() - .5,
-                         qPrintable(QString("%1 %2: %3..%4 under the bar at %5..%6")
-                             .arg(item->metaObject()->className(), item->objectName())
-                             .arg(rect.left()).arg(rect.right()).arg(barRect.left()).arg(barRect.right())));
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
             }
             for (auto *child : item->childItems()) {
-                check(child);
+                if (auto *found = findItem(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        auto clickItem = [&](const QString &name) {
+            auto *item = findItem(window->contentItem(), name);
+            QVERIFY2(item, qPrintable("Missing item: " + name));
+            QTRY_VERIFY2(item->isVisible(), qPrintable("Hidden item: " + name));
+            const auto pt = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt.toPoint());
+        };
+
+        auto checkScrollPanel = [&](const QString &panelName, int minChecked) {
+            auto *panel = findItem(window->contentItem(), panelName);
+            QVERIFY2(panel, qPrintable("Missing scroll panel: " + panelName));
+            QTRY_VERIFY2(panel->isVisible(), qPrintable("Hidden scroll panel: " + panelName));
+            QQuickItem *bar = nullptr;
+            for (auto *child : panel->childItems()) {
+                if (child->inherits("QQuickScrollBar")
+                    && child->property("orientation").toInt() == Qt::Vertical) {
+                    bar = child;
+                }
+            }
+            QVERIFY2(bar, qPrintable("Missing vertical bar in: " + panelName));
+            QTRY_VERIFY2(bar->isVisible() && bar->property("size").toReal() < 1.0,
+                         qPrintable("Bar not scrolling in: " + panelName));
+            QTest::qWait(100);
+
+            const auto panelRect = panel->mapRectToScene(panel->boundingRect());
+            const auto barRect = bar->mapRectToScene(bar->boundingRect());
+            QCOMPARE(barRect.center().x() < panelRect.center().x(), direction == Qt::RightToLeft);
+            QVERIFY2(barRect.left() >= panelRect.left() - 0.5
+                         && barRect.right() <= panelRect.right() + 0.5,
+                     qPrintable(QString("%1 bar %2..%3 outside panel %4..%5")
+                         .arg(panelName).arg(barRect.left()).arg(barRect.right())
+                         .arg(panelRect.left()).arg(panelRect.right())));
+            int checked = 0;
+            std::function<void(QQuickItem *)> check = [&](QQuickItem *item) {
+                if (!item->isVisible()) {
+                    return;
+                }
+                const auto rect = item->mapRectToScene(item->boundingRect());
+                // Material's shadow textures reach far beyond the buttons that own them, unseen.
+                const bool shown = item->inherits("QQuickControl") || item->inherits("QQuickText")
+                    || item->inherits("QQuickTextInput") || item->inherits("LayoutEditor");
+                if (shown && !rect.isEmpty()) {
+                    ++checked;
+                    // Compare columns only: any row can be scrolled next to the bar.
+                    QVERIFY2(rect.right() <= barRect.left() + .5 || rect.left() >= barRect.right() - .5,
+                             qPrintable(QString("%1: %2 %3 (%4..%5) under bar (%6..%7)")
+                                 .arg(panelName, item->metaObject()->className(), item->objectName())
+                                 .arg(rect.left()).arg(rect.right()).arg(barRect.left()).arg(barRect.right())));
+                }
+                for (auto *child : item->childItems()) {
+                    check(child);
+                    if (QTest::currentTestFailed()) {
+                        return;
+                    }
+                }
+            };
+            auto *flickable = panel->property("contentItem").value<QQuickItem *>();
+            QVERIFY(flickable);
+            const auto content = flickable->property("contentItem").value<QQuickItem *>()->childItems();
+            for (auto *item : content) {
+                check(item);
                 if (QTest::currentTestFailed()) {
                     return;
                 }
             }
+            QVERIFY2(checked >= minChecked,
+                     qPrintable(QString("%1 checked only %2 items").arg(panelName).arg(checked)));
         };
-        auto *flickable = page->property("contentItem").value<QQuickItem *>();
-        QVERIFY(flickable);
-        const auto content = flickable->property("contentItem").value<QQuickItem *>()->childItems();
-        for (auto *item : content) {
-            check(item);
-            if (QTest::currentTestFailed()) {
-                return;
-            }
+
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        // Lights page: device list scrolls with 16 devices.
+        if (size.width() < 820) {
+            clickItem("compactTabDevices");
         }
-        QVERIFY(checked > 50);
+        checkScrollPanel("lightsDevicesScroll", 16);
+
+        // Lights page inspector: at 640x460, selected device placement + brightness scrolls.
+        editor->setSelected("virtual:0");
+        if (size.width() < 820) {
+            clickItem("compactTabInspector");
+            checkScrollPanel("inspectorScroll", 8);
+        }
+
+        // Devices page: both master list (16 devices) and detail pane (12 SpinBoxes + output) scroll.
+        clickItem("navDevices");
+        checkScrollPanel("devicesListScroll", 16);
+        clickItem("deviceList-virtual:0");
+        checkScrollPanel("devicesDetailScroll", 20);
     }
 
     void windowAbsentDevice()
@@ -2371,8 +2447,23 @@ export function Shutdown() {}
             return nullptr;
         };
 
+        // Verify absent device is greyed out on Lights page, then navigate to Devices page.
+        auto *lightsRow = findItem(window->contentItem(), "lightsDevice-virtual:0");
+        QVERIFY(lightsRow);
+        QTRY_VERIFY(qFuzzyCompare(lightsRow->opacity(), 0.6));
+        auto clickItem = [&](const QString &name) {
+            auto *item = findItem(window->contentItem(), name);
+            QVERIFY2(item, qPrintable("Missing item: " + name));
+            QTRY_VERIFY2(item->isVisible(), qPrintable("Hidden item: " + name));
+            const auto pt = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt.toPoint());
+        };
+        clickItem("navDevices");
+        clickItem("deviceList-virtual:0");
+        QTest::qWait(150);
+
         auto *card = findItem(window->contentItem(), "deviceCard-virtual:0");
-        auto *name = findItem(window->contentItem(), "deviceName-virtual:0");
+        auto *name = findItem(window->contentItem(), "deviceState-virtual:0");
         auto *deviceError = findItem(window->contentItem(), "deviceError-virtual:0");
         auto *parameters = findItem(window->contentItem(), "deviceParameters-virtual:0");
         auto *ledLabel = findItem(window->contentItem(), "parameterLabel-virtual:0-ledCount");
@@ -2729,7 +2820,9 @@ export function Shutdown() {}
                                             "#40cfff", "#4040ff", "#cf40ff", "#ffffff"};
         const QRegularExpression hexLiteral(QStringLiteral("[\"'](#[0-9a-fA-F]{3,8}|white|black)[\"']"));
         for (const char *file : {"Main.qml", "ParameterControl.qml",
-                                 "OutputControls.qml", "ModelTextField.qml"}) {
+                                 "OutputControls.qml", "ModelTextField.qml",
+                                 "InspectorPanel.qml", "DevicesPage.qml",
+                                 "PanelScrollView.qml"}) {
             const QString fileName = QString::fromLatin1(file);
             QFile qml(QFINDTESTDATA("../src/" + fileName));
             QVERIFY2(qml.open(QIODevice::ReadOnly), qPrintable(fileName));
@@ -2823,11 +2916,9 @@ export function Shutdown() {}
         auto *toggle = findItem(window->contentItem(), "themeToggle");
         auto *help = findItem(window->contentItem(), "shortcutHelp");
         auto *helpLabel = findItem(window->contentItem(), "shortcutHelpLabel");
-        auto *card = findItem(window->contentItem(), "deviceCard-virtual:0");
         QVERIFY(toggle);
         QVERIFY(help);
         QVERIFY(helpLabel);
-        QVERIFY(card);
 
         // Dark palette checks on the open window.
         QVERIFY(!theme.light());
@@ -2854,13 +2945,29 @@ export function Shutdown() {}
         QCOMPARE(helpLabel->property("color").value<QColor>(), QColor("#4c4f69"));
         QVERIFY(wcagContrast(helpLabel->property("color").value<QColor>(),
                              help->property("color").value<QColor>()) >= 4.5);
-        auto *cardBg = card->property("background").value<QQuickItem *>();
-        QVERIFY(cardBg);
-        QCOMPARE(cardBg->property("color").value<QColor>(), QColor("#e3e4e8"));
         QCOMPARE(toggleBg->property("color").value<QColor>(), QColor("#1e66f5"));
         QCOMPARE(toggleText->property("color").value<QColor>(), QColor("white"));
         QVERIFY(wcagContrast(toggleText->property("color").value<QColor>(),
                              toggleBg->property("color").value<QColor>()) >= 4.5);
+
+        // Check device card surface color on the Devices page in light mode.
+        auto clickItem = [&](const QString &name) {
+            auto *item = findItem(window->contentItem(), name);
+            QVERIFY2(item, qPrintable("Missing item: " + name));
+            QTRY_VERIFY2(item->isVisible(), qPrintable("Hidden item: " + name));
+            const auto pt = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt.toPoint());
+        };
+        clickItem("navDevices");
+        clickItem("deviceList-virtual:0");
+        QTest::qWait(100);
+        auto *card = findItem(window->contentItem(), "deviceCard-virtual:0");
+        QVERIFY(card);
+        auto *cardBg = card->property("background").value<QQuickItem *>();
+        QVERIFY(cardBg);
+        QCOMPARE(cardBg->property("color").value<QColor>(), QColor("#e3e4e8"));
+        clickItem("navLights");
+        QTest::qWait(100);
 
         // Check color picker popup and ComboBox popup in the light palette.
         auto *colorControl = findItem(window->contentItem(), "parameterControl--color");
@@ -3432,6 +3539,496 @@ export function Shutdown() {}
         QTRY_VERIFY_WITH_TIMEOUT(resumedFrames >= 5, 2000);
         // State polling still runs alongside active preview streaming.
         QTRY_COMPARE(reconnecting.status().value("effect").toString(), QString("rainbow"));
+    }
+
+    void windowRedesign()
+    {
+        QTemporaryDir runtime("/tmp/omr.XXXXXX");
+        QTemporaryDir plugins;
+        write(plugins.filePath("virtual-suite.js"), R"JS(
+// Source: original virtual test plugin for Omaneon UI tests; no external protocol.
+export function Name() { return "Nollie 8 v2"; }
+export function Publisher() { return "Omaneon"; }
+export function Type() { return "virtual"; }
+export function Size() { return [6, 2]; }
+export function LedNames() {
+    const names = [];
+    for (let i = 1; i <= 12; ++i) names.push("LED " + i);
+    return names;
+}
+export function LedPositions() {
+    const pos = [];
+    for (let y = 0; y < 2; ++y)
+        for (let x = 0; x < 6; ++x)
+            pos.push([x, y]);
+    return pos;
+}
+export function ControllableParameters() {
+    const params = [];
+    for (let c = 1; c <= 8; ++c) {
+        params.push({property: "channel" + c + "Leds", label: "Channel " + c + " LEDs",
+                     type: "number", min: -1, max: 126, step: 1, default: -1});
+    }
+    params.push({property: "idleColor", label: "Idle color", type: "color", default: '#000000'});
+    return params;
+}
+let role = 0;
+function makeGrid(cols, rows) {
+    const names = [];
+    const pos = [];
+    for (let r = 0; r < rows; ++r) {
+        for (let c = 0; c < cols; ++c) {
+            names.push("LED " + (names.length + 1));
+            pos.push([c, r]);
+        }
+    }
+    device.setLeds([], []);
+    device.setSize([cols, rows]);
+    device.setLeds(names, pos);
+}
+export function Initialize() {
+    const reply = device.read(1, 0);
+    role = reply.length > 0 ? reply[0] : 0;
+    if (role === 0) {
+        device.name = "Nollie 8 v2";
+        makeGrid(12, 6);
+    } else if (role === 1) {
+        device.name = "MSI MPG Z690 CARBON WIFI (Mystic Light)";
+        makeGrid(5, 2);
+    } else if (role === 2) {
+        device.name = "ASUS Aura GPU (NVIDIA, ENE)";
+        makeGrid(6, 1);
+    } else if (role === 3) {
+        device.name = "Aula F75";
+        makeGrid(15, 5);
+    } else if (role === 4) {
+        device.name = "Logitech G502 HERO";
+        makeGrid(2, 1);
+    } else if (role === 5) {
+        device.name = "Logitech G733";
+        makeGrid(1, 2);
+        device.setAbsent(true);
+    }
+}
+export function Render() {
+    if (role === 1) {
+        throw new Error("Mystic Light short feature write");
+    }
+}
+export function Shutdown() {}
+)JS");
+
+        VirtualEnumerator enumerator(6);
+        for (int i = 0; i < 6; ++i) {
+            QVERIFY(enumerator.queueReadReply(QString("virtual:%1").arg(i), QByteArray(1, char(i))));
+        }
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+
+        QVERIFY(QDir(runtime.path()).mkpath("themes/dark"));
+        QVERIFY(QDir(runtime.path()).mkpath("themes/light"));
+        QVERIFY(QDir(runtime.path()).mkpath("current"));
+        write(runtime.filePath("themes/dark/colors.toml"),
+            "mode = \"dark\"\naccent = \"#7aa2f7\"\nselection = \"#292e42\"\nmuted = \"#414868\"\n"
+            "background = \"#1a1b26\"\nlighter_background = \"#24283b\"\nforeground = \"#c0caf5\"\n"
+            "dark_foreground = \"#565f89\"\nred = \"#f7768e\"\nyellow = \"#e0af68\"\n");
+        write(runtime.filePath("themes/light/colors.toml"),
+            "mode = \"light\"\naccent = \"#1e66f5\"\nselection = \"#ccd0da\"\nmuted = \"#acb0be\"\n"
+            "background = \"#eff1f5\"\ndark_background = \"#e3e4e8\"\nlighter_background = \"#dce0e8\"\n"
+            "foreground = \"#4c4f69\"\ndark_foreground = \"#9ca0b0\"\nlight_foreground = \"#5c5f77\"\n"
+            "red = \"#d20f39\"\nyellow = \"#df8e1d\"\n");
+        auto switchTheme = [&](const QString &name) {
+            const QString link = runtime.filePath("current/theme");
+            QFile::remove(link);
+            QVERIFY(QFile::link(runtime.filePath("themes/" + name), link));
+            write(runtime.filePath("current/theme.name"), name.toUtf8() + '\n');
+        };
+        switchTheme("dark");
+
+        Theme theme(runtime.filePath("current"), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+        Translator translator(runtime.filePath("language"), runtime.path());
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(100);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QList<QQmlError> warnings;
+        connect(&engine, &QQmlEngine::warnings, this,
+                [&](const QList<QQmlError> &errors) { warnings.append(errors); });
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1160, 800);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.effects().size(), 7, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(client.devices().size(), 6, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.preview().isEmpty(), 10000);
+
+        // Configure realistic placements, Rainbow wave, Nollie channel counts and brightness override.
+        client.selectEffect("rainbow");
+        QTRY_COMPARE(client.effect().value("id").toString(), QString("rainbow"));
+        client.setParameter("virtual:0", "channel1Leds", 40);
+        client.setParameter("virtual:0", "channel2Leds", 16);
+        client.setParameter("virtual:0", "channel3Leds", 16);
+        client.setOutput("virtual:0", "brightness", 0.85);
+        client.setPlacement("virtual:0", {{"x", 0.05}, {"y", 0.10}, {"width", 0.36}, {"height", 0.40}, {"rotation", 0}}, true);
+        client.setPlacement("virtual:1", {{"x", 0.49}, {"y", 0.10}, {"width", 0.24}, {"height", 0.17}, {"rotation", 0}}, true);
+        client.setPlacement("virtual:2", {{"x", 0.49}, {"y", 0.39}, {"width", 0.28}, {"height", 0.11}, {"rotation", 0}}, true);
+        client.setPlacement("virtual:3", {{"x", 0.05}, {"y", 0.64}, {"width", 0.46}, {"height", 0.25}, {"rotation", 0}}, true);
+        client.setPlacement("virtual:4", {{"x", 0.55}, {"y", 0.68}, {"width", 0.10}, {"height", 0.16}, {"rotation", 0}}, true);
+        client.setPlacement("virtual:5", {{"x", 0.80}, {"y", 0.64}, {"width", 0.13}, {"height", 0.25}, {"rotation", 0}}, true);
+        QTRY_COMPARE(client.output().value("devices").toMap().value("virtual:0").toMap().value("brightness").toDouble(), 0.85);
+        QTRY_VERIFY(([&] {
+            for (const auto &v : client.devices()) {
+                const auto m = v.toMap();
+                if (m.value("id") == "virtual:0") {
+                    for (const auto &p : m.value("parameters").toList()) {
+                        if (p.toMap().value("property") == "channel1Leds")
+                            return p.toMap().value("value").toInt() == 40;
+                    }
+                }
+            }
+            return false;
+        })());
+        QTRY_VERIFY(([&] {
+            for (const auto &v : client.devices()) {
+                const auto m = v.toMap();
+                if (m.value("id") == "virtual:1")
+                    return m.value("state").toString() == "failed";
+            }
+            return false;
+        })());
+
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = findItem(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        auto clickItem = [&](const QString &name) {
+            auto *item = findItem(window->contentItem(), name);
+            QVERIFY2(item, qPrintable("Missing item: " + name));
+            QTRY_VERIFY2(item->isVisible(), qPrintable("Hidden item: " + name));
+            const auto pt = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt.toPoint());
+        };
+
+        const QString shotDir = QDir(QFINDTESTDATA("../build")).filePath("screenshots");
+        QVERIFY(QDir().mkpath(shotDir));
+
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        QVERIFY(editor->selected().isEmpty());
+
+        // 1. At 1160x800, effects list, whole canvas, and inspector (effect params) are visible
+        //    without scrolling the window, and all 7 effects fit without scrolling their list.
+        auto *effectsPanel = findItem(window->contentItem(), "effectsPanel");
+        auto *effectList = findItem(window->contentItem(), "effectList");
+        auto *inspectorEffect = findItem(window->contentItem(), "inspectorEffectSection");
+        auto *inspectorDevice = findItem(window->contentItem(), "inspectorDeviceSection");
+        auto *inspectorTitle = findItem(window->contentItem(), "inspectorTitle");
+        auto *inspectorSubtitle = findItem(window->contentItem(), "inspectorSubtitle");
+        QVERIFY(effectsPanel && effectList && inspectorEffect && inspectorDevice
+                && inspectorTitle && inspectorSubtitle);
+        QVERIFY(effectsPanel->isVisible() && editor->isVisible());
+        QVERIFY(inspectorEffect->isVisible() && !inspectorDevice->isVisible());
+        QCOMPARE(inspectorTitle->property("text").toString(), QString("Rainbow wave"));
+        QVERIFY(!inspectorSubtitle->property("text").toString().isEmpty());
+        // Effects list fits all 7 effects without scrolling.
+        auto *effectsScroll = findItem(window->contentItem(), "effectsScroll");
+        QVERIFY(effectsScroll);
+        QVERIFY2(effectList->property("contentHeight").toReal() <= effectsScroll->property("availableHeight").toReal() + 1.0,
+                 qPrintable(QString("contentHeight=%1 availH=%2 panelH=%3")
+                     .arg(effectList->property("contentHeight").toReal())
+                     .arg(effectsScroll->property("availableHeight").toReal())
+                     .arg(effectsPanel->height())));
+        // Canvas fits completely within the 1160x800 window.
+        const auto canvasRect = editor->mapRectToScene(editor->boundingRect());
+        QVERIFY(canvasRect.left() >= 0 && canvasRect.top() >= 0
+                && canvasRect.right() <= window->width() && canvasRect.bottom() <= window->height());
+        // Device setup controls (LED counts, idle color, white balance, gamma) are NOT visible on Lights page.
+        auto *devicesPage = findItem(window->contentItem(), "devicesPage");
+        QVERIFY(devicesPage && !devicesPage->isVisible());
+        QVERIFY(!findItem(window->contentItem(), "parameterSpin-virtual:0-channel1Leds"));
+
+        QTest::qWait(200);
+        QVERIFY(window->grabWindow().save(shotDir + "/lights-1160x800-effect.png"));
+
+        // 2. Selecting a device in the device list changes the inspector to that device.
+        clickItem("lightsDevice-virtual:0");
+        QTRY_COMPARE(editor->selected(), QString("virtual:0"));
+        QVERIFY(!inspectorEffect->isVisible() && inspectorDevice->isVisible());
+        QCOMPARE(inspectorTitle->property("text").toString(), QString("Nollie 8 v2"));
+        auto *inheritBtn = findItem(window->contentItem(), "deviceBrightnessInheritButton");
+        auto *inheritedTag = findItem(window->contentItem(), "deviceBrightnessInherited");
+        QVERIFY(inheritBtn && inheritedTag);
+        QVERIFY(inheritBtn->isVisible() && !inheritedTag->isVisible());
+        QTest::qWait(200);
+        QVERIFY(window->grabWindow().save(shotDir + "/lights-1160x800-device.png"));
+
+        // Clicking Inherit reverts brightness override and shows Inherited badge.
+        clickItem("deviceBrightnessInheritButton");
+        QTRY_VERIFY(inheritedTag->isVisible() && !inheritBtn->isVisible());
+        // Re-apply brightness override for Devices page screenshot & Inherit all test.
+        client.setOutput("virtual:0", "brightness", 0.85);
+        QTRY_VERIFY(inheritBtn->isVisible());
+
+        // Long device name + error shows in full in Inspector.
+        clickItem("lightsDevice-virtual:1");
+        QTRY_COMPARE(editor->selected(), QString("virtual:1"));
+        QCOMPARE(inspectorTitle->property("text").toString(),
+                 QString("MSI MPG Z690 CARBON WIFI (Mystic Light)"));
+        QVERIFY(inspectorSubtitle->property("text").toString().contains("Mystic Light short feature write"));
+
+        // Deselecting via Escape returns Inspector to effect parameters.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(editor->selected().isEmpty());
+        QVERIFY(inspectorEffect->isVisible() && !inspectorDevice->isVisible());
+
+        // Selecting on canvas and clicking empty canvas deselects back to effect parameters.
+        const auto nolliePt = editor->mapToScene(QPointF(editor->width() * 0.20, editor->height() * 0.25));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, nolliePt.toPoint());
+        QTRY_COMPARE(editor->selected(), QString("virtual:0"));
+        const auto emptyPt = editor->mapToScene(QPointF(editor->width() * 0.96, editor->height() * 0.05));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, emptyPt.toPoint());
+        QTRY_VERIFY(editor->selected().isEmpty());
+
+        // 3. Selecting Nollie and clicking "Set up device ->" jumps straight to Nollie on Devices page (2 actions).
+        clickItem("lightsDevice-virtual:0");
+        QTRY_COMPARE(editor->selected(), QString("virtual:0"));
+        clickItem("setupDeviceButton");
+        QTRY_VERIFY(devicesPage->isVisible());
+        QTest::qWait(200);
+
+        auto *ch1Spin = findItem(window->contentItem(), "parameterSpin-virtual:0-channel1Leds");
+        auto *ch4Spin = findItem(window->contentItem(), "parameterSpin-virtual:0-channel4Leds");
+        auto *idleBtn = findItem(window->contentItem(), "parameterColor-virtual:0-idleColor");
+        auto *inheritAllBtn = findItem(window->contentItem(), "inheritAllButton");
+        QVERIFY(ch1Spin && ch4Spin && idleBtn && inheritAllBtn);
+        QVERIFY(ch1Spin->isVisible() && ch4Spin->isVisible() && idleBtn->isVisible());
+        // Integer parameters show no decimals; -1 shows as Automatic.
+        QCOMPARE(ch1Spin->property("displayText").toString(), QString("40"));
+        QCOMPARE(ch4Spin->property("displayText").toString(), QString("Automatic"));
+        QVERIFY(inheritAllBtn->isEnabled());
+        QVERIFY(window->grabWindow().save(shotDir + "/devices-1160x800-nollie.png"));
+
+        // Typing a count reaches the daemon, and the field keeps following it afterwards.
+        auto channel1 = [&] {
+            for (const auto &device : client.devices()) {
+                for (const auto &parameter : device.toMap().value("parameters").toList()) {
+                    if (device.toMap().value("id") == "virtual:0"
+                        && parameter.toMap().value("property") == "channel1Leds") {
+                        return parameter.toMap().value("value").toInt();
+                    }
+                }
+            }
+            return -2;
+        };
+        auto *ch1Text = ch1Spin->property("contentItem").value<QQuickItem *>();
+        QVERIFY(ch1Text);
+        auto typeCount = [&](const QString &text) {
+            ch1Text->forceActiveFocus();
+            QMetaObject::invokeMethod(ch1Text, "selectAll");
+            for (const QChar key : text) {
+                QTest::keyClick(window, key.toLatin1());
+            }
+            QTest::keyClick(window, Qt::Key_Return);
+        };
+        typeCount("25");
+        QTRY_COMPARE(channel1(), 25);
+        QCOMPARE(ch1Text->property("text").toString(), QString("25"));
+        typeCount("25");
+        client.setParameter("virtual:0", "channel1Leds", 30);
+        QTRY_COMPARE(channel1(), 30);
+        QTRY_COMPARE(ch1Spin->property("value").toInt(), 30);
+        QTRY_COMPARE(ch1Text->property("text").toString(), QString("30"));
+        typeCount("-1");
+        QTRY_COMPARE(channel1(), -1);
+        QTRY_COMPARE(ch1Text->property("text").toString(), QString("Automatic"));
+        typeCount("999");
+        QTRY_COMPARE(channel1(), 126);
+        QTRY_COMPARE(ch1Text->property("text").toString(), QString("126"));
+        client.setParameter("virtual:0", "channel1Leds", 40);
+        QTRY_COMPARE(ch1Text->property("text").toString(), QString("40"));
+
+        // Inherit all clears device output overrides.
+        clickItem("inheritAllButton");
+        QTRY_VERIFY(!inheritAllBtn->isEnabled());
+        client.setOutput("virtual:0", "brightness", 0.85);
+        QTRY_VERIFY(inheritAllBtn->isEnabled());
+
+        // Switch to All devices on Devices page.
+        clickItem("deviceList-all");
+        QTest::qWait(200);
+        auto *allDetail = findItem(window->contentItem(), "allDevicesDetail");
+        QVERIFY(allDetail && allDetail->isVisible());
+        QVERIFY(window->grabWindow().save(shotDir + "/devices-1160x800-all.png"));
+
+        // 4. Compact 640x460: check header status dot, canvas on top, every tab, and Devices page.
+        clickItem("navLights");
+        editor->setSelected("");
+        window->resize(640, 460);
+        QTest::qWait(200);
+        QCOMPARE(window->size(), QSize(640, 460));
+        auto *statusDot = findItem(window->contentItem(), "daemonStatusDot");
+        auto *compactTabs = findItem(window->contentItem(), "compactTabs");
+        QVERIFY(statusDot && statusDot->isVisible());
+        QVERIFY(compactTabs && compactTabs->isVisible());
+        QVERIFY(editor->property("compact").toBool());
+        const auto smallCanvasRect = editor->mapRectToScene(editor->boundingRect());
+        QVERIFY(smallCanvasRect.left() >= 0 && smallCanvasRect.right() <= 640
+                && smallCanvasRect.bottom() <= compactTabs->mapToScene(QPointF(0, 0)).y() + 30);
+
+        clickItem("compactTabEffects");
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(shotDir + "/lights-640x460-effects-tab.png"));
+        // The list is taller than this tab: the wheel and J both reach its last effect.
+        const auto listPoint = effectList->mapToScene(QPointF(effectList->width() / 2, 20)).toPoint();
+        QVERIFY(effectList->property("contentHeight").toReal() > effectList->height());
+        QCOMPARE(effectList->property("contentY").toReal(), 0.0);
+        QWheelEvent wheel(listPoint, window->mapToGlobal(listPoint), {}, {0, -120}, Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(window, &wheel);
+        QTRY_VERIFY(effectList->property("contentY").toReal() > 0);
+        effectList->forceActiveFocus();
+        for (int i = 0; i < 7; ++i) {
+            QTest::keyClick(window, Qt::Key_J);
+        }
+        QCOMPARE(effectList->property("currentIndex").toInt(), 6);
+        auto *lastEffect = effectList->property("currentItem").value<QQuickItem *>();
+        QVERIFY(lastEffect);
+        QTRY_VERIFY(lastEffect->mapToScene(QPointF(0, lastEffect->height())).y() <= window->height());
+        QVERIFY(lastEffect->mapToItem(effectList, QPointF(0, 0)).y() >= 0);
+
+        clickItem("compactTabDevices");
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(shotDir + "/lights-640x460-devices-tab.png"));
+
+        clickItem("compactTabInspector");
+        QTest::qWait(150);
+        QVERIFY(inspectorTitle->isVisible());
+        QCOMPARE(inspectorTitle->property("text").toString(), QString("Rainbow wave"));
+        QVERIFY(window->grabWindow().save(shotDir + "/lights-640x460-inspector-effect.png"));
+
+        // Select small device G502 HERO -> Inspector header stays visible with full name.
+        editor->setSelected("virtual:4");
+        QTest::qWait(150);
+        QVERIFY(inspectorTitle->isVisible());
+        QCOMPARE(inspectorTitle->property("text").toString(), QString("Logitech G502 HERO"));
+        QVERIFY(window->grabWindow().save(shotDir + "/lights-640x460-inspector-device.png"));
+
+        // Daemon refreshes keep the tab the user picked while a device stays selected.
+        clickItem("compactTabDevices");
+        QSignalSpy refreshes(&client, &DaemonClient::changed);
+        QTRY_VERIFY(refreshes.size() >= 10);
+        QCOMPARE(window->property("compactTab").toString(), QString("devices"));
+        QCOMPARE(editor->selected(), QString("virtual:4"));
+
+        // Devices page at 640x460 (All devices & Nollie 8 v2).
+        clickItem("navDevices");
+        clickItem("deviceList-all");
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(shotDir + "/devices-640x460-all.png"));
+
+        clickItem("deviceList-virtual:0");
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(shotDir + "/devices-640x460-nollie.png"));
+
+        // 5. Light theme Lights page at 1160x800.
+        clickItem("navLights");
+        window->resize(1160, 800);
+        editor->setSelected("virtual:0");
+        switchTheme("light");
+        QTRY_VERIFY(theme.light());
+        QTest::qWait(200);
+        QVERIFY(window->grabWindow().save(shotDir + "/lights-1160x800-light-theme.png"));
+
+        // A thin box: its top resize handle resizes, and its rotation handle still rotates.
+        window->resize(640, 460);
+        QTRY_VERIFY(editor->property("compact").toBool());
+        const auto drag = [&](const QPointF &from, const QPointF &by) {
+            const auto start = editor->mapToScene(from).toPoint();
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+            QTest::mouseMove(window, start + by.toPoint());
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, start + by.toPoint());
+        };
+        for (const double top : {0.4, 0.0}) {
+            const double h = 15 / editor->height();
+            client.setPlacement("virtual:2", {{"x", 0.4}, {"y", top}, {"width", 62 / editor->width()},
+                                              {"height", h}, {"rotation", 0}}, true);
+            editor->setSelected("virtual:2");
+            const double middle = 0.4 * editor->width() + 31;
+            // Near the top edge the rotation handle moves below the box.
+            const double boxTop = top * editor->height();
+            const double rotateY = top > 0 ? boxTop - 18 : boxTop + 15 + 18;
+            drag({middle, boxTop + 1}, {0, 20});
+            QCOMPARE(editor->placement().value("rotation").toDouble(), 0.0);
+            QVERIFY(!qFuzzyCompare(editor->placement().value("height").toDouble(), h));
+            client.setPlacement("virtual:2", {{"x", 0.4}, {"y", top}, {"width", 62 / editor->width()},
+                                              {"height", h}, {"rotation", 0}}, true);
+            drag({middle, rotateY}, {25, 0});
+            QVERIFY(editor->placement().value("rotation").toDouble() != 0.0);
+        }
+        window->resize(1160, 800);
+
+        // Unplugging a device keeps it selected only while a saved placement remains.
+        editor->setSelected("virtual:3");
+        enumerator.removeEndpoint("virtual:3");
+        QTRY_VERIFY(editor->absent());
+        QCOMPARE(editor->selected(), QString("virtual:3"));
+        client.resetPlacement("virtual:4");
+        // The window shows the reset at once; unplug only after the daemon has applied it.
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(client.layout().value("virtual:4").toMap().value("automatic").toBool());
+        editor->setSelected("virtual:4");
+        enumerator.removeEndpoint("virtual:4");
+        QTRY_VERIFY(!client.layout().contains("virtual:4"));
+        QVERIFY(editor->selected().isEmpty());
+        QVERIFY(inspectorEffect->isVisible() && !inspectorDevice->isVisible());
+
+        // Changing the effect elsewhere closes an open color picker instead of retargeting it.
+        client.selectEffect("breathe");
+        QTRY_COMPARE(client.effect().value("id").toString(), QString("breathe"));
+        QPointer<QObject> picker;
+        QTRY_VERIFY(([&] {
+            auto *control = findItem(window->contentItem(), "parameterControl--first");
+            for (auto *child : control ? control->children() : QObjectList{}) {
+                if (child->objectName() == "parameterPicker--first") {
+                    picker = child;
+                }
+            }
+            return !picker.isNull();
+        })());
+        QMetaObject::invokeMethod(picker, "open");
+        QTRY_VERIFY(picker->property("opened").toBool());
+        client.selectEffect("aurora");
+        QTRY_COMPARE(client.effect().value("id").toString(), QString("aurora"));
+        QTRY_VERIFY(!picker || !picker->property("visible").toBool());
+
+        // Whole-number fields only suit specs whose valid values are all whole.
+        const QVariantMap whole{{"type", "number"}, {"min", -1}, {"step", 1}};
+        QVERIFY(DaemonClient::integerParameter(whole));
+        auto fractional = whole;
+        fractional["min"] = 0.5;
+        QVERIFY(!DaemonClient::integerParameter(fractional));
+        fractional = whole;
+        fractional["step"] = 1.5;
+        QVERIFY(!DaemonClient::integerParameter(fractional));
+
+        for (const auto &warning : warnings) {
+            qDebug().noquote() << warning.toString();
+        }
+        QVERIFY(warnings.isEmpty());
     }
 };
 

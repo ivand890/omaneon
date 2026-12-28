@@ -1,5 +1,6 @@
 #include "daemonclient.h"
 #include "daemon.h"
+#include "parameters.h"
 #include <QBuffer>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -610,6 +611,11 @@ void DaemonClient::setStartCommand(const QString &binary, const QStringList &arg
     m_startArguments = arguments;
 }
 
+bool DaemonClient::integerParameter(const QVariantMap &spec)
+{
+    return Parameters::integer(spec);
+}
+
 void DaemonClient::startDaemon()
 {
     if (m_startProcess.state() != QProcess::NotRunning) {
@@ -683,4 +689,24 @@ void DaemonClient::resetOutput()
             }
             emit changed();
         });
+}
+
+void DaemonClient::resetDeviceOutput(const QString &device)
+{
+    if (device.isEmpty()) {
+        return;
+    }
+    m_outputEdits.remove(device);
+    QJsonObject params{{"device", device}};
+    const auto defaults = OutputCorrection::defaults();
+    for (auto it = defaults.begin(); it != defaults.end(); ++it) {
+        params.insert(it.key(), QJsonValue::Null);
+    }
+    request("output.set", params, [this](const QJsonObject &result, const QString &error) {
+        m_error = error;
+        if (error.isEmpty()) {
+            m_output = result.toVariantMap();
+        }
+        emit changed();
+    });
 }
