@@ -13,7 +13,7 @@ enum class Command {
 };
 
 enum class LayoutAction {
-    Default, Reset, Zones, Split, Rejoin
+    Default, Reset, Zones, Split, Rejoin, Rename
 };
 
 struct Options {
@@ -22,6 +22,7 @@ struct Options {
     QString color;
     QString device;
     QString zone;
+    QString zoneName;
     bool reset = false;
     LayoutAction layoutAction = LayoutAction::Default;
     QString effect;

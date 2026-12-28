@@ -156,5 +156,6 @@ private:
     double m_renderMs = 0;
     int m_renderSamples = 0;
     Layout m_layout;
+    QJsonObject m_customZoneNames;
     FrameSource m_frameSource;
 };

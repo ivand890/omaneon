@@ -12,6 +12,10 @@ Rectangle {
 
     color: theme.background
 
+    function editZoneName() {
+        zoneField.forceActiveFocus()
+        zoneField.selectAll()
+    }
     function dynamicText(source) {
         const language = translator.language
         return translator.dynamic(source || "")
@@ -283,6 +287,38 @@ Rectangle {
                     visible: root.hasSelection && !root.multiple
                     Layout.fillWidth: true
                     spacing: 12
+
+                    ColumnLayout {
+                        visible: root.zoneSelected
+                        Layout.fillWidth: true
+                        spacing: 3
+                        Label {
+                            id: zoneLabel
+                            text: qsTr("Zone name (%1)").arg(root.dynamicText(root.editor?.pluginZoneName))
+                            textFormat: Text.PlainText
+                            color: theme.secondaryText
+                            font.pixelSize: 12
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                        }
+                        ModelTextField {
+                            id: zoneField
+                            objectName: "zoneName"
+                            Layout.fillWidth: true
+                            implicitHeight: 36
+                            modelText: root.editor?.customZoneName ?? ""
+                            Accessible.name: zoneLabel.text
+                            onCommitted: value => {
+                                root.editor.renameZone(value)
+                                if (activeFocus)
+                                    root.editor.forceActiveFocus()
+                            }
+                            Connections {
+                                target: root.editor
+                                function onSelectedChanged() { zoneField.synchronize() }
+                            }
+                        }
+                    }
 
                     PlacementButton {
                         objectName: "splitButton"

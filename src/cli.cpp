@@ -88,6 +88,12 @@ Cli::Options Cli::parse(const QStringList &arguments)
                    && (result.layoutAction == LayoutAction::Default
                        || result.layoutAction == LayoutAction::Reset)) {
             result.zone = arguments[++i];
+        } else if (result.command == Command::Layout && argument == "--name"
+                   && result.layoutAction == LayoutAction::Default && !result.zone.isEmpty()
+                   && !result.device.isEmpty() && result.assignments.isEmpty()
+                   && i + 1 < arguments.size() && !arguments[i + 1].startsWith("--")) {
+            result.layoutAction = LayoutAction::Rename;
+            result.zoneName = arguments[++i];
         } else if (result.command == Command::Layout
                    && (argument == "reset" || argument == "zones"
                        || argument == "split" || argument == "rejoin")
@@ -479,7 +485,7 @@ QString Cli::humanLayoutZones(const QJsonObject &zones)
         for (const auto &entry : device.value("zones").toArray()) {
             const auto zone = entry.toObject();
             text += it.key() + '\t' + zone.value("id").toString() + '\t'
-                + zone.value("name").toString() + '\t' + split + '\t'
+                + zone.value("customName").toString(zone.value("name").toString()) + '\t' + split + '\t'
                 + QString::number(zone.value("ledCount").toInt());
             for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
                 text += '\t' + QString::number(zone.value(field).toDouble());

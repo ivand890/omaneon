@@ -83,6 +83,7 @@ service with `systemctl --user restart omaneon`.
 | `omaneon output [--device <id-prefix>] [gamma=value saturation=value brightness=value] [--json]` | Show or adjust LED correction; device values accept `inherit` |
 | `omaneon theme [--json]` | Read the active Omarchy palette |
 | `omaneon layout [id] [field=value ...] [--json]` | Read layout or set x, y, width, height, rotation |
+| `omaneon layout <id> --zone <zone-id> --name "Top fans" [--json]` | Name a zone or pass `--name ""` to restore the plugin name |
 | `omaneon layout reset [id] [--json]` | Reset one placement or all remembered placements |
 | `omaneon profile [list] [--json]` | List profiles and mark the active one and unsaved changes |
 | `omaneon profile save <name> [--replace] [--json]` | Save the current setup and make it active |
@@ -103,6 +104,8 @@ From the CLI, split with `omaneon layout split <id>`, list zones with
 `omaneon layout zones <id>`, place one with
 `omaneon layout <id> --zone ch1 x=0 y=0 width=0.5 height=0.1 rotation=0`, and
 rejoin with `omaneon layout rejoin <id>`.
+Use `omaneon layout <id> --zone ch3 --name "Top fans"` to label a channel,
+even if it has no LEDs. Its ID stays `ch3`. Pass `--name ""` to clear the label.
 Daemon commands normally exit 0 on success, 3 when unavailable, 1 on request
 failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 
@@ -110,7 +113,7 @@ Save a setup with `omaneon profile save "Evening light"`. Use
 `omaneon profile apply "Evening light"` in a keybinding to return to it.
 A profile captures the current effect, its parameters and theme links,
 output correction, device placements, split zones and groups. Hardware settings
-such as LED counts and remembered values of other effects stay separate.
+such as LED counts, custom zone names and remembered values of other effects stay separate.
 Devices added later keep their own placements and correction overrides.
 
 `omaneon profile` marks the active profile with `*`. Edits persist as the
@@ -125,7 +128,10 @@ when a device is selected). Select a device on the canvas or in the list, drag o
 resize it, or edit its placement numerically. Hover for the full device name.
 For a controller with zones, choose **Split into zones** in the inspector or
 press `S` on the canvas. Select a zone under the device name or drag its box
-to the fan or strip's position. Empty zones appear only in the list. Select
+to the fan or strip's position. Click **Zone name** in the inspector or press
+`F2` on the canvas. Enter up to 64 characters and press Enter to save, or clear
+the field and press Enter to restore the plugin name. Placement resets and
+profile changes keep these names. Empty zones appear only in the list. Select
 the parent device for brightness and setup or choose **Rejoin** to return to
 its whole placement. **Reset device** also clears saved zone placements on a
 connected controller. Undo restores them together.
@@ -160,6 +166,7 @@ the active profile. Applying any profile discards those changes.
 | Ctrl+G | Group selected items |
 | Ctrl+Shift+G | Ungroup selected groups |
 | S | Split into zones or rejoin |
+| F2 | Rename the selected zone |
 | Ctrl+Tab | Leave canvas for controls |
 | Wheel or Ctrl++ / Ctrl+- | Zoom around the pointer (canvas center when outside) |
 | Ctrl+Arrows | Pan view |
@@ -194,7 +201,7 @@ overridden by `OMANEON_CONFIG_DIR`.
 | File | Contents |
 |---|---|
 | `state.json` | Saved effect selection, per-effect values, device parameters and output correction |
-| `layout.json` | Remembered device and zone placements, split state and groups |
+| `layout.json` | Remembered device and zone placements, custom zone names, split state and groups |
 | `profiles/<id>.json` | One named lighting setup per file |
 | `config.json` | Optional host configuration; settings below apply on daemon restart |
 

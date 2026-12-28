@@ -124,6 +124,153 @@ private slots:
         qputenv("OMANEON_THEME_DIR", previousTheme);
     }
 
+    void namedDeviceOnly()
+    {
+        add(0);
+        add(1);
+        start();
+        const QString id = "virtual:0";
+        const auto restore = [&](QJsonObject entry, const QString &name, const QString &error = {}) {
+            entry.insert("customZoneNames", QJsonObject{{"left", name}});
+            call("layout.restore", {{"devices", QJsonObject{{id, entry}}}}, error);
+        };
+        restore({}, "Top fans");
+        devices.removeEndpoint(id);
+        QTRY_COMPARE(call("status")["deviceStates"].toObject()["running"], 1);
+        QVERIFY(call("layout.zones").contains(id));
+        const auto saved = call("profile.save", {{"name", "Base"}})["activeProfile"].toObject();
+        QVERIFY(!read(path(saved["id"].toString())).contains(id.toUtf8()));
+
+        // The profile never knew this device, so it cannot undo its arrangement.
+        add(0);
+        QTRY_COMPARE(call("status")["deviceStates"].toObject()["running"], 2);
+        const QJsonObject geometry{{"placement", Layout::json({.1, .2, .3, .4, 5})}, {"zones", QJsonObject{
+            {"split", true}, {"placements", QJsonObject{{"left", Layout::json({.2, .3, .1, .1, 7})}}}}}};
+        const auto before = call("layout.get", {{"includeZones", true}});
+        restore(geometry, "a\nb", "invalid_params");
+        restore({{"placement", QJsonValue::Null}}, "Half", "invalid_params");
+        QCOMPARE(call("layout.get", {{"includeZones", true}}), before);
+        restore(geometry, "Desk");
+        const auto arranged = call("layout.get", {{"includeZones", true}});
+        QCOMPARE(arranged[id].toObject()["customZoneNames"].toObject()["left"], "Desk");
+        QCOMPARE(arranged[id].toObject()["rotation"], 5);
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        call("profile.apply", {{"name", "Base"}});
+        QCOMPARE(call("layout.get", {{"includeZones", true}}), arranged);
+
+        // Without a name or a layout, an unplugged device is forgotten.
+        restore({}, "");
+        call("layout.reset", {{"id", id}});
+        devices.removeEndpoint(id);
+        QTRY_COMPARE(call("status")["deviceStates"].toObject()["running"], 1);
+        QVERIFY(!call("layout.zones").contains(id));
+        call("layout.zones", {{"id", id}}, "device_not_found");
+
+        stop();
+        const auto file = config + "/layout.json";
+        auto layout = QJsonDocument::fromJson(read(file)).object();
+        QJsonObject labels;
+        for (int i = 0; i < 257; ++i) {
+            labels.insert(QString("zone%1").arg(i), "Name");
+        }
+        layout.insert("zoneNames", QJsonObject{{id, labels}});
+        layout.insert("customZoneNames", QJsonObject{{id, labels}});
+        write(file, QJsonDocument(layout).toJson());
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression("Invalid saved zone names.*"));
+        start();
+        QCOMPARE(call("layout.get", {{"includeZones", true}})[id].toObject()["customZoneNames"].toObject().size(), 256);
+    }
+
+    void zoneNames()
+    {
+        add(0);
+        start();
+        const QString id = "virtual:0";
+        const auto patch = [&](const QJsonObject &names, const QString &error = {}) {
+            const QJsonObject entry{{"customZoneNames", names}};
+            call("layout.restore", {{"devices", QJsonObject{{id, entry}}}}, error);
+        };
+        const auto zones = [&] { return call("layout.zones")[id].toObject()["zones"].toArray(); };
+        const auto left = [&] { return zones().first().toObject(); };
+        const auto snapshot = [&] {
+            return call("layout.get", {{"includeGroups", true}, {"includeZones", true}});
+        };
+        call("profile.save", {{"name", "Before"}});
+        const auto initial = snapshot();
+        for (const auto &bad : QList<QJsonValue>{false, 42, QJsonArray{}, "   ", "a\tb", QString(65, 'x')}) {
+            patch({{"left", "Valid"}, {"right", bad}}, "invalid_params");
+            QCOMPARE(snapshot(), initial);
+        }
+        patch({{"missing", "Unknown"}}, "invalid_params");
+        const QJsonObject change{{"customZoneNames", QJsonObject{{"left", "New"}}}};
+        call("layout.restore", {{"devices", QJsonObject{{"unknown", change}}}}, "device_not_found");
+        call("layout.restore", {{"devices", QJsonObject{{id, change}}}, {"groups", false}}, "invalid_params");
+        QCOMPARE(snapshot(), initial);
+
+        const auto original = left();
+        patch({{"left", "  Top fans  "}, {"right", "Top fans"}});
+        auto renamed = left();
+        QCOMPARE(renamed.take("customName"), "Top fans");
+        QCOMPARE(renamed, original);
+        QCOMPARE(zones().at(1).toObject()["customName"], "Top fans");
+        QCOMPARE(call("devices.get", {{"id", id}})["zones"].toArray().first().toObject()["customName"], "Top fans");
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        const auto saved = call("profile.save", {{"name", "After"}})["activeProfile"].toObject();
+        QVERIFY(!read(path(saved["id"].toString())).contains("customZoneNames"));
+        patch({{"left", "New"}, {"right", QJsonValue::Null}});
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        call("profile.apply", {{"name", "After"}});
+        QCOMPARE(left()["customName"], "New");
+        QVERIFY(!zones().at(1).toObject().contains("customName"));
+        call("profile.apply", {{"name", "Before"}});
+        stop();
+        devices.removeEndpoint(id);
+        start();
+        QCOMPARE(left()["name"], "Left");
+        QCOMPARE(left()["customName"], "New");
+        QCOMPARE(left()["automatic"], true);
+        patch({{"left", "Unplugged"}});
+        stop();
+        add(0);
+        start();
+        QCOMPARE(left()["customName"], "Unplugged");
+        place(id);
+        call("layout.reset", {{"id", id}, {"zone", "left"}});
+        call("layout.rejoin", {{"id", id}});
+        call("layout.split", {{"id", id}});
+        QCOMPARE(left()["customName"], "Unplugged");
+        call("layout.reset", {{"id", id}});
+        QCOMPARE(left()["customName"], "Unplugged");
+        call("layout.reset");
+        QCOMPARE(left()["customName"], "Unplugged");
+
+        place(id);
+        const auto groups = Layout::groupsToJson({{QString(32, 'a'), {"Pair", {{id, "left"}, {id, "right"}}}}});
+        call("layout.restore", {{"devices", QJsonObject{}}, {"groups", groups}});
+        const auto before = snapshot();
+        patch({{"left", "<b>Desk</b>"}});
+        QCOMPARE(snapshot()["groups"], groups);
+        patch({{"left", "Unplugged"}});
+        QCOMPARE(snapshot(), before);
+        stop();
+        const auto file = config + "/layout.json";
+        auto layout = QJsonDocument::fromJson(read(file)).object();
+        auto labels = layout["customZoneNames"].toObject()[id].toObject();
+        labels.insert("right", "invalid\nname");
+        labels.insert("unknown", "ignored");
+        layout.insert("customZoneNames", QJsonObject{{id, labels}, {"other", 12}});
+        write(file, QJsonDocument(layout).toJson());
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression("Invalid saved zone names.*"));
+        start();
+        QCOMPARE(snapshot(), before);
+        QVERIFY(QFileInfo::exists(file + ".bad"));
+        patch({{"left", ""}});
+        stop();
+        start();
+        QVERIFY(!left().contains("customName"));
+        QCOMPARE(left()["name"], "Left");
+    }
+
     void groups()
     {
         add(0);
@@ -402,6 +549,8 @@ private slots:
         client.startMonitoring(60000);
         QTRY_VERIFY(server.hasPendingConnections());
         auto *peer = server.nextPendingConnection();
+        client.renameZone({"virtual:0", "left"}, "Top fans");
+        QVERIFY(client.canUndoLayout());
         client.selectEffect("solid");
         client.setOutput({}, "brightness", .2);
         client.profile("apply", "New");
@@ -430,7 +579,9 @@ private slots:
         readThrough("ping", fresh);
         reply(fresh["effect.get"], {{"id", "gradient"}});
         reply(fresh["output.get"], {{"brightness", .7}});
-        reply(fresh["layout.get"], {{"virtual:0", QJsonObject{{"rotation", 45}}}});
+        const QJsonObject labels{{"left", "Top fans"}};
+        reply(fresh["layout.get"], {{"virtual:0", QJsonObject{{"rotation", 45}, {"customZoneNames", labels}}}});
+        reply(old["layout.restore"], {});
         reply(old["effect.get"], {{"id", "solid"}});
         reply(old["effect.set"], {{"id", "solid"}});
         reply(old["output.get"], {{"brightness", 1}});
@@ -443,6 +594,8 @@ private slots:
         QCOMPARE(client.effect()["id"].toString(), "gradient");
         QCOMPARE(client.output()["brightness"].toDouble(), .7);
         QCOMPARE(client.layout()["virtual:0"].toMap()["rotation"].toInt(), 45);
+        QCOMPARE(client.layout()["virtual:0"].toMap()["customZoneNames"].toMap(), labels.toVariantMap());
+        QVERIFY(!client.canUndoLayout() && !client.canRedoLayout());
         QCOMPARE(client.status()["activeProfile"].toMap(), active.toVariantMap());
         QVERIFY(!client.status()["unsavedChanges"].toBool());
     }

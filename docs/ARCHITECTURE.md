@@ -223,8 +223,11 @@ fields, `Reset placement`, per-device brightness (with inheritance status) and
 `Set up device →` jump when a device is selected. Zoned devices offer
 `Split into zones` or `Rejoin` (canvas shortcut `S`). Split devices show indented
 zone rows, with empty zones marked in text. The parent row keeps device
-settings available. Zone selection edits only that placement and keeps
-brightness and setup tied to the parent. Clicking empty canvas or
+settings available. Selecting a zone exposes its placement and a Zone name
+field (F2 from the canvas). The label includes the plugin name. Enter or
+focus loss commits the edit, Escape cancels it and clearing restores the
+plugin name. Undo and redo send only that zone's name change. Brightness
+and setup stay tied to the parent. Clicking empty canvas or
 pressing `Escape` deselects. In compact layouts (640 × 460), the canvas stays on
 top while `Effects`, `Devices` and the inspector become tabs below, reusing the
 same `LayoutEditor` instance; unselected canvas labels are hidden and small boxes
@@ -509,9 +512,9 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}`. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` wraps this result as `{devices, groups}` and includes unplugged automatic members |
-| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. Optional `groups` replaces the complete group map atomically with the device edits. With groups, `devices` may be empty. Returns `{}` |
-| `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, size, ledCount, x, y, width, height, rotation, automatic}]}` |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}`. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout` and `customZoneNames` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` wraps this result as `{devices, groups}` and includes unplugged automatic members |
+| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply a `customZoneNames` patch alone or alongside both geometry fields. Optional `groups` replaces the complete group map atomically with the device edits. With groups, `devices` may be empty. Returns `{}` |
+| `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, customName?, size, ledCount, x, y, width, height, rotation, automatic}]}` |
 | `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement) and returns its zone entry |
 | `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
 | `layout.set` | Params: `{id, zone?, placement: {x, y, width, height, rotation}}`; sets a whole device or one zone and returns the normalized placement |
@@ -547,7 +550,7 @@ when a worker reports a device state transition.
 
 `devices.list` returns compact device summaries: id, name, plugin, type, state,
 error, size, ledCount, parameters and (when declared) compact `zones` entries
-(`id`, `name`, `size`, `ledCount`), without per-LED metadata. `devices.get {"id":"…"}`
+(`id`, `name`, optional `customName`, `size`, `ledCount`), without per-LED metadata. `devices.get {"id":"…"}`
 returns one device with those fields, its `leds` array and full `zones` entries
 including `leds` indices and `positions`. The window fetches details
 in C++ for its existing layout-editor device property; `omaneon device <id> --json`
@@ -608,6 +611,17 @@ and known device and zone IDs. Omitting groups preserves existing groups except
 for members invalidated by splitting or rejoining. Set, split, rejoin, reset and restore change the layout
 used by the very next rendered frame.
 
+For example, `layout.restore` with
+`{"devices":{"virtual:0":{"customZoneNames":{"left":"Top fans"}}}}`
+changes only the left zone's display name. Omitted names stay unchanged.
+An empty string or null clears one name. Other values must be strings of
+1–64 Unicode characters after trimming, without control characters.
+The daemon validates the entire request before applying it. The same
+name can be used on multiple zones, including empty or rejoined zones.
+In `layout.zones`, `devices.list` and `devices.get`, `name` remains the
+plugin name. Display `customName` verbatim when present, otherwise
+translate `name`. Disconnected devices use remembered plugin names.
+
 The `omaneon layout` CLI exposes zone operations alongside whole-device
 placement, all supporting `--json`:
 
@@ -615,6 +629,7 @@ placement, all supporting `--json`:
 - `omaneon layout split <device-id> [--json]` — split a device into its zones
 - `omaneon layout rejoin <device-id> [--json]` — rejoin a device to its whole placement
 - `omaneon layout <device-id> --zone <zone-id> [field=value ...] [--json]` — show or place one zone
+- `omaneon layout <device-id> --zone <zone-id> --name "Top fans" [--json]` — rename a zone, or use `--name ""` to clear it
 - `omaneon layout reset <device-id> --zone <zone-id> [--json]` — reset one zone
 
 ## Lighting profiles
@@ -641,11 +656,15 @@ The daemon reads `profiles/<id>.json` on startup. The ID is a generated UUID
 in 32 lowercase hexadecimal digits. The version 1 object contains `version`,
 `name`, `effect` (ID), `parameters` (property to value, including theme keys
 for all linked colors), `output` (as in `output.get`), `layout` (as in
-`layout.json`) and `knownDevices` (array of device IDs connected or with
+`layout.json` except for `customZoneNames`) and `knownDevices` (array of device IDs connected or with
 stored settings at capture time). Plugin parameter values and remembered
 values of other effects stay in `state.json`. The optional `activeProfile`
 field there holds only the selected ID. Startup restores the current setup
 independently of the snapshot, preserving unsaved changes.
+
+Custom zone names describe the hardware. Profiles never capture, restore
+or compare them. Applying a profile keeps current names and their remembered
+plugin labels, even for an unplugged controller.
 
 Apply restores the whole layout and correction overrides for each known ID,
 including unplugged devices. Missing entries mean automatic placement,
@@ -673,12 +692,15 @@ can still manage the profile.
 set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
 fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
-`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
+`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
+`zoneNames` remembers plugin labels. `customZoneNames` stores only user
+overrides, up to 256 per device and 1024 total. Placement resets, changes
+to LED counts and rejoining a device leave the overrides intact.
 Existing `layout.json` files without `zones` load without loss. Disconnected
 device and zone placements are retained. Invalid layout files are renamed
 to `layout.json.bad`; automatic bands are then used. Invalid `zones` entries log a
 warning and are skipped; the valid ones are kept and the original file is copied
-to `layout.json.bad`. The same recovery applies to corrupt groups. Each group
+to `layout.json.bad`. The same recovery applies to corrupt groups and custom zone names. Each group
 ID is 32 lowercase hexadecimal digits and the trimmed name has 1–64 Unicode
 characters without control characters. There are at most 128 groups, 2–256
 distinct targets per group and 1024 members total. A member supplies its

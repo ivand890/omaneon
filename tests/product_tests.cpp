@@ -1577,6 +1577,11 @@ private slots:
                  {"layout", "split", "--zone", "ch1", "a"},
                  {"layout", "a", "--zone", "ch1", "--zone", "ch2"},
                  {"layout", "reset", "a", "--zone", ""},
+                 {"layout", "a", "--name", "Desk"},
+                 {"layout", "a", "--zone", "left", "--name"},
+                 {"layout", "a", "--zone", "left", "--name", "--json"},
+                 {"layout", "a", "--zone", "left", "--name", "Desk", "x=1"},
+                 {"layout", "reset", "a", "--zone", "left", "--name", "Desk"},
                  {"layout", "a", "--zone", "", "x=1"}}) {
             QCOMPARE(Cli::parse(args).command, Cli::Command::Error);
         }
@@ -2252,6 +2257,34 @@ export function Shutdown() {}
         QCOMPARE(res.first, 0);
         QVERIFY(QString::fromUtf8(res.second).contains("virtual:0\tleft\tLeft\tno\t2"));
 
+        res = runCli({"layout", "virtual:", "--zone", "left", "--name", " Top fans ", "--json"});
+        QCOMPARE(res.first, 0);
+        const auto named = QJsonDocument::fromJson(res.second).object()["virtual:0"].toObject();
+        QCOMPARE(named["split"], false);
+        QCOMPARE(named["zones"].toArray().first().toObject()["customName"], "Top fans");
+        QCOMPARE(named["zones"].toArray().first().toObject()["name"], "Left");
+        res = runCli({"layout", "zones"});
+        QCOMPARE(res.first, 0);
+        QVERIFY(res.second.contains("virtual:0\tleft\tTop fans\tno\t2"));
+        const auto summary = call(socket, "devices.list")["result"].toArray().first().toObject();
+        QCOMPARE(summary["zones"].toArray().first().toObject()["customName"], "Top fans");
+        const auto setCount = [&](int n) {
+            QVERIFY(call(socket, "devices.setProperty", {{"id", "virtual:0"}, {"property", "ledCount"},
+                                                        {"value", n}}).contains("result"));
+            QTRY_COMPARE(call(socket, "devices.list")["result"].toArray().first().toObject()["ledCount"], n);
+        };
+        setCount(1);
+        res = runCli({"layout", "virtual:0", "--zone", "left", "--name", "Empty header"});
+        QCOMPARE(res.first, 0);
+        QVERIFY(res.second.contains("virtual:0\tleft\tEmpty header\tno\t0"));
+        setCount(4);
+        res = runCli({"layout", "virtual:0", "--zone", "left"});
+        QCOMPARE(res.first, 0);
+        QVERIFY(res.second.contains("virtual:0\tleft\tEmpty header\tno\t2"));
+        res = runCli({"layout", "virtual:0", "--zone", "left", "--name", ""});
+        QCOMPARE(res.first, 0);
+        QVERIFY(res.second.contains("virtual:0\tleft\tLeft\tno\t2"));
+
         // Prefix resolution works for split, place, reset, rejoin.
         res = runCli({"layout", "split", "virtual:", "--json"});
         QCOMPARE(res.first, 0);
@@ -2433,6 +2466,8 @@ private:
             return call(socket, "layout.zones")["result"].toObject()[id].toObject();
         };
         Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        // Only metadata is translated, even if user text is also a catalog key.
+        write(runtime.filePath("en.json"), R"({"Top fans":"Translated","Left":"Left side"})");
         Translator translator(runtime.filePath("language"), runtime.path());
         DaemonClient client(runtime.filePath("daemon.sock"));
         client.startMonitoring(50);
@@ -2645,8 +2680,10 @@ private:
             });
             key(Qt::Key_0);
             item("groupName")->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_X);
             QTest::keyClick(window, Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
             QCOMPARE(client.groups().size(), 1);
+            QTest::keyClick(window, Qt::Key_Escape);
             editor->forceActiveFocus();
             mouse(.25, .25, Qt::ControlModifier);
             mouse(.75, .25, Qt::ControlModifier | Qt::ShiftModifier);
@@ -2699,9 +2736,52 @@ private:
         QVERIFY(item("setupDeviceButton")->isVisible());
         key(Qt::Key_Tab);
         QCOMPARE(editor->selectedZone(), "left");
+        QCOMPARE(editor->selectedName(), "Omaneon Virtual Strip · Left side");
         click("lightsZone-virtual:0-right");
         QCOMPARE(editor->selectedZone(), "right");
         QCOMPARE(item("inspectorTitle")->property("text").toString(), "Omaneon Virtual Strip · Right");
+        auto *field = item("zoneName");
+        QVERIFY(field && field->isVisible());
+        QVERIFY(field->property("text").toString().isEmpty());
+        key(Qt::Key_F2);
+        QVERIFY(field->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Q);
+        QTest::keyClick(window, Qt::Key_P, Qt::ControlModifier);
+        QVERIFY(field->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(editor->split());
+        QTest::keyClick(window, Qt::Key_X);
+        const QJsonObject patch{{"customZoneNames", QJsonObject{{"right", "External"}}}};
+        QVERIFY(call(socket, "layout.restore", {{"devices", QJsonObject{{id, patch}}}}).contains("result"));
+        QTRY_COMPARE(editor->customZoneName(), "External");
+        QCOMPARE(field->property("text").toString(), "x");
+        editor->select(id, "left");
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(editor->customZoneName().isEmpty());
+        QCOMPARE(zones()["zones"].toArray().at(1).toObject()["customName"], "External");
+        editor->select(id, "right");
+        action([&] {
+            click("zoneName");
+            QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClick(window, Qt::Key_Backspace);
+            QTest::keyClick(window, Qt::Key_Return);
+        });
+        QCOMPARE(editor->selectedName(), "Omaneon Virtual Strip · Right");
+        QVERIFY(!zones()["zones"].toArray().at(1).toObject().contains("customName"));
+
+        // Undo works right after Enter, while the field still has the focus.
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto placed = snapshot();
+        auto *x = item("placement-x");
+        x->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(snapshot() != placed);
+        QVERIFY(x->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QTRY_COMPARE(snapshot(), placed);
         const auto right = zones()["zones"].toArray().at(1);
         const auto start = point(.375, .5);
         const auto end = point(.2, .25);
@@ -2832,6 +2912,23 @@ private:
         key(Qt::Key_Tab);
         QCOMPARE(editor->selectedZone(), "right");
         QCOMPARE(zones()["zones"].toArray()[0].toObject()["width"], beforeEmpty["width"]);
+        client.profile("update", "Zones");
+        QTRY_VERIFY(!client.profileBusy());
+        QTest::mouseMove(window, point(.725, .7));
+        action([&] {
+            key(Qt::Key_F2);
+            QVERIFY(field->hasActiveFocus());
+            for (const auto c : QByteArray("Top fans")) {
+                QTest::keyClick(window, c);
+            }
+            QTest::keyClick(window, Qt::Key_Return);
+        });
+        QCOMPARE(call(socket, "status")["result"].toObject()["unsavedChanges"], false);
+        QCOMPARE(editor->selectedName(), "Omaneon Virtual Strip · Top fans");
+        QCOMPARE(editor->hoverName(), editor->selectedName());
+        QCOMPARE(item("inspectorTitle")->property("text").toString(), editor->selectedName());
+        QCOMPARE(item("lightsZone-virtual:0-right")->property("label").toString(), "Top fans");
+        QCOMPARE(field->property("text").toString(), "Top fans");
         QTest::mouseMove(window, {1, 1});
         QTest::qWait(150);
         QVERIFY(window->grabWindow().save(dir + "/zones-1160x800.png"));

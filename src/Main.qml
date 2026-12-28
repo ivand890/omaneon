@@ -24,6 +24,9 @@ ApplicationWindow {
     property string setupDeviceId: ""
     property bool conflictsDismissed: false
     property bool helpVisible: false
+    readonly property bool typing: activeFocusItem instanceof TextInput
+    // A committed field keeps the focus, but Ctrl shortcuts belong to the window again.
+    readonly property bool editing: !!activeFocusItem?.dirty
     readonly property bool compact: width < 820 || height < 560
 
     readonly property var selectedDevice: {
@@ -70,39 +73,37 @@ ApplicationWindow {
 
     Shortcut {
         sequence: "Ctrl+P"
-        enabled: daemonClient.connected && !win.helpVisible && !profiles.menuVisible
+        enabled: !win.editing && daemonClient.connected && !win.helpVisible && !profiles.menuVisible
         onActivated: profiles.openMenu()
     }
     Shortcut {
         sequence: "?"
-        enabled: !profiles.menuVisible && !(win.activeFocusItem instanceof TextInput)
+        enabled: !win.typing && !profiles.menuVisible
         onActivated: win.helpVisible = !win.helpVisible
     }
     Shortcut {
         sequence: "Q"
-        enabled: !profiles.menuVisible && !(win.activeFocusItem instanceof TextInput)
+        enabled: !win.typing && !profiles.menuVisible
         onActivated: Qt.quit()
     }
     Shortcut {
         sequence: "Ctrl+G"
-        enabled: !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canGroup
-                 && !(win.activeFocusItem instanceof TextInput)
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canGroup
         onActivated: editor.group()
     }
     Shortcut {
         sequence: "Ctrl+Shift+G"
-        enabled: !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canUngroup
-                 && !(win.activeFocusItem instanceof TextInput)
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canUngroup
         onActivated: editor.ungroup()
     }
     Shortcut {
         sequence: "Ctrl+Z"
-        enabled: !profiles.menuVisible
+        enabled: !win.editing && !profiles.menuVisible
         onActivated: daemonClient.undoLayout()
     }
     Shortcut {
         sequence: "Ctrl+Shift+Z"
-        enabled: !profiles.menuVisible
+        enabled: !win.editing && !profiles.menuVisible
         onActivated: daemonClient.redoLayout()
     }
     Shortcut {
@@ -112,8 +113,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.selected.length > 0
-                 && !(win.activeFocusItem instanceof TextInput)
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.selected.length > 0
         onActivated: editor.selected = ""
     }
 
@@ -620,7 +620,7 @@ ApplicationWindow {
                                         readonly property var modelData: editor.rows[index] ?? ({})
                                         readonly property bool isZone: !!modelData.zone
                                         readonly property bool selected: !!modelData.selected
-                                        readonly property string label: win.dynamicText(modelData.name)
+                                        readonly property string label: modelData.customName || win.dynamicText(modelData.name)
                                         readonly property bool hasError: (modelData.error || "").length > 0
                                         objectName: isZone ? "lightsZone-" + modelData.id + "-" + modelData.zone
                                                            : "lightsDevice-" + modelData.id
@@ -644,7 +644,7 @@ ApplicationWindow {
                                         Layout.leftMargin: isZone ? 18 : 0
                                         opacity: modelData.state === "absent" ? 0.6 : 1.0
                                         Accessible.name: modelData.group ? qsTr("%1 · %2").arg(label).arg(modelData.group)
-                                            : modelData.empty ? qsTr("%1 (empty)").arg(label) : label
+                                            : modelData.empty && modelData.connected ? qsTr("%1 (empty)").arg(label) : label
                                         onClicked: {
                                             editor.select(modelData.id, modelData.zone)
                                             if (win.compact)
@@ -697,7 +697,7 @@ ApplicationWindow {
                                                 }
                                             }
                                             Label {
-                                                visible: !!lightsDevItem.modelData.empty
+                                                visible: !!lightsDevItem.modelData.empty && lightsDevItem.modelData.connected
                                                 text: qsTr("Empty")
                                                 color: theme.secondaryText
                                                 font.pixelSize: 11
@@ -836,6 +836,12 @@ ApplicationWindow {
                                     case Qt.Key_N: editor.extend(shift); break
                                     case Qt.Key_I: editor.isolate(); break
                                     case Qt.Key_F: editor.fit(); break
+                                    case Qt.Key_F2:
+                                        if (editor.selectionCount === 1 && editor.selectedZone) {
+                                            if (win.compact) win.compactTab = "inspector"
+                                            inspectorPanel.editZoneName()
+                                        }
+                                        break
                                     case Qt.Key_S:
                                         if (!event.isAutoRepeat) editor.toggleSplit()
                                         break
@@ -1173,7 +1179,7 @@ ApplicationWindow {
                             + "Ctrl+Arrows — Pan view; F — Fit all\n"
                             + "Middle drag or Space+drag — Pan view\n"
                             + "Ctrl+wheel — Scale selection\n"
-                            + "S — Split into zones or rejoin\n"
+                            + "S — Split or rejoin; F2 — Rename zone\n"
                             + "Arrows — Move (Shift: ×5, Alt: fine)\n"
                             + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
                             + "W / H — Shrink width / height (Shift: grow)\n"

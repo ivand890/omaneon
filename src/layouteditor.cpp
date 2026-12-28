@@ -195,6 +195,18 @@ void LayoutEditor::ungroup()
     }
 }
 
+QString LayoutEditor::customZoneName() const
+{
+    return m_entries.value(selected()).toMap().value("customZoneNames").toMap().value(selectedZone()).toString();
+}
+
+void LayoutEditor::renameZone(const QString &name)
+{
+    if (m_client && selectionCount() == 1 && !selectedZone().isEmpty()) {
+        m_client->renameZone(m_selected, name);
+    }
+}
+
 void LayoutEditor::renameGroup(const QString &name)
 {
     if (m_client && !groupName().isEmpty() && Profiles::validName(name)) {
@@ -335,6 +347,7 @@ void LayoutEditor::clientChanged()
     if (entries == m_entries && devices == m_devices && groups == m_groups) {
         return;
     }
+    const auto previousHover = hoverName();
     const auto previousMembership = m_membership;
     const auto previousGroups = m_groups;
     if (m_groups != groups) {
@@ -372,17 +385,20 @@ void LayoutEditor::clientChanged()
         if (!detailed) {
             zones = {};
             const auto names = entry.value("zoneNames").toMap();
-            auto keys = stored.keys();
+            auto keys = stored.keys() + names.keys();
+            keys.removeDuplicates();
             for (auto it = m_membership.cbegin(); it != m_membership.cend(); ++it) {
                 if (it.key().device == id && !it.key().zone.isEmpty() && !keys.contains(it.key().zone)) {
                     keys.append(it.key().zone);
                 }
             }
+            keys.sort();
             for (const auto &key : keys) {
                 zones.append(QJsonObject{{"id", key}, {"name", names.value(key, key).toString()}});
             }
         }
-        if (!zones.isEmpty()) {
+        // An unplugged device can only be split if its zones were placed before.
+        if (detailed ? !zones.isEmpty() : !stored.isEmpty()) {
             m_zoned.insert(id);
         }
         rows.append(QVariantMap{{"id", id}, {"zone", ""}, {"name", entry.value("name", id)},
@@ -408,6 +424,7 @@ void LayoutEditor::clientChanged()
             // Without the device its LEDs are unknown, but a saved placement still shows.
             const bool empty = indices.isEmpty() && (detailed || !stored.contains(key.zone));
             rows.append(QVariantMap{{"id", id}, {"zone", key.zone}, {"name", name},
+                                    {"customName", entry.value("customZoneNames").toMap().value(key.zone)},
                                     {"connected", connected}, {"empty", empty}});
             if (empty && !m_membership.contains(key)) {
                 continue;
@@ -442,6 +459,9 @@ void LayoutEditor::clientChanged()
     m_baseRows = rows;
     updateRows();
     updateHover(m_pointer);
+    if (previousHover != hoverName()) {
+        emit hoverChanged();
+    }
     auto remaining = m_selection;
     remaining.removeIf([&](const Target &t) {
         return !m_placements.contains(t) && !m_inactive.contains(t)
@@ -620,8 +640,11 @@ QString LayoutEditor::deviceName(const Target &id) const
     const auto translate = [this](const QString &name) {
         return m_translator ? m_translator->dynamic(name) : name;
     };
-    const auto name = translate(m_entries.value(id.device).toMap().value("name", id.device).toString());
-    return id.zone.isEmpty() ? name : tr("%1 · %2").arg(name, translate(m_zoneNames.value(id)));
+    const auto entry = m_entries.value(id.device).toMap();
+    const auto name = translate(entry.value("name", id.device).toString());
+    const auto custom = entry.value("customZoneNames").toMap().value(id.zone).toString();
+    return id.zone.isEmpty() ? name : tr("%1 · %2").arg(name,
+        custom.isEmpty() ? translate(m_zoneNames.value(id)) : custom);
 }
 
 QList<LayoutEditor::Target> LayoutEditor::hits(QPointF point) const

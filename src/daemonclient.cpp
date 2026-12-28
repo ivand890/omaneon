@@ -661,6 +661,22 @@ void DaemonClient::endLayoutDrag()
     emit changed();
 }
 
+void DaemonClient::renameZone(const Layout::Target &target, const QString &name)
+{
+    if (target.zone.isEmpty() || (!name.isEmpty() && !Profiles::validName(name))) {
+        return;
+    }
+    cancelLayoutDrag();
+    const auto previous = m_layout.value(target.device).toMap().value("customZoneNames")
+        .toMap().value(target.zone).toString();
+    if (previous != name.trimmed()) {
+        // Replay only this label, even if another client moves a zone in the meantime.
+        LayoutEdit edit{{{}, {}, target, previous}, {{}, {}, target, name.trimmed()}};
+        pushLayoutEdit(edit);
+        restoreLayout(edit.after);
+    }
+}
+
 void DaemonClient::setGroups(const Layout::Groups &groups)
 {
     cancelLayoutDrag();
@@ -691,6 +707,11 @@ void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layou
     if (edit.before.devices.isEmpty() && !edit.before.groups) {
         return;
     }
+    pushLayoutEdit(edit);
+}
+
+void DaemonClient::pushLayoutEdit(const LayoutEdit &edit)
+{
     m_undo.append(edit);
     if (m_undo.size() > 100) {
         m_undo.removeFirst();
@@ -704,12 +725,28 @@ void DaemonClient::restoreLayout(const LayoutState &state)
     for (auto it = state.devices.begin(); it != state.devices.end(); ++it) {
         auto entry = it.value().toMap();
         const auto current = m_layout.value(it.key()).toMap();
-        for (const auto key : {"name", "connected", "zoneNames"}) {
+        entry.remove("customZoneNames");
+        for (const auto key : {"name", "connected", "zoneNames", "customZoneNames"}) {
             if (current.contains(key)) {
                 entry.insert(key, current.value(key));
             }
         }
         m_layout.insert(it.key(), entry);
+    }
+    if (!state.renamed.isEmpty()) {
+        auto entry = m_layout.value(state.renamed.device).toMap();
+        auto labels = entry.value("customZoneNames").toMap();
+        if (state.name.isEmpty()) {
+            labels.remove(state.renamed.zone);
+        } else {
+            labels.insert(state.renamed.zone, state.name);
+        }
+        if (labels.isEmpty()) {
+            entry.remove("customZoneNames");
+        } else {
+            entry.insert("customZoneNames", labels);
+        }
+        m_layout.insert(state.renamed.device, entry);
     }
     if (state.groups) {
         m_groups = *state.groups;
@@ -736,6 +773,10 @@ void DaemonClient::sendRestore(const LayoutState &state)
             ? QJsonValue::Null : QJsonValue(Layout::geometry(entry));
         devices.insert(it.key(), QJsonObject{{"placement", whole},
             {"zones", QJsonValue::fromVariant(entry.value("zoneLayout"))}});
+    }
+    if (!state.renamed.isEmpty()) {
+        const QJsonObject labels{{state.renamed.zone, state.name}};
+        devices.insert(state.renamed.device, QJsonObject{{"customZoneNames", labels}});
     }
     QJsonObject params{{"devices", devices}};
     if (state.groups) {

@@ -59,6 +59,7 @@ public:
                                   const QString &zone = {});
     Q_INVOKABLE void resetPlacement(const QString &id = {}, const QString &zone = {});
     Layout::Groups groups() const { return m_groups; }
+    void renameZone(const Layout::Target &target, const QString &name);
     void setGroups(const Layout::Groups &groups);
     void setItems(const Layout::Items &items, bool commit);
     void resetItems(const QList<Layout::Target> &targets);
@@ -109,8 +110,11 @@ private:
     struct LayoutState {
         QVariantMap devices;
         std::optional<Layout::Groups> groups;
+        Layout::Target renamed = {};
+        QString name = {};
     };
     struct LayoutEdit { LayoutState before; LayoutState after; };
+    void pushLayoutEdit(const LayoutEdit &edit);
     void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {});
     void restoreLayout(const LayoutState &state);
     void sendRestore(const LayoutState &state);

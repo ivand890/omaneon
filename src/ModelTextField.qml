@@ -39,6 +39,13 @@ TextField {
         } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             commit()
             event.accepted = true
+        } else if (!dirty && (event.matches(StandardKey.Undo) || event.matches(StandardKey.Redo))) {
+            // The field takes these keys before the window's shortcuts can see them.
+            if (event.matches(StandardKey.Undo))
+                daemonClient.undoLayout()
+            else
+                daemonClient.redoLayout()
+            event.accepted = true
         }
     }
 }

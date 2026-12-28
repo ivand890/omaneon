@@ -432,7 +432,7 @@ QJsonObject Layout::json(const Placement &p)
 QJsonObject Layout::geometry(const QVariantMap &entry)
 {
     auto object = QJsonObject::fromVariantMap(entry);
-    for (const auto key : {"automatic", "name", "connected", "zoneLayout", "zoneNames"}) {
+    for (const auto key : {"automatic", "name", "connected", "zoneLayout", "zoneNames", "customZoneNames"}) {
         object.remove(key);
     }
     return object;

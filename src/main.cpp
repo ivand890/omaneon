@@ -443,8 +443,12 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
                         });
                         return;
                     }
-                    if (options.reset) {
-                        client.request("layout.reset", {{"id", id}, {"zone", options.zone}},
+                    if (options.reset || options.layoutAction == Cli::LayoutAction::Rename) {
+                        const QJsonObject change{{"customZoneNames", QJsonObject{{options.zone, options.zoneName}}}};
+                        const QJsonObject params = options.reset
+                            ? QJsonObject{{"id", id}, {"zone", options.zone}}
+                            : QJsonObject{{"devices", QJsonObject{{id, change}}}};
+                        client.request(options.reset ? "layout.reset" : "layout.restore", params,
                             [&, id](const QJsonObject &, const QString &err) {
                                 if (!err.isEmpty()) {
                                     fail(err);
@@ -740,8 +744,10 @@ int main(int argc, char *argv[])
                                           "red=value green=value blue=value] [--json] | "
                                           "layout [zones [device-id] | split <device-id> | rejoin <device-id> | "
                                           "reset [device-id] [--zone zone-id] | "
+                                          "<device-id> --zone zone-id --name <name> | "
                                           "[device-id] [--zone zone-id] [field=value ...]] [--json] | "
-                                          "--help | --version]") << Qt::endl;
+                                          "--help | --version]") << Qt::endl
+                            << QObject::tr("Use --name \"\" to restore the plugin's zone name.") << Qt::endl;
         return 0;
     case Cli::Command::Version:
         QTextStream(stdout) << Cli::Version << Qt::endl;

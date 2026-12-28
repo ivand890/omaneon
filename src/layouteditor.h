@@ -13,6 +13,8 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(DaemonClient *client READ client WRITE setClient NOTIFY changed)
     Q_PROPERTY(QString selected READ selected WRITE setSelected NOTIFY selectedChanged)
     Q_PROPERTY(QString selectedZone READ selectedZone NOTIFY selectedChanged)
+    Q_PROPERTY(QString customZoneName READ customZoneName NOTIFY changed)
+    Q_PROPERTY(QString pluginZoneName READ pluginZoneName NOTIFY changed)
     Q_PROPERTY(QString selectedName READ selectedName NOTIFY changed)
     Q_PROPERTY(int selectionCount READ selectionCount NOTIFY selectedChanged)
     Q_PROPERTY(QString groupName READ groupName NOTIFY changed)
@@ -36,6 +38,9 @@ public:
     void setClient(DaemonClient *client);
     QString selected() const { return m_selected.device; }
     QString selectedZone() const { return m_selected.zone; }
+    QString customZoneName() const;
+    QString pluginZoneName() const { return m_zoneNames.value(m_selected); }
+    Q_INVOKABLE void renameZone(const QString &name);
     QString selectedName() const { return deviceName(m_selected); }
     bool split() const;
     bool canSplit() const { return selectionCount() == 1 && (split() || m_zoned.contains(selected())); }
