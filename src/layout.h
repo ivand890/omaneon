@@ -44,6 +44,7 @@ public:
     static QPointF map(const Placement &p, const QPointF &local);
     static QPolygonF polygon(const Placement &p);
     static QPointF ledPoint(const QJsonObject &device, const QJsonObject &led, const Placement &p);
+    static QStringList hits(const QMap<QString, Placement> &placements, const QPointF &point);
     static QString hit(const QMap<QString, Placement> &placements, const QPointF &point);
     static Placement move(Placement p, QPointF delta, bool snap);
     static Placement resize(Placement p, QPointF edges, QPointF delta, bool aspect, bool snap);

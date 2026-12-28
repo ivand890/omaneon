@@ -22,6 +22,7 @@
 #include <QPainter>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QStyleHints>
 #include <QtTest>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -992,6 +993,330 @@ private slots:
             ++undone;
         }
         QCOMPARE(undone, 100);
+    }
+
+    void automaticWorkspace()
+    {
+        for (int strip : {21, 126}) {
+            // Nollie 8, MSI Mystic Light, ASUS Aura, Aula F75, G502 and G733, plus
+            // extreme aspect ratios and a partially filled last row.
+            const QList<QSize> grids{{strip, 8}, {6, 3}, {19, 1}, {15, 6}, {2, 1}, {1, 2},
+                                     {1, 1}, {1, 200}, {300, 1}, {6, 1}, {16, 9}, {3, 17}};
+            QJsonArray devices, reversed;
+            for (const auto &grid : grids) {
+                const QJsonObject device{{"id", QString::number(devices.size())},
+                                         {"size", QJsonArray{grid.width(), grid.height()}}};
+                devices.append(device);
+                reversed.prepend(device);
+                Layout layout;
+                QList<QRectF> occupied;
+                for (const auto &value : devices) {
+                    const auto id = value.toObject()["id"].toString();
+                    const auto size = grids[id.toInt()];
+                    const auto p = layout.placement(id, devices);
+                    QCOMPARE(layout.placement(id, reversed), p);
+                    const QRectF box(p.x, p.y, p.width, p.height);
+                    QVERIFY(QRectF(0, 0, 1, 1).contains(box));
+                    QVERIFY(p.width >= 0.02 && p.height >= 0.02);
+                    QVERIFY(p.width <= 0.125 * size.width());
+                    QVERIFY(p.width <= 0.5 && p.height <= 0.4);
+                    if (p.width > 0.02 && p.height > 0.02) {
+                        QCOMPARE(p.width * 320 / size.width(), p.height * 200 / size.height());
+                    }
+                    for (const auto &other : occupied) {
+                        QVERIFY(!box.adjusted(-0.01, -0.01, 0.01, 0.01).intersects(other));
+                    }
+                    occupied.append(box);
+                    // Saving one box leaves the others in their original slots.
+                    const Placement saved{-0.2, 0.3, 0.7, 0.4, 45};
+                    layout.placements.insert(id, saved);
+                    QCOMPARE(layout.placement(id, reversed), saved);
+                }
+            }
+        }
+    }
+
+    void workspaceTransform()
+    {
+        QTemporaryDir runtime;
+        DaemonClient client(runtime.filePath("unused"));
+        client.m_layout["a"] = Layout::json({0.3, 0.3, 0.2, 0.2, 0}).toVariantMap();
+        QQuickWindow window;
+        window.resize(800, 500);
+        LayoutEditor editor(window.contentItem());
+        editor.setSize(window.size());
+        editor.setClient(&client);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        auto wheel = [&](const QPoint &point, Qt::KeyboardModifiers modifiers) {
+            QWheelEvent event(point, window.mapToGlobal(point), {}, {0, 120}, Qt::NoButton,
+                              modifiers, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(&window, &event);
+            QVERIFY(event.isAccepted());
+        };
+        auto drag = [&](Qt::MouseButton button, QPoint start, QPoint end) {
+            QTest::mousePress(&window, button, Qt::NoModifier, start);
+            QTest::mouseMove(&window, end);
+            QTest::mouseRelease(&window, button, Qt::NoModifier, end);
+        };
+
+        // (200,125) is still a quarter of the way across and down after zoom.
+        wheel({200, 125}, Qt::NoModifier);
+        QCOMPARE(editor.canvasRect(), QRectF(-40, -25, 960, 600));
+        drag(Qt::MiddleButton, {320, 200}, {336, 210});
+        QCOMPARE(editor.canvasRect(), QRectF(-24, -15, 960, 600));
+        drag(Qt::LeftButton, {520, 400}, {580, 430});
+        QCOMPARE(editor.canvasRect(), QRectF(-24, -15, 960, 600));
+        QVERIFY(editor.selected().isEmpty());
+        QCOMPARE(client.m_layoutRevision, 0);
+        QVERIFY(!client.canUndoLayout());
+
+        // Beyond the right edge at 1x, but inside the zoomed device.
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, {445, 225});
+        QCOMPARE(editor.selected(), QString("a"));
+        drag(Qt::LeftButton, {360, 225}, {408, 255});
+        QCOMPARE(editor.placement()["x"].toDouble(), 0.35);
+        QCOMPARE(editor.placement()["y"].toDouble(), 0.35);
+        drag(Qt::LeftButton, {504, 315}, {552, 345});
+        QCOMPARE(editor.placement()["width"].toDouble(), 0.25);
+        QCOMPARE(editor.placement()["height"].toDouble(), 0.25);
+        QCOMPARE(editor.placement()["x"].toDouble(), 0.35);
+        QCOMPARE(editor.placement()["y"].toDouble(), 0.35);
+        drag(Qt::LeftButton, {432, 173}, {570, 270});
+        QCOMPARE(editor.placement()["rotation"].toDouble(), 90.0);
+        wheel({432, 270}, Qt::ControlModifier);
+        QCOMPARE(editor.placement()["width"].toDouble(), 0.25 * 1.05);
+        QCOMPARE(editor.canvasRect(), QRectF(-24, -15, 960, 600));
+        editor.fit();
+        QCOMPARE(editor.canvasRect(), editor.boundingRect());
+
+        // At a non-unit zoom the rotation handle still flips 18 screen pixels
+        // below a thin box whose top lies against the viewport edge.
+        client.setPlacement("a", Layout::json({0.3, 0.025, 0.2, 0.02, 0}).toVariantMap());
+        wheel({200, 125}, Qt::NoModifier);
+        editor.pan(16, 10);
+        drag(Qt::LeftButton, {360, 30}, {300, 6});
+        QCOMPARE(editor.placement()["rotation"].toDouble(), 90.0);
+        client.setPlacement("a", Layout::json({0.3, 0.4, 0.2, 0.02, 0}).toVariantMap());
+        drag(Qt::LeftButton, {360, 231}, {408, 231});
+        QCOMPARE(editor.placement()["x"].toDouble(), 0.35);
+        QCOMPARE(editor.placement()["height"].toDouble(), 0.02);
+        const Placement outside{-1.9, -1.5, 4, 4, 45};
+        client.setPlacement("a", Layout::json(outside).toVariantMap());
+        const auto revision = client.m_layoutRevision;
+        const auto undo = client.m_undo.size();
+        for (const double factor : {1e6, 1e-9}) {
+            editor.zoom(factor);
+            QVERIFY(editor.canvasRect().width() <= 16 * editor.width());
+            QVERIFY(editor.canvasRect().width() >= editor.width() / 8);
+            for (const int delta : {-1000000, 1000000}) {
+                editor.pan(delta, -delta);
+                QVERIFY(editor.canvasRect().intersects(editor.boundingRect()));
+            }
+        }
+        editor.fit();
+        const auto canvas = editor.canvasRect();
+        QVERIFY(editor.boundingRect().contains(canvas));
+        for (const auto &corner : Layout::polygon(outside)) {
+            QVERIFY(editor.boundingRect().contains(canvas.topLeft()
+                + QPointF(canvas.width() * corner.x(), canvas.height() * corner.y())));
+        }
+        QCOMPARE(client.m_layoutRevision, revision);
+        QCOMPARE(client.m_undo.size(), undo);
+    }
+
+    void workspaceGestures()
+    {
+        QTemporaryDir runtime;
+        DaemonClient client(runtime.filePath("unused"));
+        client.m_layout["a"] = Layout::json({0.1, 0.1, 0.2, 0.2, 0}).toVariantMap();
+        const auto other = Layout::json({0.6, 0.6, 0.2, 0.2, 45}).toVariantMap();
+        client.m_layout["b"] = other;
+        QQuickWindow window;
+        window.resize(800, 500);
+        LayoutEditor editor(window.contentItem());
+        editor.setSize(window.size());
+        editor.setClient(&client);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto press = [&](Qt::MouseButton button, QPoint point) {
+            QTest::mousePress(&window, button, Qt::NoModifier, point);
+        };
+        const auto release = [&](Qt::MouseButton button, QPoint point) {
+            QTest::mouseRelease(&window, button, Qt::NoModifier, point);
+        };
+        const auto x = [&] { return client.layout()["a"].toMap()["x"].toDouble(); };
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, {160, 100});
+        QCOMPARE(editor.selected(), QString("a"));
+        QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 20);
+
+        // A middle click in the middle of a drag neither ends nor reverts it.
+        press(Qt::LeftButton, {160, 100});
+        QTest::mouseMove(&window, {200, 100});
+        press(Qt::MiddleButton, {200, 100});
+        release(Qt::MiddleButton, {200, 100});
+        QVERIFY(client.layoutDragging());
+        QTest::mouseMove(&window, {240, 100});
+        release(Qt::LeftButton, {240, 100});
+        QVERIFY(!client.layoutDragging());
+        QCOMPARE(x(), 0.2);
+        QCOMPARE(client.m_undo.size(), 1);
+
+        // A left click during a pan neither ends it nor touches a device.
+        const auto canvas = editor.canvasRect();
+        press(Qt::MiddleButton, {400, 50});
+        press(Qt::LeftButton, {560, 350});
+        release(Qt::LeftButton, {560, 350});
+        QCOMPARE(editor.selected(), QString("a"));
+        QTest::mouseMove(&window, {420, 60});
+        release(Qt::MiddleButton, {420, 60});
+        QVERIFY(editor.canvasRect() != canvas);
+        editor.fit();
+        QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 20);
+
+        // Selecting another device mid-drag cancels the drag instead of moving that device.
+        press(Qt::LeftButton, {240, 100});
+        QTest::mouseMove(&window, {280, 100});
+        editor.cycle(1);
+        QCOMPARE(editor.selected(), QString("b"));
+        QTest::mouseMove(&window, {320, 100});
+        release(Qt::LeftButton, {320, 100});
+        QCOMPARE(client.layout()["b"].toMap(), other);
+        QCOMPARE(x(), 0.2);
+        QCOMPARE(client.m_undo.size(), 1);
+        editor.setSelected("a");
+        QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 20);
+
+        // A reset mid-drag holds, with one undo step.
+        press(Qt::LeftButton, {240, 100});
+        QTest::mouseMove(&window, {280, 100});
+        client.resetPlacement("a");
+        const auto reset = client.layout()["a"];
+        for (int i = 0; i < 4; ++i) {
+            QTest::mouseMove(&window, {300 + 10 * i, 100});
+        }
+        release(Qt::LeftButton, {330, 100});
+        QCOMPARE(client.layout()["a"], reset);
+        QCOMPARE(client.m_undo.size(), 2);
+
+        // The second press of a double click can start a pan.
+        client.setPlacement("a", Layout::json({0.2, 0.1, 0.2, 0.2, 0}).toVariantMap());
+        editor.setProperty("spaceHeld", false);
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, {240, 100});
+        editor.setProperty("spaceHeld", true);
+        QTest::mouseDClick(&window, Qt::LeftButton, Qt::NoModifier, {240, 100});
+        editor.setProperty("spaceHeld", false);
+        QCOMPARE(x(), 0.2);
+        QTest::qWait(QGuiApplication::styleHints()->mouseDoubleClickInterval() + 20);
+
+        // Changing the client releases its drag.
+        press(Qt::LeftButton, {240, 100});
+        QTest::mouseMove(&window, {280, 100});
+        QVERIFY(client.layoutDragging());
+        editor.setClient(nullptr);
+        QVERIFY(!client.layoutDragging());
+        release(Qt::LeftButton, {280, 100});
+    }
+
+    void workspaceHover()
+    {
+        QTemporaryDir runtime;
+        DaemonClient client(runtime.filePath("unused"));
+        const QString name = "MSI MPG Z690 CARBON WIFI (Mystic Light)";
+        auto entry = Layout::json({0.25, 0.25, 0.5, 0.5, 0}).toVariantMap();
+        entry["name"] = name;
+        client.m_layout["a"] = entry;
+        QQuickWindow window;
+        window.resize(320, 200);
+        LayoutEditor editor(window.contentItem());
+        editor.setSize(window.size());
+        editor.setClient(&client);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto render = [&] {
+            QImage image(window.size(), QImage::Format_RGB32);
+            image.fill(Qt::red);
+            QPainter painter(&image);
+            editor.paint(&painter);
+            painter.end();
+            return image;
+        };
+        QTest::mouseMove(&window, {10, 10});
+        const auto plain = render();
+        QCOMPARE(plain.pixelColor(100, 50), QColor(Qt::white));
+        QCOMPARE(plain.pixelColor(100, 48), QColor(Qt::red));
+        QTest::mouseMove(&window, {160, 100});
+        QCOMPARE(editor.hoverName(), name);
+        const auto hovered = render();
+        QVERIFY(hovered.pixelColor(100, 48) != Qt::red);
+        QCOMPARE(hovered.pixelColor(160, 32), QColor(Qt::red));
+        editor.setSelected("a");
+        const auto selected = render();
+        QCOMPARE(selected.pixelColor(160, 32), QColor(Qt::cyan));
+        QCOMPARE(selected.pixelColor(100, 50), QColor(Qt::cyan));
+        QTest::mouseMove(&window, {10, 10});
+        QVERIFY(editor.hoverName().isEmpty());
+        editor.setSelected({});
+        QTest::mouseMove(&window, {160, 100});
+        editor.zoom(0.8);
+        QTest::mouseMove(&window, {10, 10});
+        // The smaller box puts the label above it, with identical text and dimensions.
+        QCOMPARE(render().copy(84, 32, 152, 24), plain.copy(84, 76, 152, 24));
+        editor.fit();
+
+        // Compare the rendered pill with the explicitly elided string.
+        const QFontMetricsF metrics(QGuiApplication::font());
+        const auto shortName = metrics.elidedText(name, Qt::ElideRight, 168);
+        QVERIFY(shortName.endsWith(QChar(0x2026)));
+        entry["name"] = shortName;
+        client.m_layout["a"] = entry;
+        emit client.changed();
+        QCOMPARE(render(), plain);
+    }
+
+    void workspaceOverlap()
+    {
+        QTemporaryDir runtime;
+        DaemonClient client(runtime.filePath("unused"));
+        const auto original = Layout::json({0.2, 0.2, 0.6, 0.6, 0}).toVariantMap();
+        for (const auto id : {"a", "b", "c"}) {
+            client.m_layout[id] = original;
+            client.m_devices.append(QVariantMap{{"id", id}, {"size", QVariantList{2, 1}}});
+        }
+        QQuickWindow window;
+        window.resize(640, 400);
+        LayoutEditor editor(window.contentItem());
+        editor.setSize(window.size());
+        editor.setClient(&client);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const QPoint point(320, 200);
+        for (const auto id : {"c", "b", "a", "c", "b"}) {
+            QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, point);
+            QCOMPARE(editor.selected(), QString(id));
+        }
+        QVERIFY(!client.canUndoLayout());
+        QTest::mousePress(&window, Qt::LeftButton, Qt::NoModifier, point);
+        QTest::mouseMove(&window, point + QPoint(64, 0));
+        QTest::mouseRelease(&window, Qt::LeftButton, Qt::NoModifier, point + QPoint(64, 0));
+        QCOMPARE(editor.selected(), QString("b"));
+        QCOMPARE(editor.placement()["x"].toDouble(), 0.3);
+        QCOMPARE(client.m_layout["c"].toMap(), original);
+        QTest::mouseDClick(&window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(editor.selected(), QString("b"));
+        QVERIFY(editor.placement()["automatic"].toBool());
+        QCOMPARE(client.m_layout["a"].toMap(), original);
+        QCOMPARE(client.m_layout["c"].toMap(), original);
+
+        // With a previous click in the cycle, the first click of a double click
+        // reaches the next device. The second must reset that one and no other.
+        editor.setSelected({});
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(editor.selected(), QString("c"));
+        QTest::mouseDClick(&window, Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(editor.selected(), QString("a"));
+        QVERIFY(editor.placement()["automatic"].toBool());
+        QCOMPARE(client.m_layout["c"].toMap(), original);
     }
 
     void layoutShortcutDocumentation()
@@ -2057,15 +2382,15 @@ export function Shutdown() {}
         QVERIFY(image.save(QFINDTESTDATA("../build/tests") + "/window.png"));
         editor->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_Right);
-        QTRY_COMPARE(editor->placement().value("x").toDouble(), 0.275);
+        QTRY_COMPARE(editor->placement().value("x").toDouble(), 0.075);
         QTest::keyClick(window, Qt::Key_BracketRight);
         QTRY_COMPARE(editor->placement().value("rotation").toDouble(), 15.0);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(editor->placement().value("rotation").toDouble(), 0.0);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
-        QCOMPARE(editor->placement().value("x").toDouble(), 0.25);
+        QCOMPARE(editor->placement().value("x").toDouble(), 0.05);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
-        QCOMPARE(editor->placement().value("x").toDouble(), 0.275);
+        QCOMPARE(editor->placement().value("x").toDouble(), 0.075);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
         QCOMPARE(editor->placement().value("rotation").toDouble(), 15.0);
         QTest::keyClick(window, Qt::Key_0);
@@ -3541,7 +3866,11 @@ export function Shutdown() {}
         QTRY_COMPARE(reconnecting.status().value("effect").toString(), QString("rainbow"));
     }
 
-    void windowRedesign()
+    void workspaceWindow() { exerciseWindow(true); }
+    void windowRedesign() { exerciseWindow(false); }
+
+private:
+    void exerciseWindow(bool workspace)
     {
         QTemporaryDir runtime("/tmp/omr.XXXXXX");
         QTemporaryDir plugins;
@@ -3671,6 +4000,14 @@ export function Shutdown() {}
         // Configure realistic placements, Rainbow wave, Nollie channel counts and brightness override.
         client.selectEffect("rainbow");
         QTRY_COMPARE(client.effect().value("id").toString(), QString("rainbow"));
+        if (workspace) {
+            checkWorkspaceControls(window, client);
+            for (const auto &warning : warnings) {
+                qDebug().noquote() << warning.toString();
+            }
+            QVERIFY(warnings.isEmpty());
+            return;
+        }
         client.setParameter("virtual:0", "channel1Leds", 40);
         client.setParameter("virtual:0", "channel2Leds", 16);
         client.setParameter("virtual:0", "channel3Leds", 16);
@@ -4029,6 +4366,90 @@ export function Shutdown() {}
             qDebug().noquote() << warning.toString();
         }
         QVERIFY(warnings.isEmpty());
+    }
+
+    void checkWorkspaceControls(QQuickWindow *window, DaemonClient &client)
+    {
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        auto *fit = window->findChild<QQuickItem *>("fitCanvasButton");
+        auto *tip = window->findChild<QObject *>("deviceToolTip");
+        QVERIFY(editor && fit && tip);
+        const QString dir = QDir(QFINDTESTDATA("../build")).filePath("screenshots");
+        QVERIFY(QDir().mkpath(dir));
+        QTRY_COMPARE(client.layout().size(), 6);
+        for (const auto size : {QSize(1160, 800), QSize(640, 460)}) {
+            window->resize(size);
+            QTRY_COMPARE(editor->compact(), size.width() == 640);
+            QTest::mouseMove(window, {5, 5});
+            const auto save = [&](const QString &state) {
+                QTest::qWait(100);
+                const auto shot = window->grabWindow();
+                QCOMPARE(shot.size(), size);
+                QVERIFY(shot.save(QString("%1/workspace-%2x%3-%4.png")
+                    .arg(dir).arg(size.width()).arg(size.height()).arg(state)));
+            };
+            QCOMPARE(editor->canvasRect(), editor->boundingRect());
+            QVERIFY(fit->isVisible());
+            QVERIFY(window->contentItem()->boundingRect().contains(fit->mapRectToScene(fit->boundingRect())));
+            save("automatic");
+
+            const auto point = editor->mapToScene({editor->width() / 2, editor->height() / 4}).toPoint();
+            QTest::mouseMove(window, point);
+            QTRY_VERIFY(tip->property("visible").toBool());
+            QCOMPARE(tip->property("text").toString(), QString("MSI MPG Z690 CARBON WIFI (Mystic Light)"));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point);
+            QCOMPARE(editor->selected(), QString("virtual:1"));
+            QTest::mouseMove(window, {5, 5});
+            QTRY_VERIFY(!tip->property("visible").toBool());
+            save("1x");
+
+            const auto revision = client.m_layoutRevision;
+            const auto history = client.m_undo.size();
+            QTest::keyClick(window, Qt::Key_Plus, Qt::ControlModifier);
+            QCOMPARE(editor->canvasRect().width(), editor->width() * 1.2);
+            QTest::keyClick(window, Qt::Key_Minus, Qt::ControlModifier);
+            QCOMPARE(editor->canvasRect(), editor->boundingRect());
+            QTest::mouseMove(window, point);
+            for (int i = 0; i < 4; ++i) {
+                QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
+            }
+            QTest::mouseMove(window, {5, 5});
+            const auto zoomed = editor->canvasRect();
+            QVERIFY(zoomed.width() > 2 * editor->width());
+            const auto local = editor->mapFromScene(point);
+            const auto anchor = zoomed.topLeft() + local * (zoomed.width() / editor->width());
+            QVERIFY(QLineF(anchor, local).length() < 0.01);
+            QTest::keyClick(window, Qt::Key_Right, Qt::ControlModifier);
+            QCOMPARE(editor->canvasRect(), zoomed.translated(40, 0));
+            QTest::keyPress(window, Qt::Key_Space);
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, point);
+            QTest::mouseMove(window, point + QPoint(-40, 15));
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, point + QPoint(-40, 15));
+            QTest::keyRelease(window, Qt::Key_Space);
+            QCOMPARE(editor->canvasRect(), zoomed.translated(0, 15));
+            QCOMPARE(editor->selected(), QString("virtual:1"));
+            QTest::mouseMove(window, {5, 5});
+            save("zoomed");
+            QTest::keyClick(window, Qt::Key_F);
+            QCOMPARE(editor->canvasRect(), editor->boundingRect());
+            editor->zoom(2);
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              fit->mapToScene(fit->boundingRect().center()).toPoint());
+            QCOMPARE(editor->canvasRect(), editor->boundingRect());
+            QCOMPARE(client.m_layoutRevision, revision);
+            QCOMPARE(client.m_undo.size(), history);
+            const auto width = editor->placement()["width"].toDouble();
+            QTest::keyClick(window, Qt::Key_Plus);
+            QCOMPARE(editor->placement()["width"].toDouble(), width * 1.05);
+            QTest::keyClick(window, Qt::Key_Minus);
+            QCOMPARE(editor->placement()["width"].toDouble(), width);
+            QTest::keyClick(window, Qt::Key_0, Qt::ControlModifier);
+            QVERIFY(!editor->placement()["automatic"].toBool());
+            QTest::keyClick(window, Qt::Key_0);
+            QTRY_VERIFY(editor->placement()["automatic"].toBool());
+            editor->setSelected({});
+            window->setProperty("compactTab", "effects");
+        }
     }
 };
 

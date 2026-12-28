@@ -134,10 +134,12 @@ The reply has the same shape as get; changes affect the next frame.
 
 Layout is a value class with validated JSON serialization and independent layout.json persistence. Each device
 ID maps to normalized x, y, width, height and a rotation in degrees about its
-center. Unplaced devices receive horizontal bands in sorted device-ID order, at
-most 1/8 of the canvas wide per grid column and centered: devices with eight or
-more columns get the full width, while one with few LEDs stays narrow so that an
-LED does not average most of the canvas into one washed-out color. Sampler maps each LED cell center into its placement, rotates in normalized
+center. Unplaced devices occupy separate slots in a grid sorted by device ID.
+Slots stay reserved when a device is moved. Boxes follow the LED grid aspect
+ratio on the 320 × 200 canvas, leaving space between neighbors. Each grid
+column spans at most 1/8 of the canvas to avoid averaging away effect colors.
+A minimum of 0.02 on each axis limits the proportions of very long strips.
+Sampler maps each LED cell center into its placement, rotates in normalized
 canvas coordinates, and clamps the center. Each footprint is one device grid cell,
 scaled and rotated by the placement. Pixel centers inside that rectangle contribute
 equally to the RGB average (integer division).
@@ -145,7 +147,11 @@ Footprints clip to the canvas, with the nearest pixel as a fallback when no pixe
 center is covered. The window uses the same Layout geometry for polygons, hit tests, LED points,
 movement, anchored resizing and rotation. Polygons rotate in normalized canvas
 coordinates; LED points clamp to the canvas before footprint sampling.
-Devices are drawn and hit-tested in sorted ID order, with the last ID topmost.
+Hits cycle in descending ID order on repeated clicks. The selection is painted
+last so its handles remain accessible. Cycling waits for release so a drag
+can move a device under another one. A window-local zoom and offset map
+canvas coordinates to screen pixels for painting and back for pointer events.
+Fit includes the bounds of rotated boxes. View changes bypass layout edits and undo.
 The canvas itself is never mirrored in right-to-left locales.
 
 A plugin may optionally declare named zones, each with a stable ID, its own

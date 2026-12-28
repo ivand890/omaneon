@@ -120,12 +120,20 @@ In the window, the **Lights** view centers the canvas between the Effects/Device
 sidebar and a contextual inspector (effect parameters and global brightness when
 nothing is selected; placement, device brightness and a **Set up device** jump
 when a device is selected). Select a device on the canvas or in the list, drag or
-resize it, or edit its placement numerically. Press `?` for keyboard shortcuts.
+resize it, or edit its placement numerically. Hover for the full device name.
+Click the same spot again to select a device underneath. Double-click to reset
+the device chosen by the first click. Zoom and pan affect only the window.
+Use **Fit** to see the entire canvas and any overhanging devices. Press `?` for shortcuts.
 
 | Shortcut | Action |
 |---|---|
 | Tab / Shift+Tab | Canvas: cycle devices |
 | Ctrl+Tab | Leave canvas for controls |
+| Wheel or Ctrl++ / Ctrl+- | Zoom around the pointer (canvas center when outside) |
+| Ctrl+Arrows | Pan view |
+| F | Fit all |
+| Middle drag or Space+drag | Pan view |
+| Ctrl+wheel | Scale device |
 | Arrows | Move (Shift: ×5, Alt: fine) |
 | + / - | Scale |
 | [ / ] | Rotate (Alt: 1°) |

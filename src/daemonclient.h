@@ -54,6 +54,7 @@ public:
     Q_INVOKABLE void redoLayout();
     bool canUndoLayout() const { return !m_undo.isEmpty(); }
     bool canRedoLayout() const { return !m_redo.isEmpty(); }
+    bool layoutDragging() const { return m_dragging; }
     Q_INVOKABLE void beginLayoutDrag();
     Q_INVOKABLE void endLayoutDrag();
     Q_INVOKABLE void cancelLayoutDrag();

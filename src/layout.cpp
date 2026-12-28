@@ -156,19 +156,39 @@ Placement Layout::placement(const QString &id, const QJsonArray &devices) const
         return placements.value(id);
     }
     QStringList ids;
-    double width = 1;
+    double columns = 1;
+    double rows = 1;
     for (const auto &value : devices) {
         const auto device = value.toObject();
         ids.append(device.value("id").toString());
-        const double columns = device.value("size").toArray().at(0).toDouble();
-        if (ids.last() == id && columns > 0) {
-            width = qMin(1.0, columns * MaxAutomaticCellWidth);
+        if (ids.last() == id) {
+            const auto size = device.value("size").toArray();
+            columns = qMax(1.0, size.at(0).toDouble());
+            rows = qMax(1.0, size.at(1).toDouble());
         }
     }
+    // Reserve the slots of saved devices too, so moving one never rearranges its neighbors.
     ids.removeDuplicates();
     ids.sort();
     const int count = qMax(1, ids.size());
-    return {(1 - width) / 2, double(qMax(0, ids.indexOf(id))) / count, width, 1.0 / count, 0};
+    const int index = qMax(0, ids.indexOf(id));
+    const int across = qCeil(std::sqrt(count));
+    const int down = (count + across - 1) / across;
+    const int row = index / across;
+    const int inRow = qMin(across, count - row * across);
+    const double cx = 0.5 + (index % across + 0.5 - inRow / 2.0) / across;
+    const double cy = (row + 0.5) / down;
+
+    // Leave gutters for labels and handles. Square LED cells on the 320x200 canvas
+    // have different normalized widths and heights.
+    const double aspect = (columns / rows) * (200.0 / 320.0);
+    const double maxWidth = qMin(0.5, 0.8 / across);
+    const double maxHeight = qMin(0.4, 0.7 / down);
+    const double w = qMin(qMin(maxWidth, maxHeight * aspect), columns * MaxAutomaticCellWidth);
+    const double h = w / aspect;
+    const double width = qMax(MinDeviceSize, w);
+    const double height = qMax(MinDeviceSize, h);
+    return {cx - width / 2, cy - height / 2, width, height, 0};
 }
 
 Placement Layout::zonePlacement(const QString &deviceId, const QString &zoneId,
@@ -240,15 +260,20 @@ QPointF Layout::ledPoint(const QJsonObject &device, const QJsonObject &led, cons
     return {qBound(0.0, point.x(), 1.0), qBound(0.0, point.y(), 1.0)};
 }
 
-QString Layout::hit(const QMap<QString, Placement> &placements, const QPointF &point)
+QStringList Layout::hits(const QMap<QString, Placement> &placements, const QPointF &point)
 {
-    QString result;
+    QStringList result;
     for (auto it = placements.begin(); it != placements.end(); ++it) {
         if (polygon(it.value()).containsPoint(point, Qt::OddEvenFill)) {
-            result = it.key();
+            result.prepend(it.key());
         }
     }
     return result;
+}
+
+QString Layout::hit(const QMap<QString, Placement> &placements, const QPointF &point)
+{
+    return hits(placements, point).value(0);
 }
 
 Placement Layout::move(Placement p, QPointF delta, bool snap)

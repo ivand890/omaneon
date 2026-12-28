@@ -627,10 +627,13 @@ Item {
             }
             for (int i = 0; i < count; ++i) {
                 auto p = automatic.placement(QString::number(i), devices);
-                QCOMPARE(p.x, 0);
-                QCOMPARE(p.width, 1);
-                QCOMPARE(p.y, double(i) / count);
-                QCOMPARE(p.height, 1.0 / count);
+                // Unknown dimensions use a single square cell, even in a partial last row.
+                QCOMPARE(p.width, 0.125);
+                QCOMPARE(p.height, 0.2);
+                const double cx = count == 1 || i == 2 ? 0.5 : 0.25 + 0.5 * i;
+                const double cy = count < 3 ? 0.5 : (i < 2 ? 0.25 : 0.75);
+                QCOMPARE(p.x, cx - 0.0625);
+                QCOMPARE(p.y, cy - 0.1);
             }
         }
     }
@@ -648,13 +651,14 @@ Item {
         };
         const QJsonArray devices{device("a", 1, 2), device("b", 2, 1), device("c", 8, 8), device("d", 40, 5)};
         const Layout automatic;
-        const QList<double> widths{0.125, 0.25, 1, 1};
+        const QList<double> widths{0.109375, 0.25, 0.21875, 0.4};
+        const QList<double> heights{0.35, 0.2, 0.35, 0.08};
         for (int i = 0; i < devices.size(); ++i) {
             const auto p = automatic.placement(devices[i].toObject()["id"].toString(), devices);
             QCOMPARE(p.width, widths[i]);
-            QCOMPARE(p.x, (1 - widths[i]) / 2);
-            QCOMPARE(p.y, i / 4.0);
-            QCOMPARE(p.height, 0.25);
+            QCOMPARE(p.x, 0.25 + (i % 2) * 0.5 - widths[i] / 2);
+            QCOMPARE(p.y, 0.25 + (i / 2) * 0.5 - heights[i] / 2);
+            QCOMPARE(p.height, heights[i]);
         }
 
         // A one-column device over a full hue sweep keeps a saturated color instead of an average.
@@ -819,7 +823,7 @@ Item {
         QJsonObject device{{"size", QJsonArray{4, 1}}, {"leds", leds}};
         QByteArray expected(1, char(0xa5));
         // The automatic placement of a single four-column device.
-        for (auto rgb : Sampler::sample(renderer.render(0), device, {0.25, 0, 0.5, 1, 0})) {
+        for (auto rgb : Sampler::sample(renderer.render(0), device, {0.25, 0.4, 0.5, 0.2, 0})) {
             expected.append(char(qRed(rgb)));
             expected.append(char(qGreen(rgb)));
             expected.append(char(qBlue(rgb)));
@@ -996,7 +1000,8 @@ export function Shutdown() {}
         QTest::addColumn<QJsonObject>("params");
         QTest::addColumn<bool>("spatial");
         QTest::addColumn<QByteArray>("expected");
-        const QJsonObject left{{"x", 0}, {"y", 0}, {"width", 0.5}, {"height", 1}, {"rotation", 0}};
+        // The first automatic slot already lies entirely in the red half.
+        const QJsonObject right{{"x", 0.5}, {"y", 0}, {"width", 0.5}, {"height", 1}, {"rotation", 0}};
         QTest::newRow("effect") << QString("effect.set")
             << QJsonObject{{"id", "solid"}, {"parameters", QJsonObject{{"color", "#00ff00"}}}}
             << false << IdleRig::solid(qRgb(0, 255, 0));
@@ -1005,8 +1010,8 @@ export function Shutdown() {}
         QTest::newRow("output") << QString("output.set") << QJsonObject{{"brightness", 0.5}}
             << false << IdleRig::solid(qRgb(128, 0, 0));
         QTest::newRow("layout") << QString("layout.set")
-            << QJsonObject{{"id", "virtual:0"}, {"placement", left}}
-            << true << IdleRig::solid(qRgb(255, 0, 0));
+            << QJsonObject{{"id", "virtual:0"}, {"placement", right}}
+            << true << IdleRig::solid(qRgb(0, 0, 255));
         QTest::newRow("property") << QString("devices.setProperty")
             << QJsonObject{{"id", "virtual:0"}, {"property", "enabled"}, {"value", false}}
             << false << IdleRig::solid(qRgb(0, 0, 0));
@@ -1044,10 +1049,10 @@ export function Shutdown() {}
         QVERIFY(rig.count(1) >= beforeOther + IdleRig::SettleFrames);
         QCOMPARE(rig.last(), expected);
         if (spatial) {
-            const auto left = rig.last();
+            const auto right = rig.last();
             const auto count = rig.count();
             QVERIFY(!rig.call("layout.reset", {{"id", "virtual:0"}}).contains("error"));
-            QTRY_VERIFY(rig.count() > count && rig.last() != left);
+            QTRY_VERIFY(rig.count() > count && rig.last() != right);
             QTRY_VERIFY(rig.idle());
             QTRY_VERIFY(rig.stablePackets());
             QVERIFY(rig.count() >= count + IdleRig::SettleFrames);

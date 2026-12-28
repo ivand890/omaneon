@@ -666,7 +666,7 @@ ApplicationWindow {
                     }
                 }
 
-                // Center canvas workspace (ready for zoom/pan in #62)
+                // Center canvas workspace
                 ColumnLayout {
                     id: canvasPanel
                     objectName: "canvasPanel"
@@ -706,6 +706,34 @@ ApplicationWindow {
                                 accent: theme.accent
                                 compact: win.compact
                                 activeFocusOnTab: true
+                                focus: true
+                                onActiveFocusChanged: if (!activeFocus) spaceHeld = false
+                                Keys.onReleased: event => {
+                                    if (event.key === Qt.Key_Space && !event.isAutoRepeat) {
+                                        editor.spaceHeld = false
+                                        event.accepted = true
+                                    }
+                                }
+                                ToolTip {
+                                    id: deviceTip
+                                    objectName: "deviceToolTip"
+                                    text: editor.hoverName
+                                    visible: text.length > 0
+                                    delay: 350
+                                    exit: Transition {}
+                                    width: Math.min(implicitWidth, win.width - 32)
+                                    contentItem: Text {
+                                        text: deviceTip.text
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        color: theme.foreground
+                                    }
+                                    background: Rectangle {
+                                        color: theme.surface
+                                        radius: 4
+                                        border.color: theme.border
+                                    }
+                                }
                                 LayoutMirroring.enabled: false
                                 LayoutMirroring.childrenInherit: true
                                 onSelectedChanged: {
@@ -727,9 +755,25 @@ ApplicationWindow {
                                         event.accepted = true
                                         return
                                     }
+                                    if (control) {
+                                        event.accepted = true
+                                        switch (event.key) {
+                                        case Qt.Key_Plus: case Qt.Key_Equal: editor.zoom(1.2); return
+                                        case Qt.Key_Minus: editor.zoom(1 / 1.2); return
+                                        case Qt.Key_Left: editor.pan(-40, 0); return
+                                        case Qt.Key_Right: editor.pan(40, 0); return
+                                        case Qt.Key_Up: editor.pan(0, -40); return
+                                        case Qt.Key_Down: editor.pan(0, 40); return
+                                        }
+                                        // Other chords must not run the plain key's edit, such as Ctrl+0 resetting.
+                                        event.accepted = false
+                                        return
+                                    }
                                     const step = alt ? 0.0025 : shift ? 0.125 : 0.025
                                     event.accepted = true
                                     switch (event.key) {
+                                    case Qt.Key_F: editor.fit(); break
+                                    case Qt.Key_Space: editor.spaceHeld = true; break
                                     case Qt.Key_Tab: editor.cycle(shift ? -1 : 1); break
                                     case Qt.Key_Backtab: editor.cycle(-1); break
                                     case Qt.Key_Escape: editor.selected = ""; break
@@ -804,8 +848,7 @@ ApplicationWindow {
                                 Layout.fillWidth: win.compact
                                 elide: Text.ElideRight
                             }
-                            Button {
-                                objectName: "resetAllPlacementButton"
+                            component CanvasButton: Button {
                                 flat: true
                                 topInset: 0
                                 bottomInset: 0
@@ -815,9 +858,7 @@ ApplicationWindow {
                                 bottomPadding: 3
                                 leftPadding: 10
                                 rightPadding: 10
-                                text: qsTr("Reset all")
-                                Accessible.name: qsTr("Reset all")
-                                onClicked: daemonClient.resetPlacement()
+                                Accessible.name: text
                                 background: Rectangle {
                                     radius: Math.max(4, theme.radius)
                                     color: parent.hovered || parent.visualFocus ? theme.surface : "transparent"
@@ -830,6 +871,19 @@ ApplicationWindow {
                                     font.pixelSize: win.compact ? 11 : 12
                                     verticalAlignment: Text.AlignVCenter
                                 }
+                            }
+                            CanvasButton {
+                                objectName: "fitCanvasButton"
+                                text: qsTr("Fit")
+                                onClicked: {
+                                    editor.fit()
+                                    editor.forceActiveFocus()
+                                }
+                            }
+                            CanvasButton {
+                                objectName: "resetAllPlacementButton"
+                                text: qsTr("Reset all")
+                                onClicked: daemonClient.resetPlacement()
                             }
                         }
                     }
@@ -1046,6 +1100,10 @@ ApplicationWindow {
                         color: theme.foreground
                         text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices\n"
                             + "Ctrl+Tab — Leave canvas for controls\n"
+                            + "Wheel or Ctrl++ / Ctrl+- — Zoom view\n"
+                            + "Ctrl+Arrows — Pan view; F — Fit all\n"
+                            + "Middle drag or Space+drag — Pan view\n"
+                            + "Ctrl+wheel — Scale device\n"
                             + "Arrows — Move (Shift: ×5, Alt: fine)\n"
                             + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
                             + "W / H — Shrink width / height (Shift: grow)\n"
@@ -1055,7 +1113,8 @@ ApplicationWindow {
                             + "Alt — Disable snapping; Shift — Lock aspect ratio\n"
                             + "J / K — Next / previous effect; Enter — Apply effect\n"
                             + "? — Show shortcuts; Q — Quit")
-                        lineHeight: 1.4
+                        lineHeight: 1.25
+                        font.pixelSize: 13
                     }
                 }
             }
