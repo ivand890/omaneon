@@ -6,6 +6,8 @@ TextField {
     property string modelText: ""
     property bool dirty: false
     signal committed(string value)
+    selectionColor: theme.accent
+    selectedTextColor: theme.accentForeground
 
     function synchronize() {
         dirty = false

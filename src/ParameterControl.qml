@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Material
 import QtQuick.Layouts
 
 ColumnLayout {
@@ -62,15 +63,37 @@ ColumnLayout {
         objectName: "parameterCombo-" + control.deviceId + "-" + control.spec.property
         visible: control.spec.type === "combobox"
         Layout.fillWidth: true
+        Material.foreground: theme.foreground
         model: control.spec.values ?? []
         currentIndex: model.indexOf(control.spec.value ?? control.spec.default)
         Accessible.name: control.dynamicText(control.spec.label)
         displayText: control.dynamicText(model[currentIndex])
         delegate: ItemDelegate {
             required property string modelData
+            required property int index
             enabled: control.enabled
             width: parent ? parent.width : implicitWidth
-            text: control.dynamicText(modelData)
+            highlighted: comboBox.highlightedIndex === index
+            background: Rectangle {
+                color: parent.highlighted ? theme.selection : "transparent"
+            }
+            contentItem: Label {
+                text: control.dynamicText(parent.modelData)
+                color: comboBox.currentIndex === parent.index ? theme.accentText : theme.foreground
+                font.bold: comboBox.currentIndex === parent.index
+                elide: Text.ElideRight
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+        popup.Material.theme: theme.light ? Material.Light : Material.Dark
+        popup.Material.background: theme.surface
+        popup.Material.foreground: theme.foreground
+        popup.Material.accent: theme.accent
+        popup.background: Rectangle {
+            radius: theme.radius
+            color: theme.surface
+            border.width: 1
+            border.color: theme.border
         }
         onActivated: control.apply(model[currentIndex])
     }
@@ -90,6 +113,8 @@ ColumnLayout {
                 height: 20
                 radius: theme.radius
                 color: control.spec.value ?? control.spec.default
+                border.width: 1
+                border.color: theme.border
                 anchors.left: parent.left
                 anchors.leftMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
@@ -102,9 +127,16 @@ ColumnLayout {
             objectName: "themeToggle"
             background: Rectangle {
                 radius: theme.radius
-                color: parent.checked || parent.activeFocus ? "#292930" : "transparent"
-                border.width: parent.activeFocus ? 1 : 0
-                border.color: theme.accent
+                color: parent.checked ? theme.accent
+                    : (parent.activeFocus ? theme.selection : "transparent")
+                border.width: parent.activeFocus ? 2 : 0
+                border.color: parent.checked ? theme.foreground : theme.accent
+            }
+            contentItem: Label {
+                text: parent.text
+                color: parent.checked ? theme.accentForeground : theme.foreground
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
             }
             text: qsTr("Theme")
             checkable: true
@@ -125,6 +157,16 @@ ColumnLayout {
         modal: true
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Material.theme: theme.light ? Material.Light : Material.Dark
+        Material.background: theme.surface
+        Material.foreground: theme.foreground
+        Material.accent: theme.accent
+        background: Rectangle {
+            radius: theme.radius
+            color: theme.surface
+            border.width: 1
+            border.color: theme.border
+        }
         ColumnLayout {
             GridLayout {
                 columns: 4
@@ -139,8 +181,8 @@ ColumnLayout {
                         background: Rectangle {
                             color: parent.modelData
                             radius: theme.radius
-                            border.width: parent.activeFocus ? 3 : 0
-                            border.color: "white"
+                            border.width: parent.activeFocus ? 3 : 1
+                            border.color: parent.activeFocus ? theme.accent : theme.border
                         }
                         onClicked: {
                             control.apply(modelData)

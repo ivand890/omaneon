@@ -361,6 +361,26 @@ It reads colors and mode from `theme/colors.toml` beneath
 an 80 ms debounce, including directory replacement and symlink switches.
 The daemon disables Hyprland rounding processes; only the window polls hyprctl.
 
+Beside the effect palette (`Theme::palette()` / `theme.get`, whose keys and
+fallback values stay unchanged), `Theme::readUiPalette()` derives the window's
+interface colors: `light`, `background`, `surface` (`lighter_background` in dark
+mode, `dark_background` then `lighter_background` in light mode), `selection`,
+`border` (`muted`), `foreground`, `secondaryText` (`dark_foreground` or
+`light_foreground`), `accentText`, `warning` (`yellow`/`orange`) and `error`
+(`red`), alongside `accent`, `accentForeground` and `radius`. When Omarchy or
+individual keys are missing, `Theme` falls back to one documented palette (dark:
+`#0e0e10` background, `#1c1c20` surface, `#292930` selection, `#3d3d46` border,
+`#f0f0f2` foreground, `#a8a8b2` secondary text, `#ffd60a` accent, `#f0c05a`
+warning, `#ff8080` error; light: `#f6f6f8` background, `#eaeaf0` surface,
+`#d8d8e2` selection, `#b4b4c0` border, `#16161a` foreground, `#52525c` secondary
+text, `#ffd60a` accent, `#8a5600` warning, `#b81d24` error) or derives missing
+surfaces from the supplied background and foreground. Text roles are adjusted by
+the smallest 8-bit step toward the high-contrast pole when a theme's own color
+falls below a 4.5:1 WCAG contrast ratio on any surface it is drawn on. On the
+canvas, `LayoutEditor` paints dual dark/light strokes on outlines, handles and
+LED dots, and backs labels with a dark pill and light rim so they stay readable
+over arbitrary effect colors.
+
 `EffectRenderer::setTheme` updates declared inputs and linked parameter properties
 on the active root without replacing its engine or resetting time.
 `EffectRenderer::catalog` reports resolved parameter defaults and active values.

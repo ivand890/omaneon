@@ -1248,7 +1248,7 @@ private slots:
         QTRY_COMPARE(client.effect().value("parameters").toList().first().toMap().value("linked").toString(),
                      QString("accent"));
         QTest::qWait(150);
-        QCOMPARE(window->grabWindow().pixelColor(35, 12), QColor("#0e0e10"));
+        QCOMPARE(window->grabWindow().pixelColor(35, 12), QColor(theme.background()));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-theme.png"));
         QVERIFY(window->grabWindow().save(QFINDTESTDATA("../build/tests") + "/window-output.png"));
         auto *advanced = findItem(window->contentItem(), "advanced-virtual:0");
@@ -1860,6 +1860,469 @@ export function Shutdown() {}
             qDebug().noquote() << warning.toString();
         }
         QVERIFY(warnings.isEmpty());
+    }
+
+    void themeInterfacePalette()
+    {
+        auto wcagContrast = [](const QColor &a, const QColor &b) {
+            auto lum = [](const QColor &c) {
+                auto lin = [](double v) {
+                    return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+                };
+                return 0.2126 * lin(c.redF()) + 0.7152 * lin(c.greenF()) + 0.0722 * lin(c.blueF());
+            };
+            const double la = lum(a);
+            const double lb = lum(b);
+            return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+        };
+        QVERIFY(std::abs(Theme::contrastRatio(Qt::black, Qt::white) - 21.0) < 1e-6);
+        QVERIFY(std::abs(Theme::contrastRatio(QColor("#767676"), Qt::white) - 4.54) < 0.02);
+
+        auto verifyReadable = [&](const Theme &theme, const char *label) {
+            const QColor bg(theme.background());
+            const QColor surf(theme.surface());
+            const QColor sel(theme.selection());
+            const QColor fg(theme.foreground());
+            const QColor sec(theme.secondaryText());
+            const QColor acc(theme.accent());
+            const QColor accFg(theme.accentForeground());
+            const QColor accText(theme.accentText());
+            const QColor warn(theme.warning());
+            const QColor err(theme.error());
+            for (const QColor &s : {bg, surf, sel}) {
+                QVERIFY2(wcagContrast(fg, s) >= 4.5, qPrintable(QString("%1 fg on %2: %3")
+                    .arg(label, s.name()).arg(wcagContrast(fg, s))));
+                QVERIFY2(wcagContrast(sec, s) >= 4.5, qPrintable(QString("%1 sec on %2: %3")
+                    .arg(label, s.name()).arg(wcagContrast(sec, s))));
+                QVERIFY2(wcagContrast(accText, s) >= 4.5, qPrintable(QString("%1 accText on %2: %3")
+                    .arg(label, s.name()).arg(wcagContrast(accText, s))));
+                QVERIFY2(wcagContrast(err, s) >= 4.5, qPrintable(QString("%1 err on %2: %3")
+                    .arg(label, s.name()).arg(wcagContrast(err, s))));
+            }
+            for (const QColor &s : {bg, surf}) {
+                QVERIFY2(wcagContrast(warn, s) >= 4.5, qPrintable(QString("%1 warn on %2: %3")
+                    .arg(label, s.name()).arg(wcagContrast(warn, s))));
+            }
+            QVERIFY2(wcagContrast(accFg, acc) >= 4.5, qPrintable(QString("%1 accFg on acc: %2")
+                .arg(label).arg(wcagContrast(accFg, acc))));
+        };
+
+        // No theme / no Omarchy directory at all: falls back to documented readable dark palette.
+        QTemporaryDir root;
+        const QString missingDir = root.filePath("does-not-exist");
+        const QJsonObject expectedEffectFallback{
+            {"mode", "dark"}, {"accent", "#ffd60a"}, {"background", "#000000"},
+            {"foreground", "#ffffff"}, {"red", "#ff5555"}, {"yellow", "#ffff55"},
+            {"orange", "#ffaa55"}, {"green", "#55ff55"}, {"cyan", "#55ffff"},
+            {"blue", "#5555ff"}, {"magenta", "#ff55ff"}};
+        {
+            Theme theme(missingDir, nullptr, "/nonexistent/hyprctl");
+            QVERIFY(!theme.light());
+            QCOMPARE(theme.background(), QString("#0e0e10"));
+            QCOMPARE(theme.surface(), QString("#1c1c20"));
+            QCOMPARE(theme.selection(), QString("#292930"));
+            QCOMPARE(theme.border(), QString("#3d3d46"));
+            QCOMPARE(theme.foreground(), QString("#f0f0f2"));
+            QCOMPARE(theme.secondaryText(), QString("#a8a8b2"));
+            QCOMPARE(theme.accent(), QString("#ffd60a"));
+            QCOMPARE(theme.accentForeground(), QString("black"));
+            QCOMPARE(theme.palette(), expectedEffectFallback);
+            QCOMPARE(Theme::colorKeys(), (QStringList{"red", "yellow", "orange", "green", "cyan", "blue", "magenta"}));
+            verifyReadable(theme, "no-theme");
+        }
+
+        // Dark palette whose own dark_foreground is below 4.5:1 must be adjusted, not used as is.
+        QVERIFY(QDir(root.path()).mkpath("dark/theme"));
+        write(root.filePath("dark/theme/colors.toml"),
+            "mode = \"dark\"\n"
+            "accent = \"#7aa2f7\"\n"
+            "selection = \"#292e42\"\n"
+            "muted = \"#414868\"\n"
+            "background = \"#1a1b26\"\n"
+            "lighter_background = \"#24283b\"\n"
+            "foreground = \"#a9b1d6\"\n"
+            "dark_foreground = \"#565f89\"\n"
+            "red = \"#f7768e\"\n"
+            "yellow = \"#e0af68\"\n"
+            "orange = \"#eb927b\"\n"
+            "green = \"#9ece6a\"\n"
+            "cyan = \"#449dab\"\n"
+            "blue = \"#7aa2f7\"\n"
+            "magenta = \"#ad8ee6\"\n");
+        {
+            Theme theme(root.filePath("dark"), nullptr, "/nonexistent/hyprctl");
+            QVERIFY(!theme.light());
+            QCOMPARE(theme.background(), QString("#1a1b26"));
+            QCOMPARE(theme.surface(), QString("#24283b"));
+            QCOMPARE(theme.selection(), QString("#292e42"));
+            QCOMPARE(theme.border(), QString("#414868"));
+            QCOMPARE(theme.foreground(), QString("#a9b1d6"));
+            QVERIFY(theme.secondaryText() != QString("#565f89"));
+            verifyReadable(theme, "dark");
+            // Effect palette must keep only its established keys.
+            QCOMPARE(theme.palette().keys().size(), expectedEffectFallback.keys().size());
+            QVERIFY(!theme.palette().contains("selection"));
+            QVERIFY(!theme.palette().contains("muted"));
+            QVERIFY(!theme.palette().contains("lighter_background"));
+            QVERIFY(!theme.palette().contains("dark_foreground"));
+        }
+
+        // Light palette with low-contrast yellow and dark_foreground.
+        QVERIFY(QDir(root.path()).mkpath("light/theme"));
+        write(root.filePath("light/theme/colors.toml"),
+            "mode = \"light\"\n"
+            "accent = \"#1e66f5\"\n"
+            "selection = \"#ccd0da\"\n"
+            "muted = \"#acb0be\"\n"
+            "background = \"#eff1f5\"\n"
+            "dark_background = \"#e3e4e8\"\n"
+            "lighter_background = \"#dce0e8\"\n"
+            "foreground = \"#4c4f69\"\n"
+            "dark_foreground = \"#9ca0b0\"\n"
+            "light_foreground = \"#5c5f77\"\n"
+            "red = \"#d20f39\"\n"
+            "yellow = \"#df8e1d\"\n");
+        {
+            Theme theme(root.filePath("light"), nullptr, "/nonexistent/hyprctl");
+            QVERIFY(theme.light());
+            QCOMPARE(theme.background(), QString("#eff1f5"));
+            QCOMPARE(theme.surface(), QString("#e3e4e8"));
+            QCOMPARE(theme.selection(), QString("#ccd0da"));
+            QCOMPARE(theme.border(), QString("#acb0be"));
+            QCOMPARE(theme.foreground(), QString("#4c4f69"));
+            QCOMPARE(theme.accentForeground(), QString("white"));
+            QVERIFY(theme.warning() != QString("#df8e1d"));
+            verifyReadable(theme, "light");
+        }
+
+        // Missing keys: partial dark, partial light, mode-only light, ANSI-only, inferred light.
+        const QList<QPair<QString, QByteArray>> partials{
+            {"partial-dark", "background = \"#102030\"\naccent = \"#44cc88\"\n"},
+            {"partial-light", "mode = \"light\"\nbackground = \"#fafafa\"\n"},
+            {"mode-only-light", "mode = \"light\"\n"},
+            {"inferred-light", "background = \"#ffffff\"\n"},
+            {"ansi-only", "color0 = \"#101014\"\ncolor1 = \"#902020\"\ncolor3 = \"#807020\"\n"
+                          "color4 = \"#2040a0\"\ncolor7 = \"#d0d0d8\"\ncolor8 = \"#404048\"\n"},
+            {"low-contrast-fg", "mode = \"light\"\nbackground = \"#ffffff\"\nforeground = \"#cccccc\"\n"
+                                "dark_foreground = \"#eeeeee\"\nselection = \"#f0f0f0\"\n"},
+            {"mid-tone", "mode = \"dark\"\nbackground = \"#757575\"\nforeground = \"#000000\"\n"
+                         "lighter_background = \"#ffffff\"\nselection = \"#ffffff\"\naccent = \"#ffffff\"\n"
+                         "red = \"#ffffff\"\nyellow = \"#ffffff\"\n"}
+        };
+        for (const auto &entry : partials) {
+            const QString dir = root.filePath(entry.first);
+            QVERIFY(QDir(dir).mkpath("theme"));
+            write(dir + "/theme/colors.toml", entry.second);
+            Theme theme(dir, nullptr, "/nonexistent/hyprctl");
+            if (entry.first.contains("light")) {
+                QVERIFY2(theme.light(), qPrintable(entry.first));
+            }
+            verifyReadable(theme, qPrintable(entry.first));
+        }
+
+        // No fixed interface hex or white/black colors remain in src/*.qml except the picker swatches.
+        const QSet<QString> allowedSwatches{"#ff4040", "#ff9900", "#ffff00", "#40ff80",
+                                            "#40cfff", "#4040ff", "#cf40ff", "#ffffff"};
+        const QRegularExpression hexLiteral(QStringLiteral("[\"'](#[0-9a-fA-F]{3,8}|white|black)[\"']"));
+        for (const char *file : {"Main.qml", "ParameterControl.qml",
+                                 "OutputControls.qml", "ModelTextField.qml"}) {
+            const QString fileName = QString::fromLatin1(file);
+            QFile qml(QFINDTESTDATA("../src/" + fileName));
+            QVERIFY2(qml.open(QIODevice::ReadOnly), qPrintable(fileName));
+            const QString text = QString::fromUtf8(qml.readAll());
+            auto matches = hexLiteral.globalMatch(text);
+            while (matches.hasNext()) {
+                const QString color = matches.next().captured(1).toLower();
+                QVERIFY2(fileName == "ParameterControl.qml" && allowedSwatches.contains(color),
+                         qPrintable(QString("Unexpected fixed color %1 in %2").arg(color, fileName)));
+            }
+        }
+    }
+
+    void windowThemeSwitch()
+    {
+        auto wcagContrast = [](const QColor &a, const QColor &b) {
+            auto lum = [](const QColor &c) {
+                auto lin = [](double v) {
+                    return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+                };
+                return 0.2126 * lin(c.redF()) + 0.7152 * lin(c.greenF()) + 0.0722 * lin(c.blueF());
+            };
+            const double la = lum(a);
+            const double lb = lum(b);
+            return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+        };
+
+        QTemporaryDir runtime("/tmp/omt.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+
+        QVERIFY(QDir(runtime.path()).mkpath("themes/dark"));
+        QVERIFY(QDir(runtime.path()).mkpath("themes/light"));
+        QVERIFY(QDir(runtime.path()).mkpath("current"));
+        write(runtime.filePath("themes/dark/colors.toml"),
+            "mode = \"dark\"\naccent = \"#7aa2f7\"\nselection = \"#292e42\"\nmuted = \"#414868\"\n"
+            "background = \"#1a1b26\"\nlighter_background = \"#24283b\"\nforeground = \"#a9b1d6\"\n"
+            "dark_foreground = \"#565f89\"\nred = \"#f7768e\"\nyellow = \"#e0af68\"\n");
+        write(runtime.filePath("themes/light/colors.toml"),
+            "mode = \"light\"\naccent = \"#1e66f5\"\nselection = \"#ccd0da\"\nmuted = \"#acb0be\"\n"
+            "background = \"#eff1f5\"\ndark_background = \"#e3e4e8\"\nlighter_background = \"#dce0e8\"\n"
+            "foreground = \"#4c4f69\"\ndark_foreground = \"#9ca0b0\"\nlight_foreground = \"#5c5f77\"\n"
+            "red = \"#d20f39\"\nyellow = \"#df8e1d\"\n");
+        auto switchTheme = [&](const QString &name) {
+            const QString link = runtime.filePath("current/theme");
+            QFile::remove(link);
+            QVERIFY(QFile::link(runtime.filePath("themes/" + name), link));
+            write(runtime.filePath("current/theme.name"), name.toUtf8() + '\n');
+        };
+        switchTheme("dark");
+
+        Theme theme(runtime.filePath("current"), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+        Translator translator(runtime.filePath("language"), runtime.path());
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(100);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QList<QQmlError> warnings;
+        connect(&engine, &QQmlEngine::warnings, this,
+                [&](const QList<QQmlError> &errors) { warnings.append(errors); });
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1160, 800);
+        QTRY_COMPARE(client.effects().size(), 7);
+        QTRY_COMPARE(client.devices().size(), 1);
+        QTRY_VERIFY(!client.preview().isEmpty());
+        QTest::qWait(150);
+
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = findItem(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+
+        auto *toggle = findItem(window->contentItem(), "themeToggle");
+        auto *help = findItem(window->contentItem(), "shortcutHelp");
+        auto *helpLabel = findItem(window->contentItem(), "shortcutHelpLabel");
+        auto *card = findItem(window->contentItem(), "deviceCard-virtual:0");
+        QVERIFY(toggle);
+        QVERIFY(help);
+        QVERIFY(helpLabel);
+        QVERIFY(card);
+
+        // Dark palette checks on the open window.
+        QVERIFY(!theme.light());
+        QCOMPARE(window->property("color").value<QColor>(), QColor("#1a1b26"));
+        QCOMPARE(window->grabWindow().pixelColor(10, 10), QColor("#1a1b26"));
+        QCOMPARE(help->property("color").value<QColor>(), QColor("#24283b"));
+        QCOMPARE(helpLabel->property("color").value<QColor>(), QColor("#a9b1d6"));
+        QVERIFY(toggle->property("checked").toBool());
+        auto *toggleBg = toggle->property("background").value<QQuickItem *>();
+        auto *toggleText = toggle->property("contentItem").value<QQuickItem *>();
+        QVERIFY(toggleBg && toggleText);
+        QCOMPARE(toggleBg->property("color").value<QColor>(), QColor("#7aa2f7"));
+        QCOMPARE(toggleText->property("color").value<QColor>(), QColor("black"));
+        QVERIFY(wcagContrast(toggleText->property("color").value<QColor>(),
+                             toggleBg->property("color").value<QColor>()) >= 4.5);
+
+        // Switch the theme directory to light while the window stays open.
+        switchTheme("light");
+        QTRY_VERIFY(theme.light());
+        QTRY_COMPARE(window->property("color").value<QColor>(), QColor("#eff1f5"));
+        QTest::qWait(150);
+        QCOMPARE(window->grabWindow().pixelColor(10, 10), QColor("#eff1f5"));
+        QCOMPARE(help->property("color").value<QColor>(), QColor("#e3e4e8"));
+        QCOMPARE(helpLabel->property("color").value<QColor>(), QColor("#4c4f69"));
+        QVERIFY(wcagContrast(helpLabel->property("color").value<QColor>(),
+                             help->property("color").value<QColor>()) >= 4.5);
+        auto *cardBg = card->property("background").value<QQuickItem *>();
+        QVERIFY(cardBg);
+        QCOMPARE(cardBg->property("color").value<QColor>(), QColor("#e3e4e8"));
+        QCOMPARE(toggleBg->property("color").value<QColor>(), QColor("#1e66f5"));
+        QCOMPARE(toggleText->property("color").value<QColor>(), QColor("white"));
+        QVERIFY(wcagContrast(toggleText->property("color").value<QColor>(),
+                             toggleBg->property("color").value<QColor>()) >= 4.5);
+
+        // Check color picker popup and ComboBox popup in the light palette.
+        auto *colorControl = findItem(window->contentItem(), "parameterControl--color");
+        QVERIFY(colorControl);
+        auto *picker = colorControl->findChild<QObject *>("parameterPicker--color");
+        QVERIFY(picker);
+        auto *pickerBg = picker->property("background").value<QQuickItem *>();
+        QVERIFY(pickerBg);
+        QCOMPARE(pickerBg->property("color").value<QColor>(), QColor("#e3e4e8"));
+
+        client.selectEffect("rainbow");
+        QTRY_COMPARE(client.effect().value("id").toString(), QString("rainbow"));
+        auto *combo = findItem(window->contentItem(), "parameterCombo--direction");
+        QVERIFY(combo);
+        auto *comboPopup = combo->property("popup").value<QObject *>();
+        QVERIFY(comboPopup);
+        auto *comboBg = comboPopup->property("background").value<QQuickItem *>();
+        QVERIFY(comboBg);
+        QCOMPARE(comboBg->property("color").value<QColor>(), QColor("#e3e4e8"));
+        QVERIFY(QMetaObject::invokeMethod(comboPopup, "open"));
+        QTRY_VERIFY(comboPopup->property("opened").toBool());
+        QTest::qWait(150);
+        QVERIFY(QMetaObject::invokeMethod(comboPopup, "close"));
+
+        // Switch back to dark without restarting.
+        switchTheme("dark");
+        QTRY_VERIFY(!theme.light());
+        QTRY_COMPARE(window->property("color").value<QColor>(), QColor("#1a1b26"));
+        QTest::qWait(150);
+        QCOMPARE(window->grabWindow().pixelColor(10, 10), QColor("#1a1b26"));
+
+        for (const auto &warning : warnings) {
+            qDebug().noquote() << warning.toString();
+        }
+        QVERIFY(warnings.isEmpty());
+    }
+
+    void canvasReadability()
+    {
+        auto wcagContrast = [](const QColor &a, const QColor &b) {
+            auto lum = [](const QColor &c) {
+                auto lin = [](double v) {
+                    return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+                };
+                return 0.2126 * lin(c.redF()) + 0.7152 * lin(c.greenF()) + 0.0722 * lin(c.blueF());
+            };
+            const double la = lum(a);
+            const double lb = lum(b);
+            return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+        };
+
+        QTemporaryDir runtime("/tmp/omc.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(25);
+        client.setPreviewEnabled(true);
+        QTRY_VERIFY(client.layout().contains("virtual:0"));
+        QTRY_COMPARE(client.devices().size(), 1);
+        client.setPlacement("virtual:0",
+            {{"x", 0.2}, {"y", 0.25}, {"width", 0.6}, {"height", 0.5}, {"rotation", 0.0}}, true);
+        QTRY_COMPARE(client.layout().value("virtual:0").toMap().value("x").toDouble(), 0.2);
+
+        LayoutEditor editor;
+        editor.setWidth(320);
+        editor.setHeight(200);
+        editor.setClient(&client);
+
+        auto maxContrastInRect = [&](const QImage &img, const QRect &rect, const QColor &bg) {
+            double best = 1.0;
+            const QRect clipped = rect.intersected(img.rect());
+            for (int y = clipped.top(); y <= clipped.bottom(); ++y) {
+                for (int x = clipped.left(); x <= clipped.right(); ++x) {
+                    best = std::max(best, wcagContrast(img.pixelColor(x, y), bg));
+                }
+            }
+            return best;
+        };
+
+        // Test over black, white, saturated primaries, and light/dark theme accents.
+        for (const QColor &accent : {QColor("#7aa2f7"), QColor("#1e66f5"), QColor("#ffd60a")}) {
+            editor.setProperty("accent", accent);
+            for (const QString &fillHex : {QString("#000000"), QString("#ffffff"),
+                                           QString("#ff0000"), QString("#00ff00"),
+                                           QString("#0000ff"), accent.name()}) {
+                const QColor fill(fillHex);
+                client.setFillColor(fillHex);
+                QTRY_VERIFY(([&] {
+                    const auto data = client.preview().section(',', 1).toLatin1();
+                    const QImage preview = QImage::fromData(QByteArray::fromBase64(data));
+                    return !preview.isNull() && preview.pixelColor(5, 5) == fill;
+                })());
+
+                for (const bool selected : {false, true}) {
+                    editor.setSelected(selected ? "virtual:0" : "");
+                    QImage image(320, 200, QImage::Format_ARGB32_Premultiplied);
+                    image.fill(fill);
+                    QPainter painter(&image);
+                    editor.paint(&painter);
+                    painter.end();
+
+                    // Top edge of placement (x: 64..256, y: 50), avoiding handles at corners/midpoints.
+                    const double edgeContrast = maxContrastInRect(image, QRect(90, 44, 40, 12), fill);
+                    QVERIFY2(edgeContrast >= 4.5, qPrintable(QString("edge contrast %1 on %2 (sel=%3)")
+                        .arg(edgeContrast).arg(fillHex).arg(selected)));
+
+                    // Label region around center (160, 100 - 12 = 88): both visible over canvas and
+                    // internally readable (text against its pill backdrop).
+                    const QRect labelRect(80, 74, 160, 28);
+                    const double labelVsBg = maxContrastInRect(image, labelRect, fill);
+                    QVERIFY2(labelVsBg >= 4.5, qPrintable(QString("label vs bg %1 on %2")
+                        .arg(labelVsBg).arg(fillHex)));
+                    QColor darkest = Qt::white, brightest = Qt::black;
+                    double minL = 2.0, maxL = -1.0;
+                    for (int y = labelRect.top(); y <= labelRect.bottom(); ++y) {
+                        for (int x = labelRect.left(); x <= labelRect.right(); ++x) {
+                            const QColor px = image.pixelColor(x, y);
+                            const double l = Theme::relativeLuminance(px);
+                            if (l < minL) { minL = l; darkest = px; }
+                            if (l > maxL) { maxL = l; brightest = px; }
+                        }
+                    }
+                    const double labelInternal = wcagContrast(brightest, darkest);
+                    QVERIFY2(labelInternal >= 4.5, qPrintable(QString("label internal %1 on %2")
+                        .arg(labelInternal).arg(fillHex)));
+
+                    if (selected) {
+                        // Top-left corner handle at (64, 50) and rotation handle at (160, 35).
+                        for (const QPoint &pt : {QPoint(64, 50), QPoint(160, 35)}) {
+                            const double handleContrast = maxContrastInRect(
+                                image, QRect(pt.x() - 8, pt.y() - 8, 17, 17), fill);
+                            QVERIFY2(handleContrast >= 4.5,
+                                     qPrintable(QString("handle contrast %1 on %2 (accent=%3)")
+                                         .arg(handleContrast).arg(fillHex, accent.name())));
+                        }
+                    }
+                }
+            }
+        }
+
+        // A disconnected device keeps readable strokes even when the accent matches the effect.
+        const QColor gray("#808080");
+        editor.setProperty("accent", gray);
+        client.setFillColor(gray.name());
+        enumerator.removeEndpoint("virtual:0");
+        QTRY_VERIFY(!client.layout().value("virtual:0").toMap().value("connected", true).toBool());
+        editor.setSelected("virtual:0");
+        QTRY_VERIFY(([&] {
+            const auto data = client.preview().section(',', 1).toLatin1();
+            const QImage preview = QImage::fromData(QByteArray::fromBase64(data));
+            return !preview.isNull() && preview.pixelColor(5, 5) == gray;
+        })());
+        QImage image(320, 200, QImage::Format_ARGB32_Premultiplied);
+        image.fill(gray);
+        QPainter painter(&image);
+        editor.paint(&painter);
+        painter.end();
+        for (const QRect &rect : {QRect(90, 44, 40, 12), QRect(152, 27, 17, 17)}) {
+            const double contrast = maxContrastInRect(image, rect, gray);
+            QVERIFY2(contrast >= 4.5, qPrintable(QString("disconnected contrast %1").arg(contrast)));
+        }
     }
 };
 

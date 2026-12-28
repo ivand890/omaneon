@@ -1,5 +1,6 @@
 #include "layouteditor.h"
 #include <QCoreApplication>
+#include <QFontMetricsF>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QQmlEngine>
@@ -151,6 +152,17 @@ void LayoutEditor::paint(QPainter *painter)
 {
     painter->setRenderHint(QPainter::Antialiasing);
     painter->drawImage(boundingRect(), m_image);
+    auto drawLabel = [&](const QRectF &box, const QString &text) {
+        const QFontMetricsF metrics(painter->font());
+        const QString elided = metrics.elidedText(text, Qt::ElideRight, box.width() - 12);
+        const QRectF tight = metrics.boundingRect(box, Qt::AlignCenter, elided);
+        const QRectF pill = tight.adjusted(-6, -2, 6, 2);
+        painter->setPen(QPen(QColor(255, 255, 255, 210), 1));
+        painter->setBrush(QColor(16, 16, 20, 225));
+        painter->drawRoundedRect(pill, 4, 4);
+        painter->setPen(Qt::white);
+        painter->drawText(box, Qt::AlignCenter, elided);
+    };
     const auto all = placements();
     for (auto it = all.begin(); it != all.end(); ++it) {
         const bool selected = it.key() == m_selected;
@@ -160,11 +172,30 @@ void LayoutEditor::paint(QPainter *painter)
         for (const auto &point : Layout::polygon(it.value())) {
             polygon.append(pixel(point));
         }
-        painter->setOpacity(absent ? 0.55 : 1.0);
-        painter->setPen(QPen(selected ? m_accent : QColor(Qt::white), selected ? 3 : 1,
-                             absent ? Qt::DashLine : Qt::SolidLine));
+        // Dashes tell a disconnected device apart; fading it would cost the outline its contrast.
+        // Dash lengths are in pen widths, so scale them to keep the stacked strokes aligned.
+        auto outlinePen = [&](const QColor &color, double width) {
+            QPen pen(color, width, Qt::SolidLine, absent ? Qt::FlatCap : Qt::SquareCap, Qt::RoundJoin);
+            if (absent) {
+                pen.setDashPattern({10.0 / width, 6.0 / width});
+            }
+            return pen;
+        };
         painter->setBrush(Qt::NoBrush);
-        painter->drawPolygon(polygon);
+        // Dual dark and light strokes keep outlines readable over black, white, or saturated effects.
+        if (selected) {
+            painter->setPen(outlinePen(Qt::black, 6.0));
+            painter->drawPolygon(polygon);
+            painter->setPen(outlinePen(Qt::white, 4.0));
+            painter->drawPolygon(polygon);
+            painter->setPen(outlinePen(m_accent, 2.0));
+            painter->drawPolygon(polygon);
+        } else {
+            painter->setPen(outlinePen(Qt::black, 4.5));
+            painter->drawPolygon(polygon);
+            painter->setPen(outlinePen(Qt::white, 2.0));
+            painter->drawPolygon(polygon);
+        }
         const auto sourceName = entry.value("name", it.key()).toString();
         QString name = m_translator ? m_translator->dynamic(sourceName) : sourceName;
         for (const auto &value : absent ? QVariantList{} : m_client->devices()) {
@@ -179,29 +210,35 @@ void LayoutEditor::paint(QPainter *painter)
                 const QColor color = m_image.isNull() ? QColor(Qt::black)
                     : m_image.pixelColor(qBound(0, int(point.x() * m_image.width()), m_image.width() - 1),
                                          qBound(0, int(point.y() * m_image.height()), m_image.height() - 1));
-                painter->setPen(QPen(color.lightnessF() > 0.5 ? Qt::black : Qt::white, 1));
+                const QPointF dot = pixel(point);
+                painter->setBrush(Qt::NoBrush);
+                painter->setPen(QPen(Qt::black, 3));
+                painter->drawEllipse(dot, 4, 4);
+                painter->setPen(QPen(Qt::white, 1.5));
                 painter->setBrush(color);
-                painter->drawEllipse(pixel(point), 4, 4);
+                painter->drawEllipse(dot, 4, 4);
             }
         }
-        painter->setPen(Qt::white);
         const auto center = pixel(Layout::map(it.value(), {0.5, 0.5}));
-        painter->drawText(QRectF(center.x() - 110, center.y() - 22, 220, 20), Qt::AlignCenter, name);
+        drawLabel(QRectF(center.x() - 110, center.y() - 22, 220, 20), name);
         if (absent) {
-            painter->drawText(QRectF(center.x() - 110, center.y(), 220, 20),
-                              Qt::AlignCenter, tr("not connected"));
+            drawLabel(QRectF(center.x() - 110, center.y() + 2, 220, 20), tr("not connected"));
         }
         if (selected) {
-            painter->setPen(QPen(m_accent, 2));
-            painter->setBrush(m_accent);
+            painter->setPen(Qt::NoPen);
             for (const auto &local : {QPointF(0, 0), QPointF(0.5, 0), QPointF(1, 0),
                                       QPointF(1, 0.5), QPointF(1, 1), QPointF(0.5, 1),
                                       QPointF(0, 1), QPointF(0, 0.5), QPointF(0.5, -0.15)}) {
-                painter->drawEllipse(pixel(Layout::map(it.value(), local)), 5, 5);
+                const QPointF handle = pixel(Layout::map(it.value(), local));
+                painter->setBrush(Qt::black);
+                painter->drawEllipse(handle, 6.5, 6.5);
+                painter->setBrush(Qt::white);
+                painter->drawEllipse(handle, 5.2, 5.2);
+                painter->setBrush(m_accent);
+                painter->drawEllipse(handle, 3.8, 3.8);
             }
         }
     }
-    painter->setOpacity(1.0);
 }
 
 void LayoutEditor::mousePressEvent(QMouseEvent *event)

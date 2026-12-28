@@ -12,8 +12,10 @@ ApplicationWindow {
     minimumHeight: 460
     visible: true
     title: qsTr("Omaneon")
-    color: "#0e0e10"
-    Material.theme: Material.Dark
+    color: theme.background
+    Material.theme: theme.light ? Material.Light : Material.Dark
+    Material.background: theme.background
+    Material.foreground: theme.foreground
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
     function dynamicText(source) {
@@ -98,8 +100,9 @@ ApplicationWindow {
                     Label { text: qsTr("Omaneon"); font.pixelSize: 30; font.bold: true }
                     Item { Layout.fillWidth: true }
                     Label {
+                        objectName: "daemonStatus"
                         text: daemonClient.connected ? qsTr("Daemon is running") : qsTr("Daemon is not running")
-                        color: daemonClient.connected ? theme.accent : "#aaaaaa"
+                        color: daemonClient.connected ? theme.accentText : theme.secondaryText
                     }
                     Button {
                         flat: true
@@ -131,6 +134,7 @@ ApplicationWindow {
                     Label {
                         text: win.errorText(daemonClient.error)
                         visible: text.length > 0
+                        color: theme.error
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
                     }
@@ -143,7 +147,7 @@ ApplicationWindow {
                     Label {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        color: "#ffcc66"
+                        color: theme.warning
                         text: qsTr("Competing RGB programs: %1. Stop them to avoid corrupted lighting.")
                             .arg((daemonClient.status.conflicts || []).map(c => c.name).join(", "))
                     }
@@ -191,7 +195,7 @@ ApplicationWindow {
                                 height: modelData.description || modelData.error ? 58 : 38
                                 highlighted: daemonClient.effect.id === modelData.id
                                 background: Rectangle {
-                                    color: parent.highlighted ? "#292930" : "transparent"
+                                    color: parent.highlighted ? theme.selection : "transparent"
                                     radius: theme.radius
                                     border.width: effectList.activeFocus
                                         && effectList.currentIndex === index ? 2 : 0
@@ -200,14 +204,15 @@ ApplicationWindow {
                                 enabled: !modelData.error
                                 contentItem: ColumnLayout {
                                     Label { objectName: "effectName-" + modelData.id
-                                        text: win.dynamicText(modelData.name); font.bold: true; Layout.fillWidth: true }
+                                        text: win.dynamicText(modelData.name); font.bold: true
+                                        color: theme.foreground; Layout.fillWidth: true }
                                     Label {
                                         text: modelData.error ? qsTr("Effect error: %1").arg(win.errorText(modelData.error))
                                             : win.dynamicText(modelData.description)
                                         elide: Text.ElideRight
                                         maximumLineCount: 1
                                         Layout.fillWidth: true
-                                        color: "#aaaaaa"
+                                        color: modelData.error ? theme.error : theme.secondaryText
                                     }
                                 }
                                 onClicked: {
@@ -278,12 +283,18 @@ ApplicationWindow {
                                     }
                                 }
                             }
+                            Rectangle {
+                                anchors.fill: parent
+                                color: "transparent"
+                                border.width: 1
+                                border.color: theme.border
+                            }
                         }
                         Label {
                             text: qsTr("320 × 200 · %1 · %2 ms")
                                 .arg(daemonClient.status.renderBackend ?? "")
                                 .arg(Number(daemonClient.status.renderMs ?? 0).toFixed(2))
-                            color: "#aaaaaa"
+                            color: theme.secondaryText
                         }
                     }
                     ColumnLayout {
@@ -360,6 +371,7 @@ ApplicationWindow {
                             }
                             Label {
                                 text: qsTr("Preview shows effect colors before LED correction.")
+                                color: theme.secondaryText
                                 Layout.fillWidth: true
                                 wrapMode: Text.Wrap
                                 font.pixelSize: 12
@@ -396,6 +408,14 @@ ApplicationWindow {
                                 readonly property bool absent: modelData ? modelData.state === "absent" : false
                                 objectName: "deviceCard-" + deviceFrame.modelData.id
                                 opacity: absent ? 0.55 : 1.0
+                                Material.background: theme.surface
+                                Material.foreground: theme.foreground
+                                background: Rectangle {
+                                    radius: theme.radius
+                                    color: theme.surface
+                                    border.width: 1
+                                    border.color: theme.border
+                                }
                                 Layout.fillWidth: true
                                 Layout.maximumWidth: 420
                                 Layout.alignment: Qt.AlignTop
@@ -414,7 +434,7 @@ ApplicationWindow {
                                         visible: modelData.error.length > 0
                                         objectName: "deviceError-" + deviceFrame.modelData.id
                                         text: qsTr("Device error: %1").arg(win.errorText(modelData.error))
-                                        color: "#ff9999"
+                                        color: theme.error
                                         Layout.fillWidth: true
                                         wrapMode: Text.Wrap
                                     }
@@ -459,6 +479,7 @@ ApplicationWindow {
                                         Label {
                                             text: qsTr("Match this device to the others: lower the channel that looks "
                                                 + "too strong.")
+                                            color: theme.secondaryText
                                             Layout.fillWidth: true
                                             wrapMode: Text.Wrap
                                             font.pixelSize: 12
@@ -479,22 +500,25 @@ ApplicationWindow {
                     objectName: "daemonError"
                     visible: daemonClient.error.length > 0
                     text: win.errorText(daemonClient.error)
-                    color: "#ff9999"
+                    color: theme.error
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
                 }
             }
         }
         Rectangle {
+            objectName: "shortcutHelp"
             anchors.centerIn: parent
             width: Math.min(510, parent.width - 24)
             height: 400
             radius: theme.radius
-            color: "#242428"
+            color: theme.surface
             border.color: theme.accent
             visible: win.helpVisible
             Label {
+                objectName: "shortcutHelpLabel"
                 anchors.centerIn: parent
+                color: theme.foreground
                 text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices\n"
                     + "Ctrl+Tab — Leave canvas for controls\n"
                     + "Arrows — Move (Shift: ×5, Alt: fine)\n"
