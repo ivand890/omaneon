@@ -1,5 +1,6 @@
 #include "daemonclient.h"
 #include "daemon.h"
+#include <QBuffer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <algorithm>
@@ -13,31 +14,21 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     m_layoutTimer.setInterval(60);
     m_layoutTimer.setSingleShot(true);
     connect(&m_layoutTimer, &QTimer::timeout, this, &DaemonClient::sendPlacements);
-    m_previewTimer.setInterval(100);
     m_editTimer.setSingleShot(true);
     m_editTimer.setInterval(60);
     connect(&m_editTimer, &QTimer::timeout, this, &DaemonClient::applyQueued);
-    connect(&m_previewTimer, &QTimer::timeout, this, [this] {
-        if (!connected() || m_previewPending) {
-            return;
-        }
-        m_previewPending = true;
-        request("canvas.get", {}, [this](const QJsonObject &result, const QString &error) {
-            m_previewPending = false;
-            if (error.isEmpty()) {
-                m_preview = "data:image/png;base64," + result.value("data").toString();
-                emit previewChanged();
-            }
-        });
-    });
+    m_previewPoll.setInterval(100);
+    connect(&m_previewPoll, &QTimer::timeout, this, &DaemonClient::pollPreview);
     connect(&m_socket, &QLocalSocket::connected, this, &DaemonClient::changed);
     connect(&m_socket, &QLocalSocket::readyRead, this, &DaemonClient::readReplies);
     connect(&m_socket, &QLocalSocket::disconnected, this, [this] {
+        m_previewPoll.stop();
         cancelLayoutDrag();
         m_buffer.clear();
         m_status = {};
         m_devices.clear();
         m_color.clear();
+        m_previewImage = QImage();
         m_preview.clear();
         m_effect.clear();
         m_edits.clear();
@@ -53,14 +44,19 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     });
     connect(&m_retry, &QTimer::timeout, this, [this] {
         connectToDaemon();
-        // Preview requests run at the monitoring cadence and must not starve state polling.
+        // Preview requests must not starve state polling.
         const bool statePending = std::any_of(m_pending.cbegin(), m_pending.cend(),
-            [](const Pending &pending) { return pending.method != "canvas.get"; });
+            [](const Pending &pending) {
+                return pending.method != "canvas.get" && pending.method != "canvas.subscribe";
+            });
         if (connected() && !statePending) {
             refresh();
         }
     });
     connect(&m_socket, &QLocalSocket::connected, this, [this] {
+        if (m_previewEnabled) {
+            syncPreviewSubscription();
+        }
         if (m_retry.isActive()) {
             refresh();
         }
@@ -228,14 +224,24 @@ void DaemonClient::readReplies()
             return;
         }
         QJsonParseError parseError;
-        const auto document = QJsonDocument::fromJson(m_buffer.left(newline), &parseError);
+        const auto document = QJsonDocument::fromJson(
+            QByteArray::fromRawData(m_buffer.constData(), newline), &parseError);
         m_buffer.remove(0, newline + 1);
         const auto object = document.object();
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            failAll(tr("Invalid daemon response."));
+            m_socket.abort();
+            return;
+        }
+        if (!object.contains("id") && object.value("event").isString()
+            && object.value("params").isObject()) {
+            handleEvent(object.value("event").toString(), object.value("params").toObject());
+            continue;
+        }
         const QString id = object.value("id").toString();
         const bool result = object.contains("result");
         const bool error = object.value("error").isObject();
-        if (parseError.error != QJsonParseError::NoError || !document.isObject()
-            || !object.value("id").isString() || result == error
+        if (!object.value("id").isString() || result == error
             || (result && !object.value("result").isObject() && !object.value("result").isArray())) {
             failAll(tr("Invalid daemon response."));
             m_socket.abort();
@@ -268,12 +274,104 @@ void DaemonClient::readReplies()
     }
 }
 
+QString DaemonClient::preview() const
+{
+    if (m_previewImage.isNull()) {
+        return {};
+    }
+    if (m_preview.isEmpty()) {
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::WriteOnly);
+        if (m_previewImage.save(&buffer, "PNG")) {
+            m_preview = "data:image/png;base64," + QString::fromLatin1(bytes.toBase64());
+        }
+    }
+    return m_preview;
+}
+
+void DaemonClient::handleEvent(const QString &event, const QJsonObject &params)
+{
+    if (event != "canvas.frame" || !m_previewEnabled) {
+        return;
+    }
+    if (!params.value("width").isDouble() || !params.value("height").isDouble()
+        || !params.value("data").isString()) {
+        return;
+    }
+    const int width = params.value("width").toInt();
+    const int height = params.value("height").toInt();
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096
+        || params.value("format").toString() != "rgb888") {
+        return;
+    }
+    const QByteArray raw = QByteArray::fromBase64(params.value("data").toString().toLatin1());
+    const qsizetype expected = qsizetype(width) * height * 3;
+    if (raw.size() != expected) {
+        return;
+    }
+    QImage image(width, height, QImage::Format_RGB32);
+    const auto *src = reinterpret_cast<const uchar *>(raw.constData());
+    for (int y = 0; y < height; ++y) {
+        auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y));
+        for (int x = 0; x < width; ++x) {
+            dst[x] = qRgb(src[0], src[1], src[2]);
+            src += 3;
+        }
+    }
+    m_previewPoll.stop();
+    m_previewImage = std::move(image);
+    m_preview.clear();
+    emit previewChanged();
+}
+
+void DaemonClient::syncPreviewSubscription()
+{
+    if (!connected()) {
+        return;
+    }
+    request("canvas.subscribe", {{"enabled", m_previewEnabled}},
+        [this](const QJsonObject &, const QString &error) {
+            // A daemon still running from before an upgrade has no canvas.subscribe.
+            if (!error.isEmpty() && m_previewEnabled && connected()) {
+                m_previewPoll.start();
+            }
+        });
+}
+
+void DaemonClient::pollPreview()
+{
+    const bool waiting = std::any_of(m_pending.cbegin(), m_pending.cend(),
+        [](const Pending &pending) { return pending.method == "canvas.get"; });
+    if (waiting) {
+        return;
+    }
+    request("canvas.get", {}, [this](const QJsonObject &frame, const QString &error) {
+        // Ignore a snapshot that arrives after polling stopped.
+        if (!error.isEmpty() || !m_previewPoll.isActive()) {
+            return;
+        }
+        const auto image = QImage::fromData(
+            QByteArray::fromBase64(frame.value("data").toString().toLatin1()), "PNG")
+            .convertToFormat(QImage::Format_RGB32);
+        if (image.isNull() || image == m_previewImage) {
+            return;
+        }
+        m_previewImage = image;
+        m_preview.clear();
+        emit previewChanged();
+    });
+}
+
 void DaemonClient::setPreviewEnabled(bool enabled)
 {
-    if (enabled) {
-        m_previewTimer.start();
-    } else {
-        m_previewTimer.stop();
+    if (m_previewEnabled == enabled) {
+        return;
+    }
+    m_previewEnabled = enabled;
+    m_previewPoll.stop();
+    if (connected()) {
+        syncPreviewSubscription();
     }
 }
 

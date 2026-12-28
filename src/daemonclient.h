@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QImage>
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QObject>
@@ -41,8 +42,9 @@ public:
     Q_INVOKABLE void resetOutput();
     Q_INVOKABLE void resetWhiteBalance();
     QVariantMap layout() const { return m_layout; }
-    QString preview() const { return m_preview; }
-    bool previewEnabled() const { return m_previewTimer.isActive(); }
+    QString preview() const;
+    QImage previewImage() const { return m_previewImage; }
+    bool previewEnabled() const { return m_previewEnabled; }
     void setPreviewEnabled(bool enabled);
     Q_INVOKABLE void setPlacement(const QString &id, const QVariantMap &placement, bool commit = true);
     Q_INVOKABLE void resetPlacement(const QString &id = {});
@@ -68,6 +70,7 @@ signals:
     void connectionFailed(bool unavailable, const QString &message);
 
 private:
+    friend class ProductTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -77,6 +80,9 @@ private:
     void refresh();
     void failAll(const QString &message);
     void readReplies();
+    void handleEvent(const QString &event, const QJsonObject &params);
+    void syncPreviewSubscription();
+    void pollPreview();
     void applyQueued();
     void sendPlacements();
     struct LayoutEdit { QVariantMap before; QVariantMap after; };
@@ -96,14 +102,15 @@ private:
     int m_layoutPending = 0;
     bool m_dragging = false;
     QVariantMap m_dragOrigin;
-    QTimer m_previewTimer;
     QTimer m_editTimer;
-    bool m_previewPending = false;
+    bool m_previewEnabled = false;
+    QTimer m_previewPoll;
     QVariantList m_effects;
     QVariantMap m_effect;
     QVariantMap m_layout;
     QVariantMap m_output;
-    QString m_preview;
+    QImage m_previewImage;
+    mutable QString m_preview;
     QMap<QString, QJsonObject> m_edits;
     QString m_path;
     QLocalSocket m_socket;

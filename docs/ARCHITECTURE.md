@@ -416,6 +416,7 @@ Missing IDs and unparseable requests use a null response ID.
 | `plugins.list` | Array of `{"name":"…","path":"…","type":"hid/smbus/virtual","state":"loaded" or "rejected","error":"…"}` |
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
+| `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
 | `layout.get` | Object keyed by connected device ID containing effective `{x, y, width, height, rotation, automatic}` |
 | `layout.set` | Params: `{id, placement: {x, y, width, height, rotation}}`; returns the normalized placement |
 | `layout.reset` | Params: `{id?}`; removes one stored placement, or all (including absent devices); returns `{}` |
@@ -472,8 +473,8 @@ Uptime is monotonic whole seconds since listening started.
 Other request errors keep the connection open. The shared async client has
 per-request timeouts and supports array results; the window retries connections
 and refreshes status, devices, effects, layout and color about once per second.
-The window requests a canvas at most every 100 ms while visible, with one request
-in flight. Parameter controls coalesce edits every 60 ms on the C++ client. CLI status emits a single object containing `running: true`
+The window subscribes to canvas frames while it is visible and unsubscribes when it
+is hidden, minimized or closed. Parameter controls coalesce edits every 60 ms on the C++ client. CLI status emits a single object containing `running: true`
 and the status fields, or `{"running":false}` when no daemon is listening.
 
 Layout set requires a connected exact device ID and all five finite numeric

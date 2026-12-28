@@ -23,6 +23,9 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 namespace {
 QJsonObject call(QLocalSocket &socket, const QString &method, const QJsonObject &params = {})
@@ -2323,6 +2326,411 @@ export function Shutdown() {}
             const double contrast = maxContrastInRect(image, rect, gray);
             QVERIFY2(contrast >= 4.5, qPrintable(QString("disconnected contrast %1").arg(contrast)));
         }
+    }
+
+    void previewFrameRate()
+    {
+        // Default 30 fps with virtual devices and an open QML window.
+        {
+            QTemporaryDir runtime("/tmp/ompr.XXXXXX");
+            QTemporaryDir plugins;
+            QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+            VirtualEnumerator enumerator(2);
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+
+            QLocalSocket control;
+            control.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(control.waitForConnected());
+            QTRY_COMPARE(call(control, "devices.list").value("result").toArray().size(), 2);
+            QVERIFY(!call(control, "effect.set", {{"id", "rainbow"}}).contains("error"));
+
+            // Measure device delivery rate while the window is closed.
+            QTest::qWait(1200);
+            const auto closedStatus = call(control, "status").value("result").toObject();
+            QCOMPARE(closedStatus.value("fps").toInt(), 30);
+            const double closedMeasuredFps = closedStatus.value("measuredFps").toDouble();
+            QVERIFY2(closedMeasuredFps >= 22.0,
+                     qPrintable(QString("closed measuredFps too low: %1").arg(closedMeasuredFps)));
+
+            // Open the full window (Main.qml binds daemonClient.previewEnabled).
+            Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+            QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+            Translator translator(runtime.filePath("language"), runtime.path());
+            qApp->installTranslator(&translator);
+            DaemonClient client(runtime.filePath("daemon.sock"));
+            client.startMonitoring(1000);
+            QQmlApplicationEngine engine;
+            connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+            engine.rootContext()->setContextProperty("theme", &theme);
+            engine.rootContext()->setContextProperty("translator", &translator);
+            engine.rootContext()->setContextProperty("daemonClient", &client);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            QTRY_VERIFY(!client.previewImage().isNull());
+
+            QImage previous = client.previewImage();
+            int distinctFrames = 0;
+            bool measuring = true;
+            connect(&client, &DaemonClient::previewChanged, this, [&] {
+                if (!measuring) {
+                    return;
+                }
+                const QImage current = client.previewImage();
+                if (!current.isNull() && current != previous) {
+                    QCOMPARE(current.size(), QSize(320, 200));
+                    previous = current;
+                    ++distinctFrames;
+                }
+            });
+            QElapsedTimer elapsed;
+            elapsed.start();
+            QTest::qWait(1500);
+            measuring = false;
+            const double seconds = elapsed.nsecsElapsed() / 1e9;
+            const double distinctFps = distinctFrames / seconds;
+            // Must exceed the old 10 fps ceiling and track the 30 fps target.
+            QVERIFY2(distinctFps >= 20.0,
+                     qPrintable(QString("distinct preview fps too low: %1 (%2 frames in %3 s)")
+                                    .arg(distinctFps).arg(distinctFrames).arg(seconds)));
+            QVERIFY2(distinctFps <= 36.0,
+                     qPrintable(QString("distinct preview fps unexpectedly high: %1").arg(distinctFps)));
+
+            const auto openStatus = call(control, "status").value("result").toObject();
+            const double openMeasuredFps = openStatus.value("measuredFps").toDouble();
+            // The preview must keep nearly every frame the daemon renders, not just beat 10 fps.
+            QVERIFY2(distinctFps >= openMeasuredFps * 0.9,
+                     qPrintable(QString("preview drops frames: %1 of %2 fps")
+                                    .arg(distinctFps).arg(openMeasuredFps)));
+            QVERIFY2(openMeasuredFps >= 20.0 && openMeasuredFps >= closedMeasuredFps * 0.85,
+                     qPrintable(QString("preview lowered measuredFps: closed=%1 open=%2")
+                                    .arg(closedMeasuredFps).arg(openMeasuredFps)));
+
+            // Existing canvas.get PNG reply still works for other clients.
+            const auto snapshot = call(control, "canvas.get").value("result").toObject();
+            QCOMPARE(snapshot.value("width").toInt(), 320);
+            QCOMPARE(snapshot.value("height").toInt(), 200);
+            QCOMPARE(snapshot.value("format").toString(), QString("png"));
+            const auto png = QImage::fromData(
+                QByteArray::fromBase64(snapshot.value("data").toString().toLatin1()), "PNG");
+            QCOMPARE(png.size(), QSize(320, 200));
+            qApp->removeTranslator(&translator);
+        }
+
+        // Non-default configured fps in config.json (20 fps).
+        {
+            const auto configDir = m_config.filePath(QUuid::createUuid().toString());
+            QVERIFY(QDir().mkpath(configDir));
+            write(configDir + "/config.json", R"({"fps":20,"smbus":false})");
+            qputenv("OMANEON_CONFIG_DIR", configDir.toUtf8());
+
+            QTemporaryDir runtime("/tmp/ompr2.XXXXXX");
+            QTemporaryDir plugins;
+            QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+            VirtualEnumerator enumerator(1);
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+
+            QLocalSocket control;
+            control.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(control.waitForConnected());
+            QVERIFY(!call(control, "effect.set", {{"id", "rainbow"}}).contains("error"));
+
+            DaemonClient client(runtime.filePath("daemon.sock"));
+            client.setPreviewEnabled(true);
+            client.connectToDaemon();
+            QTRY_VERIFY(!client.previewImage().isNull());
+
+            QImage previous = client.previewImage();
+            int distinctFrames = 0;
+            bool measuring = true;
+            connect(&client, &DaemonClient::previewChanged, this, [&] {
+                if (!measuring) {
+                    return;
+                }
+                const QImage current = client.previewImage();
+                if (!current.isNull() && current != previous) {
+                    previous = current;
+                    ++distinctFrames;
+                }
+            });
+            QElapsedTimer elapsed;
+            elapsed.start();
+            QTest::qWait(1200);
+            measuring = false;
+            const double distinctFps = distinctFrames / (elapsed.nsecsElapsed() / 1e9);
+            QVERIFY2(distinctFps >= 14.0 && distinctFps <= 24.0,
+                     qPrintable(QString("configured 20 fps preview mismatch: %1").arg(distinctFps)));
+            const auto status = call(control, "status").value("result").toObject();
+            QCOMPARE(status.value("fps").toInt(), 20);
+            const double measuredFps = status.value("measuredFps").toDouble();
+            QVERIFY(measuredFps >= 14.0);
+            QVERIFY2(distinctFps >= measuredFps * 0.9,
+                     qPrintable(QString("preview drops frames: %1 of %2 fps")
+                                    .arg(distinctFps).arg(measuredFps)));
+        }
+    }
+
+    void previewWithOlderDaemon()
+    {
+        QTemporaryDir runtime("/tmp/ompo.XXXXXX");
+        QTemporaryDir plugins;
+        VirtualEnumerator enumerator(0);
+        const auto path = runtime.filePath("daemon.sock");
+        auto daemon = std::make_unique<Daemon>(path, &enumerator, QStringList{plugins.path()});
+        // Daemons from before the frame push do not know this method.
+        QVERIFY(daemon->m_methods.remove("canvas.subscribe"));
+        QString error;
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+
+        DaemonClient client(path);
+        client.setPreviewEnabled(true);
+        client.startMonitoring(50);
+        QTRY_VERIFY(!client.previewImage().isNull());
+        client.setFillColor("#224466");
+        QTRY_COMPARE(client.previewImage().pixelColor(5, 5).name(), QString("#224466"));
+
+        // Hidden windows stop asking.
+        client.setPreviewEnabled(false);
+        QTest::qWait(150);
+        client.setFillColor("#664422");
+        QTest::qWait(300);
+        QCOMPARE(client.previewImage().pixelColor(5, 5).name(), QString("#224466"));
+        client.setPreviewEnabled(true);
+        QTRY_COMPARE(client.previewImage().pixelColor(5, 5).name(), QString("#664422"));
+
+        // Restarting into the new version goes back to pushed frames.
+        daemon.reset();
+        QTRY_VERIFY(!client.connected());
+        daemon = std::make_unique<Daemon>(path, &enumerator, QStringList{plugins.path()});
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+        QTRY_COMPARE(daemon->m_previewSubscribers.size(), 1);
+        QTRY_VERIFY(!client.previewImage().isNull());
+        QVERIFY(!client.m_previewPoll.isActive());
+    }
+
+    void previewIdleAndVisibility()
+    {
+        QTemporaryDir runtime("/tmp/ompv.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        daemon.setIdlePolicy(4, 60000);
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+
+        QLocalSocket control;
+        control.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(control.waitForConnected());
+        QTRY_COMPARE(call(control, "devices.list").value("result").toArray().size(), 1);
+
+        Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+        Translator translator(runtime.filePath("language"), runtime.path());
+        qApp->installTranslator(&translator);
+        {
+            DaemonClient client(runtime.filePath("daemon.sock"));
+            client.startMonitoring(1000);
+            QQmlApplicationEngine engine;
+            connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+            engine.rootContext()->setContextProperty("theme", &theme);
+            engine.rootContext()->setContextProperty("translator", &translator);
+            engine.rootContext()->setContextProperty("daemonClient", &client);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(window);
+
+            // Initial frame arrives on static effect, then daemon goes idle with zero further traffic.
+            QTRY_VERIFY(!client.previewImage().isNull());
+            QTRY_VERIFY(call(control, "status").value("result").toObject().value("idle").toBool());
+
+            // Subscribe a raw socket too so we can assert zero wire bytes while idle.
+            QLocalSocket wire;
+            wire.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(wire.waitForConnected());
+            QCOMPARE(call(wire, "canvas.subscribe", {{"enabled", true}})
+                         .value("result").toObject().value("subscribed").toBool(), true);
+            QTRY_VERIFY(wire.canReadLine());
+            const auto initialEvent = QJsonDocument::fromJson(wire.readLine()).object();
+            QCOMPARE(initialEvent.value("event").toString(), QString("canvas.frame"));
+
+            int idleUpdates = 0;
+            auto conn = connect(&client, &DaemonClient::previewChanged, this, [&] { ++idleUpdates; });
+            QTest::qWait(400);
+            QCOMPARE(idleUpdates, 0);
+            QCOMPARE(wire.bytesAvailable(), qint64(0));
+
+            // A static color change pushes one updated frame, then returns to silence.
+            QVERIFY(!call(control, "color.set", {{"color", "#224466"}}).contains("error"));
+            QTRY_COMPARE(client.previewImage().pixelColor(160, 100).name(), QString("#224466"));
+            QTRY_VERIFY(call(control, "status").value("result").toObject().value("idle").toBool());
+            idleUpdates = 0;
+            wire.readAll();
+            QTest::qWait(300);
+            QCOMPARE(idleUpdates, 0);
+            QCOMPARE(wire.bytesAvailable(), qint64(0));
+            QCOMPARE(call(wire, "canvas.subscribe", {{"enabled", false}})
+                         .value("result").toObject().value("subscribed").toBool(), false);
+            wire.disconnectFromServer();
+            disconnect(conn);
+
+            // Switch to an animated effect: frames flow while visible, stop when minimized/hidden/closed.
+            QVERIFY(!call(control, "effect.set", {{"id", "rainbow"}}).contains("error"));
+            int updates = 0;
+            connect(&client, &DaemonClient::previewChanged, this, [&] { ++updates; });
+            QTRY_VERIFY(updates >= 3);
+
+            window->setVisibility(QWindow::Minimized);
+            QTRY_VERIFY(!client.previewEnabled());
+            QTRY_VERIFY(daemon.m_previewSubscribers.isEmpty());
+            updates = 0;
+            QTest::qWait(350);
+            QCOMPARE(updates, 0);
+
+            window->setVisibility(QWindow::Windowed);
+            QTRY_VERIFY(client.previewEnabled());
+            QTRY_VERIFY(updates >= 3);
+
+            window->hide();
+            QTRY_VERIFY(!client.previewEnabled());
+            QTRY_VERIFY(daemon.m_previewSubscribers.isEmpty());
+            updates = 0;
+            QTest::qWait(350);
+            QCOMPARE(updates, 0);
+
+            window->show();
+            QTRY_VERIFY(client.previewEnabled());
+            QTRY_VERIFY(!daemon.m_previewSubscribers.isEmpty());
+        }
+        // Closing the window / destroying the client removes its subscription cleanly.
+        QTRY_VERIFY(daemon.m_previewSubscribers.isEmpty());
+        qApp->removeTranslator(&translator);
+    }
+
+    void previewBackpressureAndReconnect()
+    {
+        QTemporaryDir runtime("/tmp/ompb.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        auto daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                               QStringList{plugins.path()});
+        QString error;
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+
+        QLocalSocket control;
+        control.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(control.waitForConnected());
+        QTRY_COMPARE(call(control, "devices.list").value("result").toArray().size(), 1);
+
+        // Parameter validation for canvas.subscribe.
+        for (const auto &bad : QList<QJsonObject>{{}, {{"enabled", "true"}},
+                 {{"enabled", 1}}, {{"enabled", QJsonValue::Null}}}) {
+            QCOMPARE(call(control, "canvas.subscribe", bad)
+                         .value("error").toObject().value("code").toString(),
+                     QString("invalid_params"));
+        }
+        QVERIFY(daemon->m_previewSubscribers.isEmpty());
+
+        QVERIFY(!call(control, "effect.set", {{"id", "rainbow"}}).contains("error"));
+
+        // Raw AF_UNIX client that subscribes and then stops reading completely.
+        const int stuckFd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        QVERIFY(stuckFd >= 0);
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        const auto encodedPath = QFile::encodeName(runtime.filePath("daemon.sock"));
+        QVERIFY(encodedPath.size() < int(sizeof(address.sun_path)));
+        std::copy(encodedPath.begin(), encodedPath.end(), address.sun_path);
+        QCOMPARE(::connect(stuckFd, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+        const QByteArray subscribeReq =
+            "{\"id\":1,\"method\":\"canvas.subscribe\",\"params\":{\"enabled\":true}}\n";
+        QCOMPARE(::write(stuckFd, subscribeReq.constData(), size_t(subscribeReq.size())),
+                 subscribeReq.size());
+        QTRY_COMPARE(daemon->m_previewSubscribers.size(), 1);
+        auto *stuckServerSocket = daemon->m_previewSubscribers.keys().first();
+
+        // A second healthy subscriber receives smooth frames without interference.
+        DaemonClient healthy(runtime.filePath("daemon.sock"));
+        healthy.setPreviewEnabled(true);
+        healthy.connectToDaemon();
+        QTRY_VERIFY(!healthy.previewImage().isNull());
+        QTRY_COMPARE(daemon->m_previewSubscribers.size(), 2);
+
+        QImage previous = healthy.previewImage();
+        int healthyFrames = 0;
+        connect(&healthy, &DaemonClient::previewChanged, this, [&] {
+            const QImage current = healthy.previewImage();
+            if (!current.isNull() && current != previous) {
+                previous = current;
+                ++healthyFrames;
+            }
+        });
+
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QTest::qWait(1500);
+        const double healthyFps = healthyFrames / (elapsed.nsecsElapsed() / 1e9);
+
+        // Stuck client's server-side write buffer actually hit backpressure (> 0) and stayed
+        // bounded (at most one frame, ~256 KiB), never accumulating the ~45 rendered frames.
+        QVERIFY2(stuckServerSocket->bytesToWrite() > 0,
+                 "expected stuck client socket buffer to fill and engage backpressure");
+        QVERIFY2(stuckServerSocket->bytesToWrite() <= 512 * 1024,
+                 qPrintable(QString("unbounded daemon queue for stuck client: %1 bytes")
+                                .arg(stuckServerSocket->bytesToWrite())));
+        QVERIFY2(healthyFps >= 20.0,
+                 qPrintable(QString("healthy subscriber slowed by stuck client: %1 fps").arg(healthyFps)));
+        const double measuredFps = call(control, "status").value("result").toObject()
+                                       .value("measuredFps").toDouble();
+        QVERIFY2(measuredFps >= 20.0,
+                 qPrintable(QString("daemon measuredFps slowed by stuck client: %1").arg(measuredFps)));
+
+        // Mid-stream disconnect cleans up the stuck subscriber immediately.
+        ::close(stuckFd);
+        QTRY_COMPARE(daemon->m_previewSubscribers.size(), 1);
+
+        // Disconnected client clears its preview and resumes streaming after reconnecting.
+        DaemonClient reconnecting(runtime.filePath("daemon.sock"));
+        LayoutEditor editor;
+        editor.setClient(&reconnecting);
+        reconnecting.setPreviewEnabled(true);
+        reconnecting.startMonitoring(50);
+        QTRY_VERIFY(!reconnecting.previewImage().isNull());
+        QVERIFY(!reconnecting.preview().isEmpty());
+
+        daemon.reset();
+        QTRY_VERIFY(!reconnecting.connected());
+        QVERIFY(reconnecting.previewImage().isNull());
+        QVERIFY(reconnecting.preview().isEmpty());
+
+        daemon = std::make_unique<Daemon>(runtime.filePath("daemon.sock"), &enumerator,
+                                          QStringList{plugins.path()});
+        QVERIFY2(daemon->start(&error), qPrintable(error));
+        QTRY_VERIFY(reconnecting.connected());
+        QTRY_VERIFY(!reconnecting.previewImage().isNull());
+
+        QLocalSocket control2;
+        control2.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(control2.waitForConnected());
+        QVERIFY(!call(control2, "effect.set", {{"id", "rainbow"}}).contains("error"));
+
+        QImage resumedPrev = reconnecting.previewImage();
+        int resumedFrames = 0;
+        connect(&reconnecting, &DaemonClient::previewChanged, this, [&] {
+            const QImage current = reconnecting.previewImage();
+            if (!current.isNull() && current != resumedPrev) {
+                resumedPrev = current;
+                ++resumedFrames;
+            }
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(resumedFrames >= 5, 2000);
+        // State polling still runs alongside active preview streaming.
+        QTRY_COMPARE(reconnecting.status().value("effect").toString(), QString("rainbow"));
     }
 };
 

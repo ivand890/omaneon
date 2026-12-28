@@ -35,12 +35,14 @@ void LayoutEditor::setClient(DaemonClient *client)
     }
     m_client = client;
     if (client) {
+        m_image = client->previewImage();
         connect(client, &DaemonClient::changed, this, &LayoutEditor::changed);
         connect(client, &DaemonClient::previewChanged, this, [this] {
-            const auto data = m_client->preview().section(',', 1).toLatin1();
-            m_image.loadFromData(QByteArray::fromBase64(data));
+            m_image = m_client->previewImage();
             update();
         });
+    } else {
+        m_image = QImage();
     }
     emit changed();
 }

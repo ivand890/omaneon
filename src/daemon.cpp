@@ -192,7 +192,7 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
                         if (guard && guard->state() == QLocalSocket::ConnectedState) {
                             guard->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
                         }
-                    });
+                    }, socket);
                 }
             });
         }
@@ -203,6 +203,12 @@ Daemon::~Daemon()
 {
     m_frames.stop();
     m_refresh.stop();
+    for (const auto &subscriber : m_previewSubscribers) {
+        disconnect(subscriber.bytesWritten);
+        disconnect(subscriber.disconnected);
+        disconnect(subscriber.destroyed);
+    }
+    m_previewSubscribers.clear();
     stopAudio();
     stopScreen();
     m_server.close();
@@ -271,7 +277,7 @@ bool Daemon::start(QString *error)
         restartAudio();
         restartScreen();
     }
-    m_canvas = m_renderer.render(0, audioValues(), screenFrame());
+    updateCanvas(m_renderer.render(0, audioValues(), screenFrame()));
     m_uptime.start();
     m_frameRate.reset(0);
     m_devices->start();
@@ -551,7 +557,7 @@ void Daemon::renderFrame()
     m_renderSamples = qMin(m_renderSamples + 1, 30);
     m_renderMs += (renderMs - m_renderMs) / m_renderSamples;
     if (!image.isNull()) {
-        m_canvas = image;
+        updateCanvas(image);
     }
     QHash<QString, QList<QRgb>> frames;
     for (const auto &value : devices) {
@@ -683,6 +689,21 @@ void Daemon::registerMethods()
         }
         reply({QJsonObject{{"width", m_canvas.width()}, {"height", m_canvas.height()},
                            {"format", "png"}, {"data", QString::fromLatin1(bytes.toBase64())}}, {}, {}});
+    });
+    m_methods.insert("canvas.subscribe", [this](const QJsonObject &params, Reply reply) {
+        if (!params.value("enabled").isBool()) {
+            reply({{}, "invalid_params", tr("Expected boolean enabled.")});
+            return;
+        }
+        const bool enabled = params.value("enabled").toBool();
+        auto *socket = m_dispatchSocket.data();
+        if (socket) {
+            setPreviewSubscribed(socket, enabled);
+        }
+        reply({QJsonObject{{"subscribed", enabled && socket != nullptr}}, {}, {}});
+        if (enabled && socket) {
+            sendCanvasTo(socket);
+        }
     });
     m_methods.insert("layout.get", [this](const QJsonObject &, Reply reply) {
         Layout effective = m_layout;
@@ -887,7 +908,152 @@ void Daemon::registerMethods()
     });
 }
 
-void Daemon::dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply)
+void Daemon::updateCanvas(const QImage &image)
+{
+    if (image.isNull()) {
+        return;
+    }
+    const bool unchanged = m_canvasRevision > 0
+        && image.size() == m_canvas.size()
+        && image.format() == m_canvas.format()
+        && image.bytesPerLine() == m_canvas.bytesPerLine()
+        && std::memcmp(image.constBits(), m_canvas.constBits(),
+                       size_t(image.sizeInBytes())) == 0;
+    m_canvas = image;
+    if (unchanged) {
+        return;
+    }
+    ++m_canvasRevision;
+    m_encodedCanvas.clear();
+    m_encodedCanvasRevision = 0;
+    broadcastCanvas();
+}
+
+void Daemon::setPreviewSubscribed(QLocalSocket *socket, bool enabled)
+{
+    if (!socket) {
+        return;
+    }
+    if (!enabled) {
+        removePreviewSubscriber(socket);
+        return;
+    }
+    auto it = m_previewSubscribers.find(socket);
+    if (it != m_previewSubscribers.end()) {
+        it->lastSentRevision = 0;
+        return;
+    }
+    PreviewSubscriber subscriber;
+    subscriber.bytesWritten = connect(socket, &QLocalSocket::bytesWritten, this,
+        [this, guard = QPointer<QLocalSocket>(socket)] {
+            if (guard && guard->bytesToWrite() == 0) {
+                sendCanvasTo(guard);
+            }
+        });
+    subscriber.disconnected = connect(socket, &QLocalSocket::disconnected, this,
+        [this, socket] { removePreviewSubscriber(socket); });
+    subscriber.destroyed = connect(socket, &QObject::destroyed, this,
+        [this, socket] { removePreviewSubscriber(socket); });
+    m_previewSubscribers.insert(socket, std::move(subscriber));
+}
+
+void Daemon::removePreviewSubscriber(QLocalSocket *socket)
+{
+    auto it = m_previewSubscribers.find(socket);
+    if (it == m_previewSubscribers.end()) {
+        return;
+    }
+    disconnect(it->bytesWritten);
+    disconnect(it->disconnected);
+    disconnect(it->destroyed);
+    m_previewSubscribers.erase(it);
+    if (m_previewSubscribers.isEmpty()) {
+        m_encodedCanvas.clear();
+        m_encodedCanvasRevision = 0;
+    }
+}
+
+QByteArray Daemon::encodedCanvasFrame()
+{
+    if (m_encodedCanvasRevision == m_canvasRevision && !m_encodedCanvas.isEmpty()) {
+        return m_encodedCanvas;
+    }
+    if (m_canvas.isNull()) {
+        return {};
+    }
+    const QImage rgb32 = m_canvas.format() == QImage::Format_RGB32
+        ? m_canvas : m_canvas.convertToFormat(QImage::Format_RGB32);
+    const int width = rgb32.width();
+    const int height = rgb32.height();
+    QByteArray raw;
+    raw.resize(qsizetype(width) * height * 3);
+    auto *dst = reinterpret_cast<uchar *>(raw.data());
+    for (int y = 0; y < height; ++y) {
+        const auto *src = reinterpret_cast<const QRgb *>(rgb32.constScanLine(y));
+        for (int x = 0; x < width; ++x) {
+            const QRgb px = src[x];
+            *dst++ = uchar(qRed(px));
+            *dst++ = uchar(qGreen(px));
+            *dst++ = uchar(qBlue(px));
+        }
+    }
+    const QByteArray encoded = raw.toBase64();
+    QByteArray line;
+    line.reserve(128 + encoded.size());
+    line.append("{\"event\":\"canvas.frame\",\"params\":{\"width\":");
+    line.append(QByteArray::number(width));
+    line.append(",\"height\":");
+    line.append(QByteArray::number(height));
+    line.append(",\"format\":\"rgb888\",\"data\":\"");
+    line.append(encoded);
+    line.append("\"}}\n");
+    m_encodedCanvas = std::move(line);
+    m_encodedCanvasRevision = m_canvasRevision;
+    return m_encodedCanvas;
+}
+
+void Daemon::sendCanvasTo(QLocalSocket *socket)
+{
+    auto it = m_previewSubscribers.find(socket);
+    if (it == m_previewSubscribers.end() || !socket
+        || socket->state() != QLocalSocket::ConnectedState) {
+        return;
+    }
+    if (m_canvasRevision == 0 || it->lastSentRevision == m_canvasRevision) {
+        return;
+    }
+    // Drop frames while previous bytes are still queued so a slow or stuck
+    // client cannot make the daemon buffer frames without limit.
+    if (socket->bytesToWrite() > 0) {
+        return;
+    }
+    const QByteArray frame = encodedCanvasFrame();
+    if (frame.isEmpty()) {
+        return;
+    }
+    const quint64 previous = it->lastSentRevision;
+    it->lastSentRevision = m_canvasRevision;
+    if (socket->write(frame) != frame.size()) {
+        it = m_previewSubscribers.find(socket);
+        if (it != m_previewSubscribers.end()) {
+            it->lastSentRevision = previous;
+        }
+    }
+}
+
+void Daemon::broadcastCanvas()
+{
+    if (m_previewSubscribers.isEmpty()) {
+        return;
+    }
+    const auto sockets = m_previewSubscribers.keys();
+    for (auto *socket : sockets) {
+        sendCanvasTo(socket);
+    }
+}
+
+void Daemon::dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply,
+                      QLocalSocket *socket)
 {
     QJsonParseError error;
     // Wrapping distinguishes valid scalar JSON from malformed JSON.
@@ -915,6 +1081,12 @@ void Daemon::dispatch(const QByteArray &line, std::function<void(const QJsonObje
         reply(failure(id, "invalid_params", tr("Params must be an object.")));
         return;
     }
+    struct SocketScope {
+        QPointer<QLocalSocket> &slot;
+        QPointer<QLocalSocket> previous;
+        ~SocketScope() { slot = previous; }
+    } scope{m_dispatchSocket, m_dispatchSocket};
+    m_dispatchSocket = socket;
     (*method)(request.value("params").toObject(), [id, reply](Result result) {
         if (!result.code.isEmpty()) {
             reply(failure(id, result.code, result.message));

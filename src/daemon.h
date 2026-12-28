@@ -17,9 +17,12 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QLockFile>
+#include <QPointer>
 #include <QTimer>
 #include <functional>
 #include <memory>
+
+class QLocalSocket;
 
 QString daemonSocketPath();
 
@@ -55,7 +58,14 @@ private:
     using Reply = std::function<void(Result)>;
     using Handler = std::function<void(const QJsonObject &, Reply)>;
     void registerMethods();
-    void dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply);
+    void dispatch(const QByteArray &line, std::function<void(const QJsonObject &)> reply,
+                  QLocalSocket *socket = nullptr);
+    void updateCanvas(const QImage &image);
+    void setPreviewSubscribed(QLocalSocket *socket, bool enabled);
+    void removePreviewSubscriber(QLocalSocket *socket);
+    void sendCanvasTo(QLocalSocket *socket);
+    void broadcastCanvas();
+    QByteArray encodedCanvasFrame();
     void renderFrame();
     void restartAudio();
     void stopAudio();
@@ -96,7 +106,18 @@ private:
     QJsonObject m_effectValues;
     QJsonObject m_deviceValues;
     QSet<QString> m_restoredDevices;
+    struct PreviewSubscriber {
+        quint64 lastSentRevision = 0;
+        QMetaObject::Connection bytesWritten;
+        QMetaObject::Connection disconnected;
+        QMetaObject::Connection destroyed;
+    };
+    QHash<QLocalSocket *, PreviewSubscriber> m_previewSubscribers;
+    QPointer<QLocalSocket> m_dispatchSocket;
     QImage m_canvas;
+    quint64 m_canvasRevision = 0;
+    quint64 m_encodedCanvasRevision = 0;
+    QByteArray m_encodedCanvas;
     QString m_path;
     QLocalServer m_server;
     QElapsedTimer m_uptime;
