@@ -28,7 +28,7 @@ LayoutEditor::LayoutEditor(QQuickItem *parent) : QQuickPaintedItem(parent)
     connect(this, &QQuickItem::widthChanged, this, &LayoutEditor::viewChanged);
     connect(this, &QQuickItem::heightChanged, this, &LayoutEditor::viewChanged);
     connect(this, &LayoutEditor::viewChanged, this, [this] {
-        m_clicked.clear();
+        m_clicked = {};
         updateHover(m_pointer);
         update();
     });
@@ -56,11 +56,40 @@ void LayoutEditor::setClient(DaemonClient *client)
         m_image = QImage();
     }
     clientChanged();
+    // The new client's image needs painting even if its layout is the same.
+    emit changed();
 }
 
 QVariantMap LayoutEditor::placement() const
 {
-    return m_entries.value(m_selected).toMap();
+    const auto entry = m_entries.value(selected()).toMap();
+    if (selectedZone().isEmpty()) {
+        return entry;
+    }
+    auto result = Layout::json(current()).toVariantMap();
+    result.insert("connected", entry.value("connected"));
+    result.insert("automatic", !entry.value("zoneLayout").toMap().value("placements")
+                  .toMap().contains(selectedZone()));
+    return result;
+}
+
+bool LayoutEditor::split() const
+{
+    return m_entries.value(selected()).toMap().value("zoneLayout").toMap().value("split").toBool();
+}
+
+void LayoutEditor::toggleSplit()
+{
+    if (m_client && canSplit()) {
+        m_client->toggleSplit(selected());
+    }
+}
+
+void LayoutEditor::resetSelection()
+{
+    if (m_client && !m_selected.isEmpty()) {
+        m_client->resetPlacement(selected(), selectedZone());
+    }
 }
 
 Placement LayoutEditor::current() const
@@ -70,16 +99,28 @@ Placement LayoutEditor::current() const
 
 void LayoutEditor::setSelected(const QString &id)
 {
-    if (m_selected == id) {
+    selectTarget({id, {}});
+}
+
+void LayoutEditor::select(const QString &id, const QString &zone)
+{
+    if (zone.isEmpty() || m_placements.contains({id, zone})) {
+        selectTarget({id, zone});
+    }
+}
+
+void LayoutEditor::selectTarget(const Target &target)
+{
+    if (m_selected == target) {
         return;
     }
-    // A press or drag holds the previous device's geometry; it must not land on the new one.
+    // A press or drag holds the previous item's geometry.
     if (m_gesture == Gesture::Press || m_gesture == Gesture::Drag) {
         mouseUngrabEvent();
     }
-    m_clicked.clear();
-    m_selected = id;
-    m_selectedPlaced = m_entries.contains(id);
+    m_clicked = {};
+    m_selected = target;
+    m_selectedPlaced = m_entries.contains(selected());
     updateHover(m_pointer);
     emit selectedChanged();
     emit changed();
@@ -90,45 +131,109 @@ void LayoutEditor::clientChanged()
     if (m_gesture == Gesture::Drag && m_client && !m_client->layoutDragging()) {
         // The client ended the drag, for example to reset the device or apply a profile.
         m_gesture = Gesture::Idle;
-        m_clicked.clear();
+        m_clicked = {};
     }
     // Preview frames arrive much more often than layout or device changes. Keep JSON
     // conversion and LED mapping off the paint path.
     const auto entries = m_client ? m_client->layout() : QVariantMap{};
     const auto devices = m_client ? m_client->devices() : QVariantList{};
     if (entries == m_entries && devices == m_devices) {
-        emit changed();
         return;
     }
     m_entries = entries;
     m_devices = devices;
     m_placements.clear();
     m_leds.clear();
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        auto object = QJsonObject::fromVariantMap(it.value().toMap());
-        object.remove("automatic");
-        object.remove("name");
-        object.remove("connected");
-        Placement p;
-        if (Layout::placementFromJson(object, &p, nullptr)) {
-            m_placements.insert(it.key(), p);
-        }
-    }
+    m_zoneNames.clear();
+    m_zoned.clear();
+    QVariantList rows;
+    QMap<QString, QJsonObject> details;
     for (const auto &value : devices) {
         const auto device = QJsonObject::fromVariantMap(value.toMap());
-        const auto id = device.value("id").toString();
-        const auto p = m_placements.value(id);
-        auto &dots = m_leds[id];
-        for (const auto &led : device.value("leds").toArray()) {
-            dots.append(Layout::ledPoint(device, led.toObject(), p));
+        details.insert(device.value("id").toString(), device);
+    }
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const auto id = it.key();
+        const auto entry = it.value().toMap();
+        const auto device = details.value(id);
+        const auto state = entry.value("zoneLayout").toMap();
+        const auto stored = state.value("placements").toMap();
+        const bool connected = entry.value("connected", true).toBool();
+        const bool split = state.value("split").toBool();
+        auto zones = device.value("zones").toArray();
+        const bool detailed = connected && !device.isEmpty();
+        if (!detailed) {
+            zones = {};
+            const auto names = entry.value("zoneNames").toMap();
+            for (auto z = stored.begin(); z != stored.end(); ++z) {
+                zones.append(QJsonObject{{"id", z.key()}, {"name", names.value(z.key(), z.key()).toString()}});
+            }
+        }
+        if (!zones.isEmpty()) {
+            m_zoned.insert(id);
+        }
+        rows.append(QVariantMap{{"id", id}, {"zone", ""}, {"name", entry.value("name", id)},
+                                {"connected", connected}, {"state", device.value("state").toString()},
+                                {"error", device.value("error").toString()}});
+        Placement whole;
+        if (!Layout::placementFromJson(Layout::geometry(entry), &whole, nullptr)) {
+            continue;
+        }
+        if (!split) {
+            const Target key{id, {}};
+            m_placements.insert(key, whole);
+            for (const auto &led : device.value("leds").toArray()) {
+                m_leds[key].append(Layout::ledPoint(device, led.toObject(), whole));
+            }
+            continue;
+        }
+        for (const auto &value : zones) {
+            const auto zone = value.toObject();
+            const Target key{id, zone.value("id").toString()};
+            const auto name = zone.value("name").toString();
+            const auto indices = zone.value("leds").toArray();
+            // Without the device its LEDs are unknown, but a saved placement still shows.
+            const bool empty = indices.isEmpty() && (detailed || !stored.contains(key.zone));
+            rows.append(QVariantMap{{"id", id}, {"zone", key.zone}, {"name", name},
+                                    {"connected", connected}, {"empty", empty}});
+            if (empty) {
+                continue;
+            }
+            const auto seed = Layout::zonePlacementFromWhole(device, zone, whole);
+            Placement p = seed;
+            if (stored.contains(key.zone) && !Layout::placementFromJson(
+                    QJsonObject::fromVariantMap(stored.value(key.zone).toMap()), &p, nullptr, true)) {
+                continue;
+            }
+            m_zoneNames.insert(key, name);
+            m_placements.insert(key, p);
+            // Mirror sampleZones, including its exact whole-grid path for unmoved zones.
+            auto &dots = m_leds[key];
+            if (p == seed) {
+                const auto leds = device.value("leds").toArray();
+                for (const auto &index : indices) {
+                    dots.append(Layout::ledPoint(device, leds.at(index.toInt()).toObject(), whole));
+                }
+            } else {
+                for (const auto &position : zone.value("positions").toArray()) {
+                    const auto xy = position.toArray();
+                    dots.append(Layout::ledPoint(zone, {{"x", xy.at(0)}, {"y", xy.at(1)}}, p));
+                }
+            }
         }
     }
+    if (rows != m_rows) {
+        m_rows = rows;
+        emit rowsChanged();
+    }
     updateHover(m_pointer);
-    const bool placed = entries.contains(m_selected);
-    // An unplugged device without a saved placement leaves the layout. A device can also be
-    // selected before the first layout arrives, so only a lost entry clears the selection.
+    const bool placed = entries.contains(selected());
     if (m_selectedPlaced && !placed) {
-        setSelected(QString());
+        setSelected({});
+        return;
+    }
+    if (!selectedZone().isEmpty() && !m_placements.contains(m_selected)) {
+        setSelected(selected());
         return;
     }
     m_selectedPlaced = placed;
@@ -144,11 +249,27 @@ void LayoutEditor::setCompact(bool compact)
     emit changed();
 }
 
+QPointF LayoutEditor::handlePixel(const Placement &p, QPointF local) const
+{
+    if (selectedZone().isEmpty() || local.y() < 0 || local.y() > 1) {
+        return pixel(Layout::map(p, local));
+    }
+    // Spread collapsed resize handles on screen without changing the sampled box.
+    const auto center = pixel(Layout::map(p, {0.5, 0.5}));
+    auto offset = [&](QPointF axis) {
+        const auto vector = pixel(Layout::map(p, axis)) - center;
+        const double length = std::hypot(vector.x(), vector.y());
+        return length > 0 && length < 10 ? vector * (10 / length) : vector;
+    };
+    return center + offset({local.x(), 0.5}) + offset({0.5, local.y()});
+}
+
 QPointF LayoutEditor::rotationHandle(const Placement &p) const
 {
     // Keep the handle a usable distance from the resize handles, however thin the box is.
     const double side = QLineF(pixel(Layout::map(p, {0.5, 0})), pixel(Layout::map(p, {0.5, 1}))).length();
-    const double offset = qMax(0.15, 18.0 / qMax(1e-6, side));
+    const double gap = selectedZone().isEmpty() ? 18.0 : qMax(18.0, 26.0 - side / 2);
+    const double offset = qMax(0.15, gap / qMax(1e-9, side));
     const QPointF above(0.5, -offset);
     const QPointF below(0.5, 1 + offset);
     const auto reachable = [&](const QPointF &local) {
@@ -178,10 +299,23 @@ QList<QPointF> LayoutEditor::handlesFor(const Placement &p) const
 
 void LayoutEditor::cycle(int direction)
 {
-    const auto ids = m_placements.keys();
-    if (!ids.isEmpty()) {
-        int index = ids.indexOf(m_selected);
-        setSelected(ids[(index + direction + ids.size()) % ids.size()]);
+    if (!m_placements.isEmpty()) {
+        auto it = m_placements.lowerBound(m_selected);
+        if (direction < 0) {
+            if (it == m_placements.begin()) {
+                it = m_placements.end();
+            }
+            --it;
+        } else {
+            if (it != m_placements.end() && it.key() == m_selected) {
+                ++it;
+            }
+            if (it == m_placements.end()) {
+                it = m_placements.begin();
+            }
+        }
+        const auto target = it.key();
+        selectTarget(target);
     }
 }
 
@@ -248,10 +382,28 @@ void LayoutEditor::fit()
     setView(scale, QPointF(0.5, 0.5) - bounds.center() * scale);
 }
 
-QString LayoutEditor::deviceName(const QString &id) const
+QString LayoutEditor::deviceName(const Target &id) const
 {
-    const auto name = m_entries.value(id).toMap().value("name", id).toString();
-    return m_translator ? m_translator->dynamic(name) : name;
+    const auto translate = [this](const QString &name) {
+        return m_translator ? m_translator->dynamic(name) : name;
+    };
+    const auto name = translate(m_entries.value(id.device).toMap().value("name", id.device).toString());
+    return id.zone.isEmpty() ? name : tr("%1 · %2").arg(name, translate(m_zoneNames.value(id)));
+}
+
+QList<LayoutEditor::Target> LayoutEditor::hits(QPointF point) const
+{
+    QList<Target> result;
+    const auto local = normalized(point);
+    for (auto it = m_placements.begin(); it != m_placements.end(); ++it) {
+        const auto &p = it.value();
+        // Even a subpixel zone needs a draggable center.
+        if (Layout::polygon(p).containsPoint(local, Qt::OddEvenFill)
+            || (!it.key().zone.isEmpty() && QLineF(point, pixel(Layout::map(p, {0.5, 0.5}))).length() <= 4)) {
+            result.prepend(it.key());
+        }
+    }
+    return result;
 }
 
 QString LayoutEditor::hoverName() const
@@ -262,10 +414,10 @@ QString LayoutEditor::hoverName() const
 void LayoutEditor::updateHover(QPointF point)
 {
     m_pointer = point;
-    const auto hits = boundingRect().contains(point) && m_gesture == Gesture::Idle
-        ? Layout::hits(m_placements, normalized(point)) : QStringList{};
-    const auto id = hits.contains(m_selected) ? m_selected : hits.value(0);
-    if (m_hovered != id) {
+    const auto underPointer = boundingRect().contains(point) && m_gesture == Gesture::Idle
+        ? hits(point) : QList<Target>{};
+    const auto id = underPointer.contains(m_selected) ? m_selected : underPointer.value(0);
+    if (!(m_hovered == id)) {
         m_hovered = id;
         emit hoverChanged();
         update();
@@ -289,8 +441,8 @@ void LayoutEditor::hoverLeaveEvent(QHoverEvent *)
 
 void LayoutEditor::apply(const Placement &p, bool commit)
 {
-    if (m_client && !m_selected.isEmpty()) {
-        m_client->setPlacement(m_selected, Layout::json(p).toVariantMap(), commit);
+    if (m_client && m_placements.contains(m_selected)) {
+        m_client->setPlacement(selected(), Layout::json(p).toVariantMap(), commit, selectedZone());
     }
 }
 
@@ -304,10 +456,9 @@ void LayoutEditor::edit(const QString &field, double value)
         return;
     }
     object.insert(field, value);
-    Layout validated;
-    QString error;
-    if (Layout::fromJson({{m_selected, object}}, &validated, &error)) {
-        apply(validated.placements.value(m_selected), true);
+    Placement validated;
+    if (Layout::placementFromJson(object, &validated, nullptr, !selectedZone().isEmpty())) {
+        apply(validated, true);
     }
 }
 
@@ -317,17 +468,18 @@ void LayoutEditor::manipulate(const QString &operation, double x, double y, bool
         return;
     }
     auto p = current();
+    const bool zone = !selectedZone().isEmpty();
     if (operation == "move") {
-        p = Layout::move(p, {x, y}, snap);
+        p = Layout::move(p, {x, y}, snap, zone);
     } else if (operation == "rotate") {
         p = Layout::rotate(p, x, snap);
     } else if (operation == "scale") {
-        p = Layout::scale(p, x);
+        p = Layout::scale(p, x, zone);
     } else {
         const double angle = qDegreesToRadians(p.rotation);
         const QPointF delta(x * std::cos(angle) - y * std::sin(angle),
                             x * std::sin(angle) + y * std::cos(angle));
-        p = Layout::resize(p, {x == 0 ? 0.0 : 1.0, y == 0 ? 0.0 : 1.0}, delta, false, snap);
+        p = Layout::resize(p, {x == 0 ? 0.0 : 1.0, y == 0 ? 0.0 : 1.0}, delta, false, snap, zone);
     }
     apply(p, true);
 }
@@ -338,10 +490,11 @@ void LayoutEditor::paint(QPainter *painter)
     painter->setClipRect(boundingRect(), Qt::IntersectClip);
     painter->setRenderHint(QPainter::SmoothPixmapTransform);
     painter->drawImage(canvasRect(), m_image);
-    auto drawLabel = [&](const QPointF &center, double yOffset, const QString &text, double limit = 200.0) {
+    auto drawLabel = [&](const QPointF &center, double yOffset, const QString &text,
+                         double limit = 200.0, bool zone = false) {
         const QFontMetricsF metrics(painter->font());
-        const double maxWidth = qMin(m_compact ? 160.0 : limit, qMax(40.0, width() - 12.0));
-        const QString elided = metrics.elidedText(text, Qt::ElideRight, maxWidth - 12.0);
+        const double maxWidth = qMin(m_compact && !zone ? 160.0 : limit, qMax(40.0, width() - 12.0));
+        const QString elided = metrics.elidedText(text, zone ? Qt::ElideMiddle : Qt::ElideRight, maxWidth - 12.0);
         const double textWidth = metrics.horizontalAdvance(elided);
         const double pillWidth = qMin(maxWidth, textWidth + 12.0);
         const double pillHeight = qMax(18.0, metrics.height() + 4.0);
@@ -363,7 +516,7 @@ void LayoutEditor::paint(QPainter *painter)
         const auto p = m_placements.value(id);
         const bool selected = id == m_selected;
         const bool hovered = id == m_hovered;
-        const auto entry = m_entries.value(id).toMap();
+        const auto entry = m_entries.value(id.device).toMap();
         const bool absent = !entry.value("connected", true).toBool();
         QPolygonF polygon;
         for (const auto &point : Layout::polygon(p)) {
@@ -422,7 +575,8 @@ void LayoutEditor::paint(QPainter *painter)
         if (selected ? box.intersects(boundingRect()) : !m_compact && boundingRect().contains(box.center())) {
             const auto center = box.intersected(boundingRect()).center();
             double yOffset = -22.0;
-            if (m_compact || box.height() < 48 || box.width() < 160 || m_leds.value(id).size() > 8) {
+            if (!id.zone.isEmpty() || m_compact || box.height() < 48 || box.width() < 160
+                || m_leds.value(id).size() > 8) {
                 auto bounds = box;
                 if (selected) {
                     const auto handle = pixel(Layout::map(p, rotationHandle(p)));
@@ -434,7 +588,7 @@ void LayoutEditor::paint(QPainter *painter)
             }
             // Elide against the unzoomed width so labels keep their screen size.
             const double limit = selected ? 200.0 : qBound(64.0, box.width() / m_zoom + 24, 180.0);
-            drawLabel(center, yOffset, deviceName(id), limit);
+            drawLabel(center, yOffset, deviceName(id), limit, !id.zone.isEmpty());
             if (absent) {
                 drawLabel(center, yOffset + 24.0, tr("not connected"));
             }
@@ -445,7 +599,7 @@ void LayoutEditor::paint(QPainter *painter)
             const double middle = m_compact ? 3.5 : 5.2;
             const double inner = m_compact ? 2.5 : 3.8;
             for (const auto &local : handlesFor(p)) {
-                const QPointF handle = pixel(Layout::map(p, local));
+                const QPointF handle = handlePixel(p, local);
                 painter->setBrush(Qt::black);
                 painter->drawEllipse(handle, outer, outer);
                 painter->setBrush(Qt::white);
@@ -468,11 +622,11 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
     const auto point = event->position();
     m_press = point;
     m_button = event->button();
-    m_next.clear();
+    m_next = {};
     updateHover(point);
     if (m_button == Qt::MiddleButton || m_spaceHeld) {
         m_gesture = Gesture::Pan;
-        m_clicked.clear();
+        m_clicked = {};
         return;
     }
     m_edges = {};
@@ -483,7 +637,7 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
         const auto center = pixel(Layout::map(cur, {0.5, 0.5}));
         double nearest = qMin(m_compact ? 8.0 : 10.0, QLineF(point, center).length());
         for (const auto &local : handlesFor(cur)) {
-            const double distance = QLineF(point, pixel(Layout::map(cur, local))).length();
+            const double distance = QLineF(point, handlePixel(cur, local)).length();
             if (distance < nearest) {
                 nearest = distance;
                 m_rotating = local.y() < 0 || local.y() > 1;
@@ -491,14 +645,14 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
             }
         }
     }
-    const auto hits = Layout::hits(m_placements, normalized(point));
+    const auto hits = this->hits(point);
     const int index = hits.indexOf(m_selected);
     if (index >= 0 && m_clicked == m_selected && QLineF(m_lastClick, point).length() <= 4) {
         // Defer cycling until release: dragging still moves the selected lower box,
         // and a double click must reset exactly the target of its first click.
         m_next = hits[(index + 1) % hits.size()];
     } else if (m_edges.isNull() && index < 0) {
-        setSelected(hits.value(0));
+        selectTarget(hits.value(0));
     }
     m_start = normalized(point);
     m_gesture = Gesture::Press;
@@ -512,7 +666,7 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         m_press = event->position();
         return;
     }
-    if (m_gesture == Gesture::Idle || m_selected.isEmpty() || !m_client) {
+    if (m_gesture == Gesture::Idle || !m_placements.contains(m_selected) || !m_client) {
         return;
     }
     if (m_gesture == Gesture::Press) {
@@ -524,7 +678,7 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         m_gesture = Gesture::Drag;
     } else if (!m_client->layoutDragging()) {
         m_gesture = Gesture::Idle;
-        m_clicked.clear();
+        m_clicked = {};
         return;
     }
     const bool snap = !(event->modifiers() & Qt::AltModifier);
@@ -538,9 +692,9 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
                             - std::atan2(a.y(), a.x())), snap);
     } else if (!m_edges.isNull()) {
         p = Layout::resize(m_origin, m_edges, point - m_start,
-                            event->modifiers() & Qt::ShiftModifier, snap);
+                            event->modifiers() & Qt::ShiftModifier, snap, !selectedZone().isEmpty());
     } else {
-        p = Layout::move(m_origin, point - m_start, snap);
+        p = Layout::move(m_origin, point - m_start, snap, !selectedZone().isEmpty());
     }
     apply(p, false);
 }
@@ -554,10 +708,10 @@ void LayoutEditor::mouseReleaseEvent(QMouseEvent *event)
     const auto gesture = std::exchange(m_gesture, Gesture::Idle);
     if (gesture == Gesture::Drag && m_client) {
         m_client->endLayoutDrag();
-        m_clicked.clear();
+        m_clicked = {};
     } else if (gesture == Gesture::Press) {
         if (!m_next.isEmpty() && m_placements.contains(m_next)) {
-            setSelected(m_next);
+            selectTarget(m_next);
         }
         m_clicked = m_selected;
         m_lastClick = m_press;
@@ -573,10 +727,10 @@ void LayoutEditor::mouseDoubleClickEvent(QMouseEvent *event)
         return;
     }
     if (m_client && !m_clicked.isEmpty() && m_clicked == m_selected) {
-        m_client->resetPlacement(m_clicked);
+        resetSelection();
     }
     m_gesture = Gesture::Idle;
-    m_clicked.clear();
+    m_clicked = {};
 }
 
 void LayoutEditor::wheelEvent(QWheelEvent *event)
@@ -600,7 +754,7 @@ void LayoutEditor::mouseUngrabEvent()
 {
     // Qt also releases the grab after a completed click. Keep its cycle position.
     if (m_gesture != Gesture::Idle) {
-        m_clicked.clear();
+        m_clicked = {};
     }
     m_gesture = Gesture::Idle;
     if (m_client) {

@@ -38,17 +38,18 @@ public:
     // Reads every valid entry; returns false and sets error when it had to skip any.
     static bool zonesFromJson(const QJsonObject &json, QMap<QString, ZoneLayout> *out, QString *error);
     static QJsonObject json(const Placement &p);
+    static QJsonObject geometry(const QVariantMap &entry);
     static Placement zonePlacementFromWhole(const QJsonObject &device, const QJsonObject &zone,
                                             const Placement &whole);
-    static Placement constrained(Placement p, bool snap = false);
+    static Placement constrained(Placement p, bool snap = false, bool zone = false);
     static QPointF map(const Placement &p, const QPointF &local);
     static QPolygonF polygon(const Placement &p);
     static QPointF ledPoint(const QJsonObject &device, const QJsonObject &led, const Placement &p);
     static QStringList hits(const QMap<QString, Placement> &placements, const QPointF &point);
     static QString hit(const QMap<QString, Placement> &placements, const QPointF &point);
-    static Placement move(Placement p, QPointF delta, bool snap);
-    static Placement resize(Placement p, QPointF edges, QPointF delta, bool aspect, bool snap);
-    static Placement scale(Placement p, double factor);
+    static Placement move(Placement p, QPointF delta, bool snap, bool zone = false);
+    static Placement resize(Placement p, QPointF edges, QPointF delta, bool aspect, bool snap, bool zone = false);
+    static Placement scale(Placement p, double factor, bool zone = false);
     static Placement rotate(Placement p, double degrees, bool snap);
     Placement placement(const QString &id, const QJsonArray &devices) const;
     Placement zonePlacement(const QString &deviceId, const QString &zoneId,

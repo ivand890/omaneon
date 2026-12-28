@@ -732,12 +732,23 @@ void Daemon::registerMethods()
             sendCanvasTo(socket);
         }
     });
-    m_methods.insert("layout.get", [this](const QJsonObject &, Reply reply) {
+    m_methods.insert("layout.get", [this](const QJsonObject &params, Reply reply) {
+        if (params.contains("includeZones") && !params.value("includeZones").isBool()) {
+            reply({{}, "invalid_params", tr("Expected a boolean for includeZones.")});
+            return;
+        }
+        const auto zones = params.value("includeZones").toBool() ? m_layout.zonesToJson() : QJsonObject{};
         Layout effective = m_layout;
         const auto devices = m_devices->devices();
         for (const auto &value : devices) {
             const auto id = value.toObject().value("id").toString();
             effective.placements.insert(id, m_layout.placement(id, devices));
+        }
+        // A split device can be unplugged without ever having had a whole placement.
+        for (auto it = zones.begin(); it != zones.end(); ++it) {
+            if (!effective.placements.contains(it.key())) {
+                effective.placements.insert(it.key(), Placement{});
+            }
         }
         auto result = effective.toJson();
         for (auto it = result.begin(); it != result.end(); ++it) {
@@ -754,9 +765,103 @@ void Daemon::registerMethods()
             }
             entry.insert("name", name);
             entry.insert("connected", connected);
+            if (zones.contains(it.key())) {
+                entry.insert("zoneLayout", zones.value(it.key()));
+                if (!connected) {
+                    entry.insert("zoneNames", m_layoutSettings.state().value("zoneNames")
+                        .toObject().value(it.key()));
+                }
+            }
             it.value() = entry;
         }
         reply({result, {}, {}});
+    });
+    m_methods.insert("layout.restore", [this](const QJsonObject &params, Reply reply) {
+        const auto entries = params.value("devices").toObject();
+        if (entries.isEmpty()) {
+            reply({{}, "invalid_params", tr("Expected device layouts.")});
+            return;
+        }
+        auto names = m_layoutSettings.state().value("names").toObject();
+        auto zoneNames = m_layoutSettings.state().value("zoneNames").toObject();
+        auto candidate = m_layout;
+        const auto devices = m_devices->devices();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            const auto id = it.key();
+            const auto entry = it.value().toObject();
+            if (id.isEmpty() || entry.size() != 2 || !entry.contains("placement")
+                || !entry.contains("zones")) {
+                reply({{}, "invalid_params", tr("Expected device layouts.")});
+                return;
+            }
+            QJsonObject device;
+            for (const auto &value : devices) {
+                if (value.toObject().value("id") == id) {
+                    device = value.toObject();
+                    break;
+                }
+            }
+            if (device.isEmpty() && !m_layout.placements.contains(id) && !m_layout.zones.contains(id)
+                && !names.contains(id)) {
+                reply({{}, "device_not_found", tr("Unknown device.")});
+                return;
+            }
+            candidate.placements.remove(id);
+            candidate.zones.remove(id);
+            QString error;
+            if (!entry.value("placement").isNull()) {
+                Placement p;
+                if (!Layout::placementFromJson(entry.value("placement").toObject(), &p, &error)) {
+                    reply({{}, "invalid_params", error});
+                    return;
+                }
+                candidate.placements.insert(id, p);
+            }
+            if (!device.isEmpty()) {
+                names.insert(id, device.value("name"));
+            }
+            if (entry.value("zones").isNull()) {
+                continue;
+            }
+            const auto zones = entry.value("zones").toObject();
+            QMap<QString, ZoneLayout> parsed;
+            if (zones.size() != 2 || !Layout::zonesFromJson({{id, zones}}, &parsed, &error)) {
+                reply({{}, "invalid_params", tr("Invalid zone layout: %1").arg(id)});
+                return;
+            }
+            auto known = zoneNames.value(id).toObject();
+            if (!device.isEmpty()) {
+                known = {};
+                for (const auto &value : device.value("zones").toArray()) {
+                    const auto zone = value.toObject();
+                    known.insert(zone.value("id").toString(), zone.value("name"));
+                }
+            } else {
+                for (const auto &key : m_layout.zones.value(id).placements.keys()) {
+                    if (!known.contains(key)) {
+                        known.insert(key, key);
+                    }
+                }
+            }
+            if (known.isEmpty()) {
+                reply({{}, "invalid_params", tr("Device does not declare zones.")});
+                return;
+            }
+            for (const auto &key : parsed.value(id).placements.keys()) {
+                if (!known.contains(key)) {
+                    reply({{}, "invalid_params", tr("Unknown zone: %1").arg(key)});
+                    return;
+                }
+            }
+            zoneNames.insert(id, known);
+            if (parsed.value(id).split || !parsed.value(id).placements.isEmpty()) {
+                candidate.zones.insert(id, parsed.value(id));
+            }
+        }
+        m_layout = std::move(candidate);
+        saveLayout(names, zoneNames);
+        wake();
+        reply({});
     });
     m_methods.insert("layout.zones", [this](const QJsonObject &params, Reply reply) {
         const auto devices = m_devices->devices();

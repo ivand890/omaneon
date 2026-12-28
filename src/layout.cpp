@@ -222,16 +222,28 @@ QJsonObject Layout::json(const Placement &p)
     return layout.toJson().value("p").toObject();
 }
 
-Placement Layout::constrained(Placement p, bool snap)
+QJsonObject Layout::geometry(const QVariantMap &entry)
 {
-    p.width = qBound(0.02, p.width, 4.0);
-    p.height = qBound(0.02, p.height, 4.0);
+    auto object = QJsonObject::fromVariantMap(entry);
+    for (const auto key : {"automatic", "name", "connected", "zoneLayout", "zoneNames"}) {
+        object.remove(key);
+    }
+    return object;
+}
+
+Placement Layout::constrained(Placement p, bool snap, bool zone)
+{
+    const double minimum = zone ? MinZoneSize : MinDeviceSize;
+    p.width = qBound(minimum, p.width, MaxSize);
+    p.height = qBound(minimum, p.height, MaxSize);
     if (snap) {
         p.x = std::round(p.x * 40) / 40;
         p.y = std::round(p.y * 40) / 40;
     }
-    p.x = qBound(-p.width / 2, p.x, 1 - p.width / 2);
-    p.y = qBound(-p.height / 2, p.y, 1 - p.height / 2);
+    const double low = zone ? MinZoneCenter : 0;
+    const double high = zone ? MaxZoneCenter : 1;
+    p.x = qBound(low - p.width / 2, p.x, high - p.width / 2);
+    p.y = qBound(low - p.height / 2, p.y, high - p.height / 2);
     return rotate(p, 0, false);
 }
 
@@ -276,28 +288,43 @@ QString Layout::hit(const QMap<QString, Placement> &placements, const QPointF &p
     return hits(placements, point).value(0);
 }
 
-Placement Layout::move(Placement p, QPointF delta, bool snap)
+Placement Layout::move(Placement p, QPointF delta, bool snap, bool zone)
 {
+    const auto original = p;
     p.x += delta.x();
     p.y += delta.y();
-    return constrained(p, snap);
+    p = constrained(p, snap, zone);
+    if (zone && delta.x() == 0) {
+        p.x = original.x;
+    }
+    if (zone && delta.y() == 0) {
+        p.y = original.y;
+    }
+    return p;
 }
 
-Placement Layout::resize(Placement p, QPointF edges, QPointF delta, bool aspect, bool snap)
+Placement Layout::resize(Placement p, QPointF edges, QPointF delta, bool aspect, bool snap, bool zone)
 {
+    const double minimum = zone ? MinZoneSize : MinDeviceSize;
+    const double low = zone ? MinZoneCenter : 0;
+    const double high = zone ? MaxZoneCenter : 1;
     const Placement original = p;
     const double angle = qDegreesToRadians(p.rotation);
     const QPointF local(delta.x() * std::cos(angle) + delta.y() * std::sin(angle),
                         -delta.x() * std::sin(angle) + delta.y() * std::cos(angle));
-    double w = qBound(0.02, p.width + edges.x() * local.x(), 4.0);
-    double h = qBound(0.02, p.height + edges.y() * local.y(), 4.0);
+    double w = qBound(minimum, p.width + edges.x() * local.x(), MaxSize);
+    double h = qBound(minimum, p.height + edges.y() * local.y(), MaxSize);
     if (snap) {
-        w = qBound(0.02, std::round(w * 40) / 40, 4.0);
-        h = qBound(0.02, std::round(h * 40) / 40, 4.0);
+        if (edges.x() != 0) {
+            w = qBound(minimum, std::round(w * 40) / 40, MaxSize);
+        }
+        if (edges.y() != 0) {
+            h = qBound(minimum, std::round(h * 40) / 40, MaxSize);
+        }
     }
     if (aspect) {
         double factor = edges.x() != 0 ? w / p.width : h / p.height;
-        factor = qBound(qMax(0.02 / p.width, 0.02 / p.height), factor,
+        factor = qBound(qMax(minimum / p.width, minimum / p.height), factor,
                         qMin(4 / p.width, 4 / p.height));
         w = p.width * factor;
         h = p.height * factor;
@@ -313,27 +340,28 @@ Placement Layout::resize(Placement p, QPointF edges, QPointF delta, bool aspect,
     double fraction = 1;
     for (const auto &axis : {QPointF(before.x(), after.x()), QPointF(before.y(), after.y())}) {
         const double deltaCenter = axis.y() - axis.x();
-        if (axis.y() < 0 && deltaCenter < 0) {
-            fraction = qMin(fraction, -axis.x() / deltaCenter);
-        } else if (axis.y() > 1 && deltaCenter > 0) {
-            fraction = qMin(fraction, (1 - axis.x()) / deltaCenter);
+        if (axis.y() < low && deltaCenter < 0) {
+            fraction = qMin(fraction, (low - axis.x()) / deltaCenter);
+        } else if (axis.y() > high && deltaCenter > 0) {
+            fraction = qMin(fraction, (high - axis.x()) / deltaCenter);
         }
     }
     p.x = original.x + (p.x - original.x) * fraction;
     p.y = original.y + (p.y - original.y) * fraction;
     p.width = original.width + (p.width - original.width) * fraction;
     p.height = original.height + (p.height - original.height) * fraction;
-    return constrained(p);
+    return constrained(p, false, zone);
 }
 
-Placement Layout::scale(Placement p, double factor)
+Placement Layout::scale(Placement p, double factor, bool zone)
 {
+    const double minimum = zone ? MinZoneSize : MinDeviceSize;
     const auto center = map(p, {0.5, 0.5});
-    p.width = qBound(0.02, p.width * factor, 4.0);
-    p.height = qBound(0.02, p.height * factor, 4.0);
+    p.width = qBound(minimum, p.width * factor, MaxSize);
+    p.height = qBound(minimum, p.height * factor, MaxSize);
     p.x = center.x() - p.width / 2;
     p.y = center.y() - p.height / 2;
-    return constrained(p);
+    return constrained(p, false, zone);
 }
 
 Placement Layout::rotate(Placement p, double degrees, bool snap)

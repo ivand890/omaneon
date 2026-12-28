@@ -194,7 +194,7 @@ Button {
                 menu.action = ""
                 if (list.count)
                     list.currentIndex = Math.max(0, list.model.findIndex(p => p.name === name))
-                // The view keeps its old offset when the index is unchanged after a resize.
+                // The view keeps its old offset when the index is unchanged.
                 Qt.callLater(() => list.positionViewAtIndex(list.currentIndex, ListView.Contain))
                 menu.focusList()
             }
@@ -280,6 +280,8 @@ Button {
                     Accessible.name: qsTr("Profiles")
                     clip: true
                     highlightMoveDuration: 0
+                    // The popup settles its height only after opening in a resized window.
+                    onHeightChanged: positionViewAtIndex(currentIndex, ListView.Contain)
                     Keys.onReturnPressed: apply.click()
                     Keys.onEnterPressed: apply.click()
                     delegate: ItemDelegate {

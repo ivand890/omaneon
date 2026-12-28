@@ -542,7 +542,7 @@ ApplicationWindow {
                     }
                 }
 
-                // Devices list panel on the Lights page (takes remaining sidebar height; room for #65 zones)
+                // Devices and their split zones share the remaining sidebar height.
                 Rectangle {
                     id: lightsDevicesPanel
                     objectName: "lightsDevicesPanel"
@@ -573,7 +573,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                             }
                             Label {
-                                text: String(daemonClient.devices.length)
+                                text: String(editor.rows.filter(row => !row.zone).length)
                                 color: theme.secondaryText
                                 font.pixelSize: 11
                             }
@@ -592,7 +592,7 @@ ApplicationWindow {
                                 spacing: 2
 
                                 Label {
-                                    visible: daemonClient.devices.length === 0
+                                    visible: editor.rows.length === 0
                                     text: qsTr("No devices found")
                                     color: theme.secondaryText
                                     font.pixelSize: 12
@@ -601,14 +601,25 @@ ApplicationWindow {
                                 }
 
                                 Repeater {
-                                    model: daemonClient.devices.length
+                                    model: editor.rows.length
                                     Button {
                                         id: lightsDevItem
                                         required property int index
-                                        readonly property var modelData: daemonClient.devices[index]
+                                        readonly property var modelData: editor.rows[index] ?? ({})
+                                        readonly property bool isZone: !!modelData.zone
                                         readonly property bool selected: editor.selected === modelData.id
+                                            && editor.selectedZone === modelData.zone
+                                        readonly property string label: win.dynamicText(modelData.name)
                                         readonly property bool hasError: (modelData.error || "").length > 0
-                                        objectName: "lightsDevice-" + modelData.id
+                                        objectName: isZone ? "lightsZone-" + modelData.id + "-" + modelData.zone
+                                                           : "lightsDevice-" + modelData.id
+                                        enabled: !modelData.empty
+                                        onSelectedChanged: {
+                                            if (selected) Qt.callLater(lightsDevicesScroll.reveal, lightsDevItem)
+                                        }
+                                        onVisibleChanged: {
+                                            if (visible && selected) Qt.callLater(lightsDevicesScroll.reveal, lightsDevItem)
+                                        }
                                         flat: true
                                         topInset: 0
                                         bottomInset: 0
@@ -619,10 +630,11 @@ ApplicationWindow {
                                         leftPadding: 10
                                         rightPadding: 10
                                         Layout.fillWidth: true
+                                        Layout.leftMargin: isZone ? 18 : 0
                                         opacity: modelData.state === "absent" ? 0.6 : 1.0
-                                        Accessible.name: win.dynamicText(modelData.name)
+                                        Accessible.name: modelData.empty ? qsTr("%1 (empty)").arg(label) : label
                                         onClicked: {
-                                            editor.selected = modelData.id
+                                            editor.select(modelData.id, modelData.zone)
                                             if (win.compact)
                                                 win.compactTab = "inspector"
                                         }
@@ -640,7 +652,8 @@ ApplicationWindow {
                                                 Layout.fillWidth: true
                                                 spacing: 1
                                                 Label {
-                                                    text: win.dynamicText(lightsDevItem.modelData.name)
+                                                    text: lightsDevItem.label
+                                                    textFormat: Text.PlainText
                                                     color: lightsDevItem.selected ? theme.accentText : theme.foreground
                                                     font.bold: lightsDevItem.selected
                                                     font.pixelSize: 13
@@ -648,7 +661,10 @@ ApplicationWindow {
                                                     Layout.fillWidth: true
                                                 }
                                                 Label {
-                                                    text: lightsDevItem.hasError
+                                                    visible: !lightsDevItem.isZone
+                                                    textFormat: Text.PlainText
+                                                    text: !lightsDevItem.modelData.connected ? qsTr("Not connected")
+                                                        : lightsDevItem.hasError
                                                         ? qsTr("Device error: %1").arg(win.errorText(lightsDevItem.modelData.error))
                                                         : win.deviceStateText(lightsDevItem.modelData.state)
                                                     color: lightsDevItem.hasError ? theme.error : theme.secondaryText
@@ -657,12 +673,18 @@ ApplicationWindow {
                                                     Layout.fillWidth: true
                                                 }
                                             }
+                                            Label {
+                                                visible: !!lightsDevItem.modelData.empty
+                                                text: qsTr("Empty")
+                                                color: theme.secondaryText
+                                                font.pixelSize: 11
+                                            }
                                             Rectangle {
                                                 width: 6
                                                 height: 6
                                                 radius: 3
                                                 color: theme.accent
-                                                visible: win.hasOutputOverrides(lightsDevItem.modelData.id)
+                                                visible: !lightsDevItem.isZone && win.hasOutputOverrides(lightsDevItem.modelData.id)
                                                 Accessible.name: qsTr("Customized output")
                                             }
                                         }
@@ -789,6 +811,9 @@ ApplicationWindow {
                                     event.accepted = true
                                     switch (event.key) {
                                     case Qt.Key_F: editor.fit(); break
+                                    case Qt.Key_S:
+                                        if (!event.isAutoRepeat) editor.toggleSplit()
+                                        break
                                     case Qt.Key_Space: editor.spaceHeld = true; break
                                     case Qt.Key_Tab: editor.cycle(shift ? -1 : 1); break
                                     case Qt.Key_Backtab: editor.cycle(-1); break
@@ -808,10 +833,7 @@ ApplicationWindow {
                                         editor.manipulate("resize", shift ? step : -step, 0, !alt); break
                                     case Qt.Key_H:
                                         editor.manipulate("resize", 0, shift ? step : -step, !alt); break
-                                    case Qt.Key_0:
-                                        if (editor.selected.length > 0)
-                                            daemonClient.resetPlacement(editor.selected)
-                                        break
+                                    case Qt.Key_0: editor.resetSelection(); break
                                     default: event.accepted = false
                                     }
                                 }
@@ -940,7 +962,8 @@ ApplicationWindow {
                                 {id: "effects", name: "compactTabEffects", label: qsTr("Effects")},
                                 {id: "devices", name: "compactTabDevices", label: qsTr("Devices")},
                                 {id: "inspector", name: "compactTabInspector",
-                                 label: editor.selected.length > 0 ? qsTr("Selected device") : qsTr("Effect")}
+                                 label: editor.selectedZone.length > 0 ? qsTr("Selected zone")
+                                     : editor.selected.length > 0 ? qsTr("Selected device") : qsTr("Effect")}
                             ]
                             Button {
                                 required property var modelData
@@ -1114,12 +1137,13 @@ ApplicationWindow {
                         verticalAlignment: Text.AlignVCenter
                         wrapMode: Text.Wrap
                         color: theme.foreground
-                        text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices\n"
+                        text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices and zones\n"
                             + "Ctrl+Tab — Leave canvas for controls\n"
                             + "Wheel or Ctrl++ / Ctrl+- — Zoom view\n"
                             + "Ctrl+Arrows — Pan view; F — Fit all\n"
                             + "Middle drag or Space+drag — Pan view\n"
-                            + "Ctrl+wheel — Scale device\n"
+                            + "Ctrl+wheel — Scale device or zone\n"
+                            + "S — Split into zones or rejoin\n"
                             + "Arrows — Move (Shift: ×5, Alt: fine)\n"
                             + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
                             + "W / H — Shrink width / height (Shift: grow)\n"
@@ -1130,7 +1154,7 @@ ApplicationWindow {
                             + "J / K — Next / previous effect; Enter — Apply effect\n"
                             + "Ctrl+P — Open profiles\n"
                             + "? — Show shortcuts; Q — Quit")
-                        lineHeight: 1.25
+                        lineHeight: 1.15
                         font.pixelSize: 13
                     }
                 }

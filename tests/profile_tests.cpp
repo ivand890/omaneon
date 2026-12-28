@@ -486,7 +486,7 @@ private slots:
             QTRY_VERIFY(popup->property("opened").toBool() && list->hasActiveFocus());
             QTest::qWait(150);
             const double row = list->property("currentIndex").toInt() * 36 - list->property("contentY").toDouble();
-            QVERIFY(row >= 0 && row + 36 <= list->height());
+            QVERIFY2(row >= 0 && row + 36 <= list->height(), qPrintable(QString("%1 %2").arg(row).arg(list->height())));
             QVERIFY(window->grabWindow().save(prefix + "menu.png"));
             QVERIFY(list->property("contentHeight").toDouble() > list->height());
             auto *bottom = item("applyProfile");

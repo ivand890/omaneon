@@ -2218,6 +2218,375 @@ export function Shutdown() {}
                      .toObject()["virtual:0"].toObject()["split"], QJsonValue(false));
     }
 
+    void restoreLayouts()
+    {
+        QTemporaryDir runtime("/tmp/omz.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(2);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        const auto snapshot = [&] {
+            return call(socket, "layout.get", {{"includeZones", true}})["result"].toObject();
+        };
+        QTRY_COMPARE(call(socket, "layout.zones")["result"].toObject().size(), 2);
+        const auto initial = snapshot();
+        const QJsonObject whole{{"placement", Layout::json({.1, .2, .3, .4, 45})},
+                                {"zones", QJsonValue::Null}};
+        const auto zone = [](const QString &key, const QJsonObject &placement) {
+            return QJsonObject{{"placement", QJsonValue::Null}, {"zones", QJsonObject{
+                {"split", true}, {"placements", QJsonObject{{key, placement}}}}}};
+        };
+        const auto valid = zone("right", Layout::json({-2, 3, 1e-7, .001, 725}));
+        const auto restore = [&](const QJsonObject &entry, const QString &id = "virtual:1") {
+            return call(socket, "layout.restore", {{"devices", QJsonObject{
+                {"virtual:0", whole}, {id, entry}}}});
+        };
+        QVERIFY(call(socket, "layout.restore").contains("error"));
+        QVERIFY(call(socket, "layout.get", {{"includeZones", "yes"}}).contains("error"));
+        QCOMPARE(restore(valid, "virtual:9")["error"].toObject()["code"], "device_not_found");
+        for (const auto &bad : QList<QJsonObject>{
+                 {}, {{"placement", QJsonValue::Null}}, {{"zones", false}, {"placement", QJsonValue::Null}},
+                 {{"placement", Layout::json({0, 0, .01, .2, 0})}, {"zones", QJsonValue::Null}},
+                 {{"placement", QJsonValue::Null}, {"zones", QJsonObject{
+                    {"split", "yes"}, {"placements", QJsonObject{}}}}},
+                 zone("missing", Layout::json({})), zone("left", Layout::json({0, 0, 1e-8, .1, 0})),
+                 zone("left", Layout::json({4, 0, .1, .1, 0}))}) {
+            QCOMPARE(restore(bad)["error"].toObject()["code"], "invalid_params");
+            QCOMPARE(snapshot(), initial);
+        }
+        QVERIFY(restore(valid).contains("result"));
+        QCOMPARE(snapshot()["virtual:0"].toObject()["rotation"], 45);
+        const auto zones = call(socket, "layout.zones")["result"].toObject()["virtual:1"]
+            .toObject()["zones"].toArray();
+        QCOMPARE(zones.at(0).toObject()["automatic"], true);
+        QCOMPARE(zones.at(1).toObject()["rotation"], 5);
+        QVERIFY(!call(socket, "layout.get")["result"].toObject()["virtual:1"].toObject().contains("zoneLayout"));
+
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(40);
+        LayoutEditor editor;
+        QSignalSpy changes(&editor, &LayoutEditor::changed);
+        editor.setClient(&client);
+        QVERIFY(!changes.isEmpty());
+        editor.setSelected("virtual:1");
+        QTRY_VERIFY(editor.split() && client.devices().size() == 2);
+        editor.select("virtual:1", "left");
+        QVERIFY(editor.placement()["automatic"].toBool());
+        const auto partial = snapshot();
+        editor.manipulate("rotate", 15, 0);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(snapshot() != partial);
+        client.undoLayout();
+        QTRY_COMPARE(snapshot(), partial);
+        client.resetPlacement();
+        QTRY_COMPARE(snapshot(), initial);
+        client.undoLayout();
+        QTRY_COMPARE(snapshot(), partial);
+        client.redoLayout();
+        QTRY_COMPARE(snapshot(), initial);
+        client.undoLayout();
+        QTRY_COMPARE(snapshot(), partial);
+        // No whole placement exists for this unplugged controller.
+        enumerator.removeEndpoint("virtual:1");
+        QTRY_VERIFY(editor.absent() && editor.split());
+        QVERIFY(editor.selectedZone().isEmpty());
+        QCOMPARE(editor.selectedName(), QString("Omaneon Virtual Strip"));
+        const auto unplugged = snapshot();
+        QCOMPARE(unplugged["virtual:1"].toObject()["zoneNames"].toObject()["right"], "Right");
+        editor.toggleSplit();
+        QTRY_COMPARE(call(socket, "layout.zones")["result"].toObject()["virtual:1"].toObject()["split"], false);
+        client.undoLayout();
+        QTRY_COMPARE(snapshot(), unplugged);
+        // The zone with a saved placement stays on the canvas and can be edited.
+        for (const auto &value : editor.rows()) {
+            const auto row = value.toMap();
+            if (row["zone"] == "right") {
+                QCOMPARE(row["empty"], false);
+            }
+        }
+        editor.select("virtual:1", "right");
+        QCOMPARE(editor.selectedZone(), "right");
+        QCOMPARE(editor.selectedName(), "Omaneon Virtual Strip · Right");
+        editor.manipulate("rotate", 15, 0);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call(socket, "layout.zones")["result"].toObject()["virtual:1"].toObject()["zones"]
+            .toArray().last().toObject()["rotation"], 15);
+
+        const QJsonObject nothing{{"placement", QJsonValue::Null}, {"zones", QJsonObject{
+            {"split", false}, {"placements", QJsonObject{}}}}};
+        QVERIFY(call(socket, "layout.restore", {{"devices", QJsonObject{{"virtual:1", nothing}}}}).contains("result"));
+        QVERIFY(!daemon.m_layout.zones.contains("virtual:1"));
+
+        // A device plugged in later takes its place in the daemon's order at once.
+        DeviceEndpoint endpoint;
+        endpoint.bus = "virtual";
+        endpoint.path = "1";
+        enumerator.addEndpoint(endpoint);
+        QTRY_COMPARE(client.devices().size(), 2);
+        enumerator.removeEndpoint("virtual:0");
+        QTRY_COMPARE(client.devices().size(), 1);
+        bool ordered = true;
+        connect(&client, &DaemonClient::changed, &editor, [&] {
+            ordered &= client.devices().size() < 2 || client.devices().first().toMap()["id"] == "virtual:0";
+        });
+        endpoint.path = "0";
+        enumerator.addEndpoint(endpoint);
+        QTRY_COMPARE(client.devices().size(), 2);
+        QVERIFY(ordered);
+    }
+
+    void windowZones()
+    {
+        QTemporaryDir runtime("/tmp/omz.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QVERIFY(call(socket, "effect.set", {{"id", "gradient"}}).contains("result"));
+        QVERIFY(call(socket, "output.set", {{"gamma", 1}}).contains("result"));
+        const QString id = "virtual:0";
+        const auto snapshot = [&] {
+            return call(socket, "layout.get", {{"includeZones", true}})["result"].toObject();
+        };
+        const auto zones = [&] {
+            return call(socket, "layout.zones")["result"].toObject()[id].toObject();
+        };
+        Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        Translator translator(runtime.filePath("language"), runtime.path());
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(50);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        std::function<QQuickItem *(QQuickItem *, const QString &)> find =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = find(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        const auto item = [&](const QString &name) { return find(window->contentItem(), name); };
+        const auto click = [&](const QString &name) {
+            QTRY_VERIFY2(item(name) && item(name)->isVisible(), qPrintable(name));
+            auto *button = item(name);
+            QTest::qWait(50);
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              button->mapToScene(button->boundingRect().center()).toPoint());
+        };
+        const auto point = [&](double x, double y) {
+            return editor->mapToScene(QPointF(x * editor->width(), y * editor->height())).toPoint();
+        };
+        const auto key = [&](Qt::Key key, Qt::KeyboardModifiers mods = {}) {
+            editor->forceActiveFocus();
+            QTest::keyClick(window, key, mods);
+        };
+        const auto action = [&](const std::function<void()> &run) {
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            const auto before = snapshot();
+            const auto count = client.m_undo.size();
+            run();
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(client.m_undo.size(), count + 1);
+            const auto after = snapshot();
+            QVERIFY(before != after);
+            key(Qt::Key_Z, Qt::ControlModifier);
+            QTRY_COMPARE(snapshot(), before);
+            key(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+            QTRY_COMPARE(snapshot(), after);
+            QCOMPARE(client.m_undo.size(), count + 1);
+        };
+        QTRY_VERIFY(!client.previewImage().isNull() && client.devices().size() == 1);
+        click("lightsDevice-virtual:0");
+        QCOMPARE(editor->selected(), id);
+        QTRY_VERIFY(editor->canSplit());
+        action([&] { click("splitButton"); });
+        QVERIFY(editor->split());
+        QCOMPARE(zones()["split"], true);
+        QCOMPARE(editor->rows().size(), 3);
+        QVERIFY(item("inspectorDeviceBrightness")->isVisible());
+        QVERIFY(item("setupDeviceButton")->isVisible());
+        key(Qt::Key_Tab);
+        QCOMPARE(editor->selectedZone(), "left");
+        click("lightsZone-virtual:0-right");
+        QCOMPARE(editor->selectedZone(), "right");
+        QCOMPARE(item("inspectorTitle")->property("text").toString(), "Omaneon Virtual Strip · Right");
+        const auto right = zones()["zones"].toArray().at(1);
+        const auto start = point(.375, .5);
+        const auto end = point(.2, .25);
+        action([&] {
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+            QTest::mouseMove(window, point(.3, .35));
+            QTest::mouseMove(window, end);
+            QVERIFY(client.layoutDragging());
+            QTest::qWait(100);
+            QCOMPARE(zones()["zones"].toArray()[0].toObject()["x"], .25);
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, end);
+        });
+        QCOMPARE(editor->selectedZone(), "left");
+        QVERIFY(item("lightsZone-virtual:0-left")->property("selected").toBool());
+        const auto moved = zones()["zones"].toArray();
+        QCOMPARE(moved[1], right);
+        QCOMPARE(moved[0].toObject()["x"], .075);
+        QCOMPARE(moved[0].toObject()["y"], .15);
+        const auto device = QJsonObject::fromVariantMap(client.devices().first().toMap());
+        const auto image = client.previewImage();
+        const auto colors = Sampler::sampleZones(image, device, {{"left", {.075, .15, .25, .2, 0}}},
+                                                {.25, .4, .5, .2, 0});
+        QByteArray packet(1, char(0xa5));
+        for (const auto color : colors) {
+            packet += char(qRed(color));
+            packet += char(qGreen(color));
+            packet += char(qBlue(color));
+        }
+        QTRY_VERIFY(!enumerator.packets(id).isEmpty() && enumerator.packets(id).last().bytes == packet);
+        action([&] { key(Qt::Key_W, Qt::ShiftModifier); });
+        action([&] { key(Qt::Key_BracketRight); });
+        action([&] { key(Qt::Key_Plus); });
+        action([&] {
+            QWheelEvent event(end, window->mapToGlobal(end), {}, {0, 120}, Qt::NoButton,
+                              Qt::ControlModifier, Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(window, &event);
+            QVERIFY(event.isAccepted());
+        });
+        action([&] { key(Qt::Key_0); });
+        QCOMPARE(zones()["zones"].toArray()[1], right);
+        action([&] { key(Qt::Key_Down); });
+        action([&] { QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, start); });
+        QCOMPARE(zones()["zones"].toArray()[1], right);
+        action([&] { key(Qt::Key_Down); });
+        action([&] { key(Qt::Key_S); });
+        QVERIFY(!editor->split());
+        action([&] { key(Qt::Key_S); });
+        click("lightsDevice-virtual:0");
+        QVERIFY(editor->selectedZone().isEmpty());
+        action([&] { click("resetPlacementButton"); });
+        QVERIFY(!editor->split());
+        client.undoLayout();
+        QTRY_VERIFY(editor->split());
+        action([&] { click("resetAllPlacementButton"); });
+        client.undoLayout();
+        QTRY_VERIFY(editor->split());
+
+        // Save commits a live drag before the profile snapshot, even before mouse release.
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, point(.625, .5));
+        QTest::mouseMove(window, point(.7, .7));
+        QVERIFY(client.layoutDragging());
+        client.profile("save", "Zones");
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, point(.7, .7));
+        QTRY_VERIFY(!client.profileBusy());
+        QCOMPARE(zones()["zones"].toArray()[1].toObject()["x"], .575);
+        client.setPlacement(id, Layout::json({.6, .6, .25, .2, 15}).toVariantMap(), false, "right");
+        client.profile("update", "Zones");
+        QTRY_VERIFY(!client.profileBusy());
+        const auto saved = snapshot();
+        QCOMPARE(zones()["zones"].toArray()[1].toObject()["rotation"], 15);
+        key(Qt::Key_S);
+        client.profile("apply", "Zones");
+        QTRY_VERIFY(!client.profileBusy() && editor->split());
+        QCOMPARE(snapshot(), saved);
+        QVERIFY(!client.canUndoLayout() && !client.canRedoLayout());
+
+        const auto dir = QDir(QFINDTESTDATA("../build")).filePath("screenshots");
+        QVERIFY(QDir().mkpath(dir));
+        key(Qt::Key_Tab);
+        QTest::mouseMove(window, {1, 1});
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(dir + "/zones-both-1160x800.png"));
+
+        const auto overlap = Layout::json({.6, .6, .25, .2, 15});
+        QVERIFY(call(socket, "layout.set", {{"id", id}, {"zone", "left"}, {"placement", overlap}})
+                    .contains("result"));
+        QTRY_COMPARE(editor->placement()["x"].toDouble(), .6);
+        const auto center = point(.725, .7);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center);
+        QCOMPARE(editor->selectedZone(), "right");
+        const auto overlapping = snapshot();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseMove(window, point(.5, .5));
+        QVERIFY(client.layoutDragging());
+        key(Qt::Key_Tab);
+        QVERIFY(!client.layoutDragging());
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, point(.5, .5));
+        QCOMPARE(editor->selectedZone(), "left");
+        QCOMPARE(snapshot(), overlapping);
+
+        const auto tiny = Layout::json({-2, 3, 1e-7, .001, 15});
+        QVERIFY(call(socket, "layout.set", {{"id", id}, {"zone", "left"}, {"placement", tiny}})
+                    .contains("result"));
+        QTRY_COMPARE(editor->placement()["width"].toDouble(), 1e-7);
+        QCOMPARE(item("placement-width")->property("text").toDouble(), 1e-7);
+        action([&] {
+            item("placement-height")->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+            for (const auto digit : QByteArray("0.0002")) {
+                QTest::keyClick(window, digit);
+            }
+            QTest::keyClick(window, Qt::Key_Return);
+        });
+        QCOMPARE(editor->placement()["height"].toDouble(), .0002);
+        action([&] { key(Qt::Key_Right, Qt::AltModifier); });
+        QCOMPARE(editor->placement()["x"].toDouble(), -1.9975);
+        QCOMPARE(editor->placement()["width"].toDouble(), 1e-7);
+        QCOMPARE(editor->placement()["y"].toDouble(), 3.);
+        action([&] { key(Qt::Key_H, Qt::ShiftModifier); });
+        QCOMPARE(editor->placement()["width"].toDouble(), 1e-7);
+        const auto beforeEmpty = zones()["zones"].toArray()[0].toObject();
+        client.setParameter(id, "ledCount", 1);
+        QTRY_VERIFY(editor->selectedZone().isEmpty());
+        QTRY_VERIFY(!item("lightsZone-virtual:0-left")->isEnabled());
+        key(Qt::Key_Tab);
+        QCOMPARE(editor->selectedZone(), "right");
+        key(Qt::Key_Tab);
+        QCOMPARE(editor->selectedZone(), "right");
+        QCOMPARE(zones()["zones"].toArray()[0].toObject()["width"], beforeEmpty["width"]);
+        QTest::mouseMove(window, {1, 1});
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(dir + "/zones-1160x800.png"));
+        window->resize(640, 460);
+        QTest::qWait(150);
+        QCOMPARE(window->size(), QSize(640, 460));
+        click("compactTabInspector");
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(dir + "/zones-640x460-inspector.png"));
+        click("compactTabDevices");
+        QTest::qWait(150);
+        QVERIFY(window->grabWindow().save(dir + "/zones-640x460.png"));
+        click("lightsDevice-virtual:0");
+        click("splitButton");
+        QVERIFY(!editor->split());
+        key(Qt::Key_S);
+        key(Qt::Key_Tab);
+        QCOMPARE(editor->selectedZone(), "right");
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(call(socket, "layout.rejoin", {{"id", id}}).contains("result"));
+        QTRY_VERIFY(!editor->split() && editor->selectedZone().isEmpty());
+        QCOMPARE(warnings.size(), 0);
+    }
+
     void window()
     {
         QTemporaryDir runtime("/tmp/omp.XXXXXX");
@@ -4110,6 +4479,9 @@ export function Shutdown() {}
         QTRY_COMPARE(editor->selected(), QString("virtual:0"));
         QVERIFY(!inspectorEffect->isVisible() && inspectorDevice->isVisible());
         QCOMPARE(inspectorTitle->property("text").toString(), QString("Nollie 8 v2"));
+        // This fixture declares no zones.
+        QVERIFY(!editor->canSplit());
+        QVERIFY(!findItem(window->contentItem(), "splitButton")->isVisible());
         auto *inheritBtn = findItem(window->contentItem(), "deviceBrightnessInheritButton");
         auto *inheritedTag = findItem(window->contentItem(), "deviceBrightnessInherited");
         QVERIFY(inheritBtn && inheritedTag);

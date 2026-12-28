@@ -197,47 +197,63 @@ void DaemonClient::refresh()
         }
     });
     const auto revision = m_layoutRevision;
-    requestLighting("layout.get", {}, [this, revision](const QJsonObject &result, const QString &error) {
-        if (error.isEmpty() && revision == m_layoutRevision && !m_dragging
-            && m_layoutPending == 0 && m_layoutEdits.isEmpty()) {
-            m_layout = result.toVariantMap();
-            emit changed();
-        }
-    });
-    request("status", {}, [](const QJsonObject &, const QString &) {});
-    requestValue("devices.list", {}, [this](const QJsonValue &value, const QString &error) {
-        if (error.isEmpty() && value.isArray()) {
-            const auto previous = m_devices;
-            m_devices = value.toArray().toVariantList();
-            for (auto &entry : m_devices) {
-                auto device = entry.toMap();
-                QVariantList leds;
-                for (const auto &old : previous) {
-                    if (old.toMap().value("id") == device.value("id")) {
-                        leds = old.toMap().value("leds").toList();
-                        break;
-                    }
+    requestLighting("layout.get", {{"includeZones", true}},
+        [this, revision](const QJsonObject &result, const QString &error) {
+            if (error.isEmpty() && revision == m_layoutRevision && !m_dragging
+                && m_layoutPending == 0 && m_layoutEdits.isEmpty()) {
+                const auto layout = result.toVariantMap();
+                if (m_layout != layout) {
+                    m_layout = layout;
+                    emit changed();
                 }
-                device.insert("leds", leds);
-                entry = device;
             }
-            emit changed();
-            for (const auto &entry : value.toArray()) {
-                const auto id = entry.toObject().value("id").toString();
-                request("devices.get", {{"id", id}},
-                    [this, id](const QJsonObject &device, const QString &failure) {
-                        if (!failure.isEmpty()) {
+        });
+    request("status", {}, [](const QJsonObject &, const QString &) {});
+    const auto lighting = m_lightingRevision;
+    requestValue("devices.list", {}, [this, lighting](const QJsonValue &value, const QString &error) {
+        if (!error.isEmpty() || !value.isArray() || lighting != m_lightingRevision) {
+            return;
+        }
+        // Keep complete LED and zone metadata together until the new detail arrives.
+        QVariantList devices;
+        QStringList order;
+        for (const auto &summary : value.toArray()) {
+            order.append(summary.toObject().value("id").toString());
+        }
+        for (const auto &summary : value.toArray()) {
+            const auto id = summary.toObject().value("id").toString();
+            for (const auto &old : std::as_const(m_devices)) {
+                if (old.toMap().value("id") == id) {
+                    devices.append(old);
+                    break;
+                }
+            }
+            requestLighting("devices.get", {{"id", id}},
+                [this, id, order](const QJsonObject &device, const QString &failure) {
+                    if (!failure.isEmpty()) {
+                        return;
+                    }
+                    const auto detail = device.toVariantMap();
+                    for (auto &entry : m_devices) {
+                        if (entry.toMap().value("id") == id) {
+                            if (entry != detail) {
+                                entry = detail;
+                                emit changed();
+                            }
                             return;
                         }
-                        for (auto &entry : m_devices) {
-                            if (entry.toMap().value("id").toString() == id) {
-                                entry = device.toVariantMap();
-                                emit changed();
-                                break;
-                            }
-                        }
-                    });
-            }
+                    }
+                    const auto next = std::find_if(m_devices.cbegin(), m_devices.cend(),
+                        [&](const QVariant &entry) {
+                            return order.indexOf(entry.toMap().value("id").toString()) > order.indexOf(id);
+                        });
+                    m_devices.insert(next, detail);
+                    emit changed();
+                });
+        }
+        if (devices != m_devices) {
+            m_devices = devices;
+            emit changed();
         }
     });
     requestLighting("color.get", {}, [this](const QJsonObject &value, const QString &error) {
@@ -523,39 +539,55 @@ void DaemonClient::applyQueued()
     }
 }
 
-void DaemonClient::setPlacement(const QString &id, const QVariantMap &placement, bool commit)
+void DaemonClient::setPlacement(const QString &id, const QVariantMap &placement, bool commit,
+                                const QString &zone)
 {
-    Layout candidate;
+    Placement candidate;
     QString error;
-    auto object = QJsonObject::fromVariantMap(placement);
-    object.remove("automatic");
-    object.remove("name");
-    object.remove("connected");
-    if (!Layout::fromJson({{id, object}}, &candidate, &error)) {
+    if (id.isEmpty() || !Layout::placementFromJson(Layout::geometry(placement), &candidate,
+                                                   &error, !zone.isEmpty())) {
         m_error = error;
         emit changed();
         return;
     }
-    object = Layout::json(candidate.placements.value(id));
+    const auto object = Layout::json(candidate);
     const auto before = m_layout;
     auto local = m_layout.value(id).toMap();
-    const auto fields = object.toVariantMap();
-    for (auto it = fields.begin(); it != fields.end(); ++it) {
-        local.insert(it.key(), it.value());
+    QJsonObject params{{"id", id}, {"placement", object}};
+    if (zone.isEmpty()) {
+        local.insert(object.toVariantMap());
+        local.insert("automatic", false);
+    } else {
+        auto state = local.value("zoneLayout").toMap();
+        auto placements = state.value("placements").toMap();
+        placements.insert(zone, object.toVariantMap());
+        state.insert("placements", placements);
+        local.insert("zoneLayout", state);
+        params.insert("zone", zone);
     }
-    local.insert("automatic", false);
     m_layout.insert(id, local);
-    m_layoutEdits.insert(id, object);
-    if (!m_dragging && !m_replaying) {
+    m_layoutEdits.insert({id, zone}, params);
+    if (!m_dragging) {
         rememberLayout(before);
     }
     ++m_layoutRevision;
     emit changed();
-    if (commit) {
+    if (commit && !m_dragging) {
         sendPlacements();
     } else if (!m_dragging && !m_layoutTimer.isActive()) {
         m_layoutTimer.start();
     }
+}
+
+void DaemonClient::writeLayout(const QString &method, const QJsonObject &params)
+{
+    ++m_layoutRevision;
+    ++m_layoutPending;
+    requestLighting(method, params, [this](const QJsonObject &, const QString &error) {
+        --m_layoutPending;
+        m_error = error;
+        emit changed();
+    });
 }
 
 void DaemonClient::sendPlacements()
@@ -563,14 +595,8 @@ void DaemonClient::sendPlacements()
     m_layoutTimer.stop();
     const auto edits = m_layoutEdits;
     m_layoutEdits.clear();
-    for (auto it = edits.begin(); it != edits.end(); ++it) {
-        ++m_layoutPending;
-        requestLighting("layout.set", {{"id", it.key()}, {"placement", it.value()}},
-            [this](const QJsonObject &, const QString &error) {
-                --m_layoutPending;
-                m_error = error;
-                emit changed();
-            });
+    for (const auto &params : edits) {
+        writeLayout("layout.set", params);
     }
 }
 
@@ -633,15 +659,24 @@ void DaemonClient::rememberLayout(const QVariantMap &before)
 
 void DaemonClient::restoreLayout(const QVariantMap &state)
 {
-    m_replaying = true;
+    sendPlacements();
+    QJsonObject devices;
     for (auto it = state.begin(); it != state.end(); ++it) {
-        if (it.value().toMap().value("automatic").toBool()) {
-            resetPlacement(it.key());
-        } else {
-            setPlacement(it.key(), it.value().toMap());
+        auto entry = it.value().toMap();
+        const auto current = m_layout.value(it.key()).toMap();
+        for (const auto key : {"name", "connected", "zoneNames"}) {
+            if (current.contains(key)) {
+                entry.insert(key, current.value(key));
+            }
         }
+        m_layout.insert(it.key(), entry);
+        const QJsonValue whole = entry.value("automatic").toBool()
+            ? QJsonValue::Null : QJsonValue(Layout::geometry(entry));
+        devices.insert(it.key(), QJsonObject{{"placement", whole},
+            {"zones", QJsonValue::fromVariant(entry.value("zoneLayout"))}});
     }
-    m_replaying = false;
+    writeLayout("layout.restore", {{"devices", devices}});
+    emit changed();
 }
 
 void DaemonClient::undoLayout()
@@ -664,11 +699,65 @@ void DaemonClient::redoLayout()
     m_undo.append(edit);
 }
 
-void DaemonClient::resetPlacement(const QString &id)
+void DaemonClient::toggleSplit(const QString &id)
 {
-    if (m_dragging) {
-        cancelLayoutDrag();
+    changeZones(id, {});
+}
+
+void DaemonClient::changeZones(const QString &id, const QString &resetZone)
+{
+    cancelLayoutDrag();
+    sendPlacements();
+    const auto before = m_layout;
+    auto entry = m_layout.value(id).toMap();
+    const auto state = entry.value("zoneLayout").toMap();
+    auto placements = state.value("placements").toMap();
+    const bool reset = !resetZone.isEmpty();
+    const bool split = reset || !state.value("split").toBool();
+    if (split && entry.value("connected").toBool()) {
+        Placement whole;
+        if (!Layout::placementFromJson(Layout::geometry(entry), &whole, nullptr)) {
+            return;
+        }
+        for (const auto &value : std::as_const(m_devices)) {
+            if (value.toMap().value("id") != id) {
+                continue;
+            }
+            const auto device = QJsonObject::fromVariantMap(value.toMap());
+            for (const auto &item : device.value("zones").toArray()) {
+                const auto zone = item.toObject();
+                const auto key = zone.value("id").toString();
+                if (reset ? key == resetZone : !placements.contains(key)) {
+                    const auto seed = Layout::zonePlacementFromWhole(device, zone, whole);
+                    placements.insert(key, Layout::json(seed).toVariantMap());
+                }
+            }
+        }
+    } else if (reset) {
+        placements.insert(resetZone, Layout::json({}).toVariantMap());
     }
+    if (!split && placements.isEmpty()) {
+        entry.remove("zoneLayout");
+    } else {
+        entry.insert("zoneLayout", QVariantMap{{"split", split}, {"placements", placements}});
+    }
+    m_layout.insert(id, entry);
+    rememberLayout(before);
+    if (reset) {
+        writeLayout("layout.reset", {{"id", id}, {"zone", resetZone}});
+    } else {
+        writeLayout(split ? "layout.split" : "layout.rejoin", {{"id", id}});
+    }
+    emit changed();
+}
+
+void DaemonClient::resetPlacement(const QString &id, const QString &zone)
+{
+    if (!zone.isEmpty()) {
+        changeZones(id, zone);
+        return;
+    }
+    cancelLayoutDrag();
     sendPlacements();
     const auto before = m_layout;
     Layout automatic;
@@ -678,26 +767,27 @@ void DaemonClient::resetPlacement(const QString &id)
             continue;
         }
         auto entry = it.value().toMap();
-        const auto fields = Layout::json(entry.value("connected", true).toBool()
-            ? automatic.placement(it.key(), devices) : Placement{}).toVariantMap();
-        for (auto field = fields.begin(); field != fields.end(); ++field) {
-            entry.insert(field.key(), field.value());
+        if (entry.value("connected", true).toBool()) {
+            entry.insert(Layout::json(automatic.placement(it.key(), devices)).toVariantMap());
+            entry.insert("automatic", true);
+            entry.remove("zoneLayout");
+        } else {
+            const auto full = Layout::json({}).toVariantMap();
+            entry.insert(full);
+            if (entry.contains("zoneLayout")) {
+                auto state = entry.value("zoneLayout").toMap();
+                auto placements = state.value("placements").toMap();
+                for (auto &placement : placements) {
+                    placement = full;
+                }
+                state.insert("placements", placements);
+                entry.insert("zoneLayout", state);
+            }
         }
-        entry.insert("automatic", entry.value("connected", true).toBool());
         it.value() = entry;
     }
-    if (!m_replaying) {
-        rememberLayout(before);
-    }
-    ++m_layoutRevision;
-    ++m_layoutPending;
-    requestLighting("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}},
-        [this](const QJsonObject &, const QString &error) {
-            --m_layoutPending;
-            m_error = error;
-            refresh();
-            emit changed();
-        });
+    rememberLayout(before);
+    writeLayout("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}});
     emit changed();
 }
 

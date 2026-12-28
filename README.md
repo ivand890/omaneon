@@ -97,10 +97,12 @@ service with `systemctl --user restart omaneon`.
 Device IDs accept unique prefixes. For example, `omaneon effect rainbow speed=2`
 selects Rainbow wave, and `omaneon color '#ff8800'` selects solid orange.
 Multi-zone devices such as the Nollie 8 v2 (`ch1`–`ch8`) and the MSI Mystic
-Light board can be split from the CLI with `omaneon layout split <id>`, listed with
-`omaneon layout zones <id>`, placed individually with
+Light board can be split into channels on the **Lights** page. Each channel
+keeps its placement when you rejoin the device, change LED counts or unplug it.
+From the CLI, split with `omaneon layout split <id>`, list zones with
+`omaneon layout zones <id>`, place one with
 `omaneon layout <id> --zone ch1 x=0 y=0 width=0.5 height=0.1 rotation=0`, and
-rejoined with `omaneon layout rejoin <id>`.
+rejoin with `omaneon layout rejoin <id>`.
 Daemon commands normally exit 0 on success, 3 when unavailable, 1 on request
 failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 
@@ -121,8 +123,15 @@ sidebar and a contextual inspector (effect parameters and global brightness when
 nothing is selected; placement, device brightness and a **Set up device** jump
 when a device is selected). Select a device on the canvas or in the list, drag or
 resize it, or edit its placement numerically. Hover for the full device name.
-Click the same spot again to select a device underneath. Double-click to reset
-the device chosen by the first click. Zoom and pan affect only the window.
+For a controller with zones, choose **Split into zones** in the inspector or
+press `S` on the canvas. Select a zone under the device name or drag its box
+to the fan or strip's position. Empty zones appear only in the list. Select
+the parent device for brightness and setup or choose **Rejoin** to return to
+its whole placement. **Reset device** also clears saved zone placements on a
+connected controller. Undo restores them together.
+
+Click the same spot again to select an item underneath. Double-click to reset
+only the device or zone chosen by the first click. Zoom and pan affect only the window.
 Use **Fit** to see the entire canvas and any overhanging devices. Press `?` for shortcuts.
 
 Open **Profiles** in the header to save the current setup, rename, duplicate
@@ -132,18 +141,19 @@ the active profile. Applying any profile discards those changes.
 
 | Shortcut | Action |
 |---|---|
-| Tab / Shift+Tab | Canvas: cycle devices |
+| Tab / Shift+Tab | Canvas: cycle devices and zones |
+| S | Split into zones or rejoin |
 | Ctrl+Tab | Leave canvas for controls |
 | Wheel or Ctrl++ / Ctrl+- | Zoom around the pointer (canvas center when outside) |
 | Ctrl+Arrows | Pan view |
 | F | Fit all |
 | Middle drag or Space+drag | Pan view |
-| Ctrl+wheel | Scale device |
+| Ctrl+wheel | Scale device or zone |
 | Arrows | Move (Shift: ×5, Alt: fine) |
 | + / - | Scale |
 | [ / ] | Rotate (Alt: 1°) |
 | W / H | Shrink width / height (Shift: grow) |
-| 0 | Reset |
+| 0 | Reset the selected device or zone |
 | Escape | Deselect |
 | Ctrl+Z | Undo |
 | Ctrl+Shift+Z | Redo |

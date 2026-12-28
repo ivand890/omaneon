@@ -182,10 +182,17 @@ automatic placement if none was stored).
 
 The window paints the preview, outlines, labels, handles and LED dots in one
 LayoutEditor QQuickPaintedItem. QML owns shortcuts and numeric controls; C++
-owns geometry and edits. Drag edits update locally immediately, coalesce every
-60 ms, and flush on release. Layout polls carry a revision and are ignored
+owns geometry and edits. Canvas targets pair a device ID with an optional zone ID.
+A split device contributes only its non-empty zones to paint, hit testing and Tab
+order. The editor caches LED centers from full device details and the layout,
+using the sampler's whole-grid path for an unchanged zone. Drag edits update
+locally and coalesce until release. Losing the grab or changing selection
+discards the pending drag. Layout polls carry a revision and are ignored
 during a drag, while edits are queued/in flight, or after a newer local edit.
-The next successful poll reflects changes from other clients.
+The next successful poll reflects changes from other clients. Each undo step
+keeps the before and after entries for changed devices, including hidden zone
+placements on rejoined controllers. Restoring the stored values together keeps
+automatic placements automatic across reset, undo and redo.
 
 ## Window
 
@@ -203,7 +210,11 @@ bar with contextual hint, render timing and `Reset all`; and the right contextua
 inspector shows the active effect's description, parameters and global brightness
 when nothing is selected, or the selected device's full name, state, placement
 fields, `Reset placement`, per-device brightness (with inheritance status) and
-`Set up device →` jump when a device is selected. Clicking empty canvas or
+`Set up device →` jump when a device is selected. Zoned devices offer
+`Split into zones` or `Rejoin` (canvas shortcut `S`). Split devices show indented
+zone rows, with empty zones marked in text. The parent row keeps device
+settings available. Zone selection edits only that placement and keeps
+brightness and setup tied to the parent. Clicking empty canvas or
 pressing `Escape` deselects. In compact layouts (640 × 460), the canvas stays on
 top while `Effects`, `Devices` and the inspector become tabs below, reusing the
 same `LayoutEditor` instance; unselected canvas labels are hidden and small boxes
@@ -478,7 +489,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}`. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout` (and `zoneNames` for disconnected devices) where present |
+| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. Returns `{}` |
 | `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, size, ledCount, x, y, width, height, rotation, automatic}]}` |
 | `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement) and returns its zone entry |
 | `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
@@ -568,8 +580,11 @@ to [0, 360). Invalid edits or unknown zones return `invalid_params`; unknown
 device IDs return `device_not_found`. `layout.split` returns `invalid_params`
 when a device declares no zones. Reset also accepts an absent device or zone
 and resets its stored geometry to the full canvas so it stays arrangeable.
-Set, split, rejoin and reset change the layout used by the very next rendered
-frame.
+Restore validates every entry before changing any device, using the same
+placement limits and known IDs. The daemon supplies names, retaining remembered
+names for disconnected controllers. Omitting a zone from the stored placements
+leaves it automatic. Set, split, rejoin, reset and restore change the layout
+used by the very next rendered frame.
 
 The `omaneon layout` CLI exposes zone operations alongside whole-device
 placement, all supporting `--json`:

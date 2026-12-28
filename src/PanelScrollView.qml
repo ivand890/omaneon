@@ -28,27 +28,24 @@ ScrollView {
         return false
     }
 
+    function reveal(item) {
+        const flick = view.contentItem
+        if (!view.visible || !item || !flick || !flick.contentItem || !item.visible)
+            return
+        if (!view.isDescendant(item, flick.contentItem) || flick.contentHeight <= flick.height)
+            return
+        const point = item.mapToItem(flick.contentItem, 0, 0)
+        if (point.y < flick.contentY)
+            flick.contentY = Math.max(0, point.y)
+        else if (point.y + item.height > flick.contentY + flick.height)
+            flick.contentY = Math.min(flick.contentHeight - flick.height,
+                                      point.y + item.height - flick.height)
+    }
+
     Connections {
         target: view.Window.window
         function onActiveFocusItemChanged() {
-            Qt.callLater(() => {
-                if (!view.visible || !view.Window.window)
-                    return
-                const item = view.Window.window.activeFocusItem
-                const flick = view.contentItem
-                if (!item || !flick || !flick.contentItem || !item.visible)
-                    return
-                if (!view.isDescendant(item, flick.contentItem))
-                    return
-                if (flick.contentHeight <= flick.height)
-                    return
-                const point = item.mapToItem(flick.contentItem, 0, 0)
-                if (point.y < flick.contentY)
-                    flick.contentY = Math.max(0, point.y)
-                else if (point.y + item.height > flick.contentY + flick.height)
-                    flick.contentY = Math.min(flick.contentHeight - flick.height,
-                                              point.y + item.height - flick.height)
-            })
+            Qt.callLater(() => view.reveal(view.Window.window?.activeFocusItem))
         }
     }
 }

@@ -46,11 +46,10 @@ Rectangle {
     readonly property string selectedName: {
         if (!hasSelection)
             return activeEffect ? dynamicText(activeEffect.name) : dynamicText(daemonClient.effect.id ?? "")
-        if (selectedDevice)
-            return dynamicText(selectedDevice.name)
-        const entry = editor ? editor.placement : ({})
-        return dynamicText(entry.name || selectedDeviceId)
+        return editor ? editor.selectedName : selectedDeviceId
     }
+    readonly property bool zoneSelected: !!editor && editor.selectedZone.length > 0
+    readonly property bool showPlacement: hasSelection && (zoneSelected || !editor.split)
     readonly property bool selectedHasError: hasSelection && selectedDevice !== null
         && (selectedDevice.error || "").length > 0
     readonly property string subtitleText: {
@@ -90,6 +89,7 @@ Rectangle {
                 Label {
                     objectName: "inspectorTitle"
                     text: root.selectedName
+                    textFormat: Text.PlainText
                     color: theme.foreground
                     font.pixelSize: root.compact ? 14 : 16
                     font.bold: true
@@ -100,6 +100,7 @@ Rectangle {
                     objectName: "inspectorSubtitle"
                     visible: text.length > 0
                     text: root.subtitleText
+                    textFormat: Text.PlainText
                     color: root.selectedHasError ? theme.error : theme.secondaryText
                     font.pixelSize: 12
                     wrapMode: Text.Wrap
@@ -195,7 +196,44 @@ Rectangle {
                     Layout.fillWidth: true
                     spacing: 12
 
+                    component PlacementButton: Button {
+                        Accessible.name: text
+                        flat: true
+                        topInset: 0
+                        bottomInset: 0
+                        leftInset: 0
+                        rightInset: 0
+                        topPadding: 6
+                        bottomPadding: 6
+                        leftPadding: 12
+                        rightPadding: 12
+                        background: Rectangle {
+                            radius: Math.max(4, theme.radius)
+                            color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
+                            border.width: parent.visualFocus ? 2 : 1
+                            border.color: parent.visualFocus ? theme.accent : theme.border
+                        }
+                        contentItem: Label {
+                            text: parent.text
+                            color: theme.foreground
+                            font.pixelSize: 13
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+
+                    PlacementButton {
+                        objectName: "splitButton"
+                        visible: root.hasSelection && root.editor.canSplit
+                        text: root.editor && root.editor.split ? qsTr("Rejoin") : qsTr("Split into zones")
+                        onClicked: {
+                            root.editor.toggleSplit()
+                            root.editor.forceActiveFocus()
+                        }
+                    }
+
                     Label {
+                        visible: root.showPlacement
                         text: qsTr("Placement")
                         color: theme.secondaryText
                         font.pixelSize: 11
@@ -205,12 +243,13 @@ Rectangle {
                     }
 
                     GridLayout {
+                        visible: root.showPlacement
                         columns: 2
                         columnSpacing: 10
                         rowSpacing: 8
                         Layout.fillWidth: true
                         Repeater {
-                            model: !root.hasSelection ? [] : [
+                            model: !root.showPlacement ? [] : [
                                 {field: "x", label: qsTr("X")},
                                 {field: "y", label: qsTr("Y")},
                                 {field: "width", label: qsTr("Width")},
@@ -228,11 +267,17 @@ Rectangle {
                                     Layout.fillWidth: true
                                 }
                                 ModelTextField {
+                                    id: field
                                     Layout.fillWidth: true
                                     implicitHeight: 36
                                     enabled: root.hasSelection
                                     objectName: "placement-" + modelData.field
-                                    modelText: Number((root.editor ? root.editor.placement[modelData.field] : 0) ?? 0).toFixed(4)
+                                    readonly property real number: root.editor?.placement[modelData.field] ?? 0
+                                    modelText: root.zoneSelected ? String(number) : number.toFixed(4)
+                                    Connections {
+                                        target: root.editor
+                                        function onSelectedChanged() { field.synchronize() }
+                                    }
                                     validator: DoubleValidator { locale: "C" }
                                     onCommitted: value => {
                                         if (root.editor)
@@ -244,34 +289,12 @@ Rectangle {
                         }
                     }
 
-                    Button {
+                    PlacementButton {
                         objectName: "resetPlacementButton"
-                        flat: true
-                        topInset: 0
-                        bottomInset: 0
-                        leftInset: 0
-                        rightInset: 0
-                        topPadding: 6
-                        bottomPadding: 6
-                        leftPadding: 12
-                        rightPadding: 12
-                        text: qsTr("Reset placement")
+                        text: root.zoneSelected ? qsTr("Reset zone")
+                            : root.editor && root.editor.split ? qsTr("Reset device") : qsTr("Reset placement")
                         enabled: root.hasSelection
-                        Accessible.name: qsTr("Reset placement")
-                        onClicked: daemonClient.resetPlacement(root.selectedDeviceId)
-                        background: Rectangle {
-                            radius: Math.max(4, theme.radius)
-                            color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
-                            border.width: parent.visualFocus ? 2 : 1
-                            border.color: parent.visualFocus ? theme.accent : theme.border
-                        }
-                        contentItem: Label {
-                            text: parent.text
-                            color: theme.foreground
-                            font.pixelSize: 13
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
+                        onClicked: root.editor.resetSelection()
                     }
 
                     Rectangle {

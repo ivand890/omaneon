@@ -53,8 +53,10 @@ public:
     QImage previewImage() const { return m_previewImage; }
     bool previewEnabled() const { return m_previewEnabled; }
     void setPreviewEnabled(bool enabled);
-    Q_INVOKABLE void setPlacement(const QString &id, const QVariantMap &placement, bool commit = true);
-    Q_INVOKABLE void resetPlacement(const QString &id = {});
+    Q_INVOKABLE void setPlacement(const QString &id, const QVariantMap &placement, bool commit = true,
+                                  const QString &zone = {});
+    Q_INVOKABLE void resetPlacement(const QString &id = {}, const QString &zone = {});
+    void toggleSplit(const QString &id);
     Q_INVOKABLE void undoLayout();
     Q_INVOKABLE void redoLayout();
     bool canUndoLayout() const { return !m_undo.isEmpty(); }
@@ -102,7 +104,8 @@ private:
     void rememberLayout(const QVariantMap &before);
     void restoreLayout(const QVariantMap &state);
     QList<LayoutEdit> m_undo, m_redo;
-    bool m_replaying = false;
+    void writeLayout(const QString &method, const QJsonObject &params);
+    void changeZones(const QString &id, const QString &resetZone);
     QString m_startError;
     QProcess m_startProcess;
     QString m_startBinary = "systemctl";
@@ -110,7 +113,7 @@ private:
     QTimer m_outputTimer;
     QMap<QString, QJsonObject> m_outputEdits;
     QTimer m_layoutTimer;
-    QMap<QString, QJsonObject> m_layoutEdits;
+    QMap<QPair<QString, QString>, QJsonObject> m_layoutEdits;
     quint64 m_layoutRevision = 0;
     int m_layoutPending = 0;
     bool m_dragging = false;

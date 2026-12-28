@@ -79,6 +79,9 @@ void I18nTests::bundledCatalog()
         QString error;
         QVERIFY2(PluginHost::probe(plugins.filePath(name), &metadata, &error), qPrintable(error));
         sources.insert(metadata.name);
+        for (const auto &zone : metadata.zones) {
+            sources.insert(zone.name);
+        }
         for (const auto &led : metadata.ledNames) {
             sources.insert(led);
         }

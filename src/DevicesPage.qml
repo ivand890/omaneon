@@ -194,6 +194,7 @@ RowLayout {
                                     spacing: 1
                                     Label {
                                         text: root.dynamicText(devRow.modelData.name)
+                                        textFormat: Text.PlainText
                                         color: devRow.current ? theme.accentText : theme.foreground
                                         font.bold: devRow.current
                                         font.pixelSize: 13
@@ -399,6 +400,7 @@ RowLayout {
                         Label {
                             objectName: root.selectedDevice ? ("deviceName-" + root.selectedDevice.id) : "deviceName-none"
                             text: root.selectedDevice ? root.dynamicText(root.selectedDevice.name) : ""
+                            textFormat: Text.PlainText
                             color: theme.foreground
                             font.pixelSize: root.compact ? 16 : 19
                             font.bold: true
