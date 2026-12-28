@@ -628,10 +628,11 @@ private slots:
             QVERIFY(line.contains("SUBSYSTEM==\"hidraw\""));
             QVERIFY(line.contains("TAG+=\"uaccess\""));
             const auto id = match.captured(1) + ':' + match.captured(2);
-            if (id == "258a:010c") {
-                // The shared USB ID must never grant access to the boot keyboard interface.
+            if (id == "046d:c08b" || id == "258a:010c") {
+                // Shared USB IDs must never grant access to the pointer or boot keyboard interface.
                 QVERIFY(line.contains("IMPORT{builtin}=\"usb_id\""));
                 QVERIFY(line.contains("ENV{ID_USB_INTERFACE_NUM}==\"01\""));
+                QVERIFY(!line.contains("ENV{ID_USB_INTERFACE_NUM}==\"00\""));
             }
             QVERIFY(!rules.contains(id));
             rules.insert(id);

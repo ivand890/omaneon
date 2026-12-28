@@ -26,6 +26,12 @@ The notes reproduce no header code.
 OpenRGB (GPL-2.0-or-later): also the source for the
 [Aula F75 protocol notes](docs/protocols/aula-f75-sinowealth-010c.md); no code used.
 
+Logitech G502 HERO: the
+[HID++ 2.0 protocol notes](docs/protocols/logitech-g502-hero-hidpp20.md) were
+written from Logitech's public HID++ 2.0 feature documents, libratbag (MIT),
+Solaar (GPL-2.0) and OpenRGB (GPL-2.0-or-later). libratbag was used as a
+reference only; no code was ported from any of them.
+
 OpenRGB (GPL-2.0-or-later), HeadsetControl (GPL-3.0), libratbag (MIT) and the
 public USB captures attached to
 [OpenRGB issue #1235](https://gitlab.com/CalcProgrammer1/OpenRGB/-/issues/1235)

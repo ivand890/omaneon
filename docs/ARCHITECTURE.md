@@ -229,7 +229,8 @@ Both roots are injectable for tests. The endpoint list and node map are protecte
 by a mutex because open runs on a device worker.
 
 Only a plugin matching bus and VID/PID, and accepting Validate, can cause an open.
-The bundled HID plugins claim Nollie 8 v2 and the verified MSI MS-7D30 board;
+The bundled HID plugins claim Nollie 8 v2, the verified MSI MS-7D30 board and
+the Logitech G502 HERO (interface 1, identified over HID++ before any lighting write);
 other HID devices are never opened without a matching plugin.
 HidrawTransport owns a nonblocking, close-on-exec descriptor. Reads use poll with
 up to a 1000 ms timeout; writes use a 250 ms deadline and reject short reports.
