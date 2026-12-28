@@ -635,6 +635,46 @@ Item {
         }
     }
 
+    void automaticWidthFollowsColumns()
+    {
+        const auto device = [](const QString &id, int columns, int rows) {
+            QJsonArray leds;
+            for (int y = 0; y < rows; ++y) {
+                for (int x = 0; x < columns; ++x) {
+                    leds.append(QJsonObject{{"x", x}, {"y", y}});
+                }
+            }
+            return QJsonObject{{"id", id}, {"size", QJsonArray{columns, rows}}, {"leds", leds}};
+        };
+        const QJsonArray devices{device("a", 1, 2), device("b", 2, 1), device("c", 8, 8), device("d", 40, 5)};
+        const Layout automatic;
+        const QList<double> widths{0.125, 0.25, 1, 1};
+        for (int i = 0; i < devices.size(); ++i) {
+            const auto p = automatic.placement(devices[i].toObject()["id"].toString(), devices);
+            QCOMPARE(p.width, widths[i]);
+            QCOMPARE(p.x, (1 - widths[i]) / 2);
+            QCOMPARE(p.y, i / 4.0);
+            QCOMPARE(p.height, 0.25);
+        }
+
+        // A one-column device over a full hue sweep keeps a saturated color instead of an average.
+        QImage hues(320, 200, QImage::Format_RGB32);
+        for (int x = 0; x < hues.width(); ++x) {
+            for (int y = 0; y < hues.height(); ++y) {
+                hues.setPixelColor(x, y, QColor::fromHsvF(float(x) / hues.width(), 1, 1));
+            }
+        }
+        const auto headset = devices[0].toObject();
+        for (const auto color : Sampler::sample(hues, headset, automatic.placement("a", devices))) {
+            QVERIFY(QColor(color).hsvSaturationF() > 0.7);
+        }
+
+        // Positions the user stored are never touched.
+        Layout stored;
+        stored.placements.insert("a", {0, 0, 1, 0.25, 0});
+        QCOMPARE(stored.placement("a", devices).width, 1.0);
+    }
+
     void sampling_data()
     {
         QTest::addColumn<int>("w");
@@ -778,7 +818,8 @@ Item {
         }
         QJsonObject device{{"size", QJsonArray{4, 1}}, {"leds", leds}};
         QByteArray expected(1, char(0xa5));
-        for (auto rgb : Sampler::sample(renderer.render(0), device, {})) {
+        // The automatic placement of a single four-column device.
+        for (auto rgb : Sampler::sample(renderer.render(0), device, {0.25, 0, 0.5, 1, 0})) {
             expected.append(char(qRed(rgb)));
             expected.append(char(qGreen(rgb)));
             expected.append(char(qBlue(rgb)));

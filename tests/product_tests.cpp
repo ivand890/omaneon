@@ -718,7 +718,7 @@ private slots:
             QCOMPARE(image.pixelColor(120, 100).name(), QString("#123456"));
             QCOMPARE(canvas.value("format").toString(), QString("png"));
             const auto layout = call(socket, "layout.get").value("result").toObject();
-            QCOMPARE(layout.value("virtual:0").toObject().value("width"), QJsonValue(1));
+            QCOMPARE(layout.value("virtual:0").toObject().value("width"), QJsonValue(0.5));
             state = call(socket, "effect.set", {{"id", "rainbow"}}).value("result").toObject();
             QCOMPARE(parameter(state, "speed"), QJsonValue(3));
             QCOMPARE(parameter(state, "brightness"), QJsonValue(0.5));
@@ -1351,15 +1351,15 @@ private slots:
         QVERIFY(image.save(QFINDTESTDATA("../build/tests") + "/window.png"));
         editor->forceActiveFocus();
         QTest::keyClick(window, Qt::Key_Right);
-        QTRY_COMPARE(editor->placement().value("x").toDouble(), 0.025);
+        QTRY_COMPARE(editor->placement().value("x").toDouble(), 0.275);
         QTest::keyClick(window, Qt::Key_BracketRight);
         QTRY_COMPARE(editor->placement().value("rotation").toDouble(), 15.0);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(editor->placement().value("rotation").toDouble(), 0.0);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
-        QCOMPARE(editor->placement().value("x").toDouble(), 0.0);
+        QCOMPARE(editor->placement().value("x").toDouble(), 0.25);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
-        QCOMPARE(editor->placement().value("x").toDouble(), 0.025);
+        QCOMPARE(editor->placement().value("x").toDouble(), 0.275);
         QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
         QCOMPARE(editor->placement().value("rotation").toDouble(), 15.0);
         QTest::keyClick(window, Qt::Key_0);

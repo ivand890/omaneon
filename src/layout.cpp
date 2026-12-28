@@ -3,6 +3,12 @@
 #include <cmath>
 #include <QtMath>
 
+namespace {
+// Each LED shows the average of its grid cell. A cell much wider than this mixes most
+// of an effect's colors into one washed-out tone.
+constexpr double MaxAutomaticCellWidth = 0.125;
+}
+
 QJsonObject Layout::toJson() const
 {
     QJsonObject json;
@@ -46,13 +52,19 @@ Placement Layout::placement(const QString &id, const QJsonArray &devices) const
         return placements.value(id);
     }
     QStringList ids;
-    for (const auto &device : devices) {
-        ids.append(device.toObject().value("id").toString());
+    double width = 1;
+    for (const auto &value : devices) {
+        const auto device = value.toObject();
+        ids.append(device.value("id").toString());
+        const double columns = device.value("size").toArray().at(0).toDouble();
+        if (ids.last() == id && columns > 0) {
+            width = qMin(1.0, columns * MaxAutomaticCellWidth);
+        }
     }
     ids.removeDuplicates();
     ids.sort();
     const int count = qMax(1, ids.size());
-    return {0, double(qMax(0, ids.indexOf(id))) / count, 1, 1.0 / count, 0};
+    return {(1 - width) / 2, double(qMax(0, ids.indexOf(id))) / count, width, 1.0 / count, 0};
 }
 
 
