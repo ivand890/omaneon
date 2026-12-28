@@ -6,6 +6,7 @@
 #include "effectrenderer.h"
 #include "layout.h"
 #include "settings.h"
+#include "profiles.h"
 #include "outputcorrection.h"
 #include "theme.h"
 #include "framerate.h"
@@ -91,6 +92,14 @@ private:
     // Keep a denial after suspend tears down the source, until a new selection.
     bool m_screenDenied = false;
     void wake();
+    QJsonObject currentState(const QString &active) const;
+    QJsonObject currentLayout() const;
+    QJsonObject layoutState(const QJsonObject &names, const QJsonObject &zoneNames) const;
+    QJsonObject profileStatus() const;
+    QJsonObject snapshot(const QString &name) const;
+    Result profileCommand(const QString &action, const QJsonObject &params);
+    Result applyProfile(const QString &id);
+    void effectLoaded(bool editingActiveEffect);
     void saveState();
     void saveLayout(const QJsonObject &names, const QJsonObject &zoneNames);
     QJsonObject deviceZonesJson(const QString &id, const QJsonArray &devices) const;
@@ -105,6 +114,9 @@ private:
     Settings m_layoutSettings{nullptr, "layout.json"};
     QJsonObject m_output = OutputCorrection::defaults();
     QHash<QString, OutputCorrection> m_corrections;
+    Profiles m_profiles;
+    QString m_activeProfile;
+    QJsonObject m_activeParameters;
     QJsonObject m_effectValues;
     QJsonObject m_deviceValues;
     QSet<QString> m_restoredDevices;

@@ -9,7 +9,7 @@ class DaemonClient;
 
 namespace Cli {
 enum class Command {
-    Output, Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Help, Version, Error
+    Output, Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Profile, Help, Version, Error
 };
 
 enum class LayoutAction {
@@ -25,6 +25,8 @@ struct Options {
     bool reset = false;
     LayoutAction layoutAction = LayoutAction::Default;
     QString effect;
+    QString profileAction;
+    QJsonObject profileParams;
     QStringList assignments;
     QString error;
 };

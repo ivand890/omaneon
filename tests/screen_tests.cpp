@@ -334,6 +334,32 @@ private slots:
         QCOMPARE(daemon.screenFrame().pixelColor(100, 100), QColor(Qt::red));
     }
 
+    void profileKeepsStreaming()
+    {
+        QTemporaryDir runtime("/tmp/omo.XXXXXX");
+        VirtualEnumerator enumerator{0};
+        Capture capture;
+        capture.status.state = ScreenSource::State::Streaming;
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+        daemon.setScreenSource(std::make_unique<FakeScreenSource>(capture));
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QVERIFY2(daemon.selectEffect("ambilight", {}, &error), qPrintable(error));
+        const auto profile = [&](const QByteArray &action) {
+            bool done = false;
+            daemon.dispatch(R"({"id":1,"method":"profile.)" + action + R"(","params":{"name":"Film"}})",
+                [&](const QJsonObject &reply) { done = reply.contains("result"); });
+            return done;
+        };
+        QVERIFY(profile("save"));
+        QVERIFY(profile("apply"));
+        QCOMPARE(capture.starts, 1);
+        QCOMPARE(capture.stops, 0);
+        capture.status.state = ScreenSource::State::Denied;
+        QVERIFY(profile("apply"));
+        QCOMPARE(capture.starts, 2);
+    }
+
     void portalOptionsAndResponses()
     {
         using namespace PortalScreen;

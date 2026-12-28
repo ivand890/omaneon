@@ -1,6 +1,7 @@
 #pragma once
 #include <QJsonObject>
 #include <QTimer>
+#include <functional>
 
 class Settings : public QObject
 {
@@ -10,6 +11,9 @@ public:
     QJsonObject state() const { return m_state; }
     void setState(const QJsonObject &state);
     void flush();
+    bool commit(const QJsonObject &state, const std::function<bool()> &finish);
+    static bool write(const QString &path, const QJsonObject &state);
+    static bool backupFile(const QString &path);
     // Keeps a copy of the file as *.bad before a save drops the parts that could not be read.
     void backup();
     int writes() const { return m_writes; }

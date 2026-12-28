@@ -478,6 +478,13 @@ Missing IDs and unparseable requests use a null response ID.
 | `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
 | `layout.set` | Params: `{id, zone?, placement: {x, y, width, height, rotation}}`; sets a whole device or one zone and returns the normalized placement |
 | `layout.reset` | Params: `{id?, zone?}`; resets one zone, one device (and its zone state), or all devices; returns `{}` |
+| `profile.list` | All profile methods return the list and active state described below |
+| `profile.save` | `{name, replace?: boolean}` saves the current setup and activates it |
+| `profile.apply` | `{name}` restores and activates the saved setup |
+| `profile.update` | `{name}` overwrites an existing profile with the current setup, keeping the active selection |
+| `profile.rename` | `{name, newName}` changes the name while retaining the ID |
+| `profile.duplicate` | `{name, newName}` copies the saved snapshot to a new ID, keeping the active selection |
+| `profile.delete` | `{name}` deletes that profile and clears the selection if active, leaving the lighting unchanged |
 | `effect.get` | Active effect ID and parameter specs with values |
 | `effect.set` | Params: `{"id":"rainbow","parameters":{"speed":0.5}}`; either field may be omitted, but not both; updates merge into remembered values and return active state |
 | `color.get` | `{"color":"#rrggbb"}` |
@@ -527,6 +534,10 @@ Uptime is monotonic whole seconds since listening started.
 | `unknown_method` | Unrecognized method name |
 | `line_too_long` | Line exceeds 1 MiB; that client is closed after the error |
 | `invalid_params` | Params is not an object, required fields are missing/wrongly typed, or a parameter value is invalid |
+| `profile_not_found` | No profile with that name |
+| `profile_exists` | Name already taken, including save without explicit `replace: true` |
+| `invalid_profile` | The saved effect or its parameters or layout cannot be applied |
+| `profile_io_error` | The daemon could not persist the operation |
 | `device_not_found` | No device with the supplied ID |
 | `device_unavailable` | Device is starting, absent, failed, stopping, or its parameter queue is full |
 
@@ -557,6 +568,51 @@ placement, all supporting `--json`:
 - `omaneon layout rejoin <device-id> [--json]` — rejoin a device to its whole placement
 - `omaneon layout <device-id> --zone <zone-id> [field=value ...] [--json]` — show or place one zone
 - `omaneon layout reset <device-id> --zone <zone-id> [--json]` — reset one zone
+
+## Lighting profiles
+
+Every successful `profile.*` call returns the same object. For example,
+after `{"method":"profile.save","params":{"name":"Work"}}` the result might be
+
+```json
+{
+  "profiles": [{"id": "bcbfd0a82fc645548681a57b3a5064e3", "name": "Work"}],
+  "activeProfile": {"id": "bcbfd0a82fc645548681a57b3a5064e3", "name": "Work"},
+  "unsavedChanges": false
+}
+```
+
+Names are trimmed, 1–64 Unicode characters long, without control characters.
+Lookup uses the entire name and ignores case. The list is sorted by name.
+`status` also includes `activeProfile` and `unsavedChanges`. These are `null`
+and `false` when no profile is selected. Polling compares cached values
+against the saved snapshot, so undoing edits clears the indicator and
+connecting a new device leaves it unchanged. The protocol remains version 1.
+
+The daemon reads `profiles/<id>.json` on startup. The ID is a generated UUID
+in 32 lowercase hexadecimal digits. The version 1 object contains `version`,
+`name`, `effect` (ID), `parameters` (property to value, including theme keys
+for all linked colors), `output` (as in `output.get`), `layout` (as in
+`layout.json`) and `knownDevices` (array of device IDs connected or with
+stored settings at capture time). Plugin parameter values and remembered
+values of other effects stay in `state.json`. The optional `activeProfile`
+field there holds only the selected ID. Startup restores the current setup
+independently of the snapshot, preserving unsaved changes.
+
+Apply restores the whole layout and correction overrides for each known ID,
+including unplugged devices. Missing entries mean automatic placement,
+whole device and inherited correction respectively. Other IDs keep their
+settings. The daemon validates the saved values and merged layout, writes
+both settings files synchronously and loads the effect before the next frame.
+It retains the previous files for rollback if a write or effect load fails.
+Each file is replaced atomically. Ordinary edits never rewrite a profile.
+
+The profiles directory is created on first save. The loader skips symlinks
+and unrelated filenames. Invalid profile documents are logged, copied to
+`.bad` (then `.1.bad`, etc.) and skipped independently. A parameter the
+effect gained later takes its default. A missing effect or a
+parameter that no longer validates produces an error on apply, so the user
+can still manage the profile.
 
 ## State
 

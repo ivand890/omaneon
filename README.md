@@ -84,6 +84,13 @@ service with `systemctl --user restart omaneon`.
 | `omaneon theme [--json]` | Read the active Omarchy palette |
 | `omaneon layout [id] [field=value ...] [--json]` | Read layout or set x, y, width, height, rotation |
 | `omaneon layout reset [id] [--json]` | Reset one placement or all remembered placements |
+| `omaneon profile [list] [--json]` | List profiles and mark the active one and unsaved changes |
+| `omaneon profile save <name> [--replace] [--json]` | Save the current setup and make it active |
+| `omaneon profile apply <name> [--json]` | Restore a saved setup |
+| `omaneon profile update <name> [--json]` | Replace a saved setup with the current one |
+| `omaneon profile rename <name> <new-name> [--json]` | Change a profile’s name |
+| `omaneon profile duplicate <name> <new-name> [--json]` | Copy a saved setup |
+| `omaneon profile delete <name> [--json]` | Delete a profile and keep the current lighting |
 | `omaneon --help` | Usage |
 | `omaneon --version` | Client version |
 
@@ -96,6 +103,18 @@ Light board can be split from the CLI with `omaneon layout split <id>`, listed w
 rejoined with `omaneon layout rejoin <id>`.
 Daemon commands normally exit 0 on success, 3 when unavailable, 1 on request
 failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
+
+Save a setup with `omaneon profile save "Evening light"`. Use
+`omaneon profile apply "Evening light"` in a keybinding to return to it.
+A profile captures the current effect, its parameters and theme links,
+output correction, device placements and split zones. Hardware settings
+such as LED counts and remembered values of other effects stay separate.
+Devices added later keep their own placements and correction overrides.
+
+`omaneon profile` marks the active profile with `*`. Edits persist as the
+current setup across restarts. To keep them in the profile, run
+`omaneon profile update "Evening light"`. Names match in full, ignoring case.
+Quote names with spaces and use `--` before names beginning with `--`.
 
 In the window, the **Lights** view centers the canvas between the Effects/Devices
 sidebar and a contextual inspector (effect parameters and global brightness when
@@ -134,7 +153,8 @@ overridden by `OMANEON_CONFIG_DIR`.
 | File | Contents |
 |---|---|
 | `state.json` | Saved effect selection, per-effect values, device parameters and output correction |
-| `layout.json` | Remembered device positions, sizes and rotations |
+| `layout.json` | Remembered device and zone placements and split state |
+| `profiles/<id>.json` | One named lighting setup per file |
 | `config.json` | Optional host configuration; settings below apply on daemon restart |
 
 | Host setting | Default | Values |

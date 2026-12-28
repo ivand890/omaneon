@@ -1,23 +1,18 @@
 #include "settings.h"
 #include "layout.h"
+#include "hostconfig.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QSaveFile>
+#include <QUuid>
+#include <unistd.h>
 #include <QDebug>
 
 Settings::Settings(QObject *parent, const QString &fileName) : QObject(parent)
 {
-    QString directory = qEnvironmentVariable("OMANEON_CONFIG_DIR");
-    if (!qEnvironmentVariableIsSet("OMANEON_CONFIG_DIR")) {
-        QString base = qEnvironmentVariable("XDG_CONFIG_HOME");
-        if (base.isEmpty()) {
-            base = QDir::homePath() + "/.config";
-        }
-        directory = base + "/omaneon";
-    }
-    m_path = directory + '/' + fileName;
+    m_path = HostConfig::directory() + '/' + fileName;
     m_timer.setSingleShot(true);
     m_timer.setInterval(500);
     connect(&m_timer, &QTimer::timeout, this, &Settings::flush);
@@ -63,8 +58,24 @@ void Settings::warn(const QString &message)
 
 void Settings::backup()
 {
-    QFile::remove(m_path + ".bad");
-    QFile::copy(m_path, m_path + ".bad");
+    backupFile(m_path);
+}
+
+bool Settings::backupFile(const QString &path)
+{
+    const auto contents = [](const QString &name) {
+        QFile file(name);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    };
+    QString target = path + ".bad";
+    for (int i = 1; QFileInfo::exists(target) || QFileInfo(target).isSymLink(); ++i) {
+        // A skipped file stays in place, so every start would otherwise add another copy.
+        if (contents(target) == contents(path)) {
+            return true;
+        }
+        target = path + '.' + QString::number(i) + ".bad";
+    }
+    return QFile::copy(path, target);
 }
 
 void Settings::setState(const QJsonObject &state)
@@ -84,12 +95,50 @@ void Settings::flush()
         return;
     }
     m_dirty = false;
-    QSaveFile file(m_path);
-    const auto data = QJsonDocument(m_state).toJson();
-    if (!QDir().mkpath(QFileInfo(m_path).absolutePath()) || !file.open(QIODevice::WriteOnly)
-        || file.write(data) != data.size() || !file.commit()) {
+    if (!write(m_path, m_state)) {
         warn(tr("Cannot save state; changes remain in memory."));
         return;
     }
     ++m_writes;
+}
+
+bool Settings::write(const QString &path, const QJsonObject &state)
+{
+    QSaveFile file(path);
+    const auto data = QJsonDocument(state).toJson();
+    return QDir().mkpath(QFileInfo(path).absolutePath()) && file.open(QIODevice::WriteOnly)
+        && file.write(data) == data.size() && file.commit();
+}
+
+bool Settings::commit(const QJsonObject &state, const std::function<bool()> &finish)
+{
+    // Keep the exact previous inode until the other file and effect have succeeded.
+    // A failed operation must also leave any debounced edit pending in memory.
+    const QFileInfo info(m_path);
+    const bool original = info.exists();
+    const auto path = QFile::encodeName(m_path);
+    const auto undo = path + "." + QUuid::createUuid().toByteArray(QUuid::Id128);
+    if (info.isSymLink() || (original && (!info.isFile() || ::link(path, undo) != 0))) {
+        return false;
+    }
+    if (!write(m_path, state)) {
+        if (original) {
+            ::unlink(undo);
+        }
+        return false;
+    }
+    if (!finish()) {
+        if ((original ? ::rename(undo, path) : ::unlink(path)) != 0) {
+            qWarning().noquote() << tr("Cannot restore settings after a failed profile operation.");
+        }
+        return false;
+    }
+    if (original) {
+        ::unlink(undo);
+    }
+    m_timer.stop();
+    m_dirty = false;
+    m_state = state;
+    ++m_writes;
+    return true;
 }

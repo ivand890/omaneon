@@ -38,10 +38,10 @@ RESOURCES += ../src/resources.qrc
 SOURCES += effect_tests.cpp
 
 QT += gui-private
-HEADERS += ../src/settings.h
-SOURCES += ../src/settings.cpp
+HEADERS += ../src/settings.h ../src/profiles.h
+SOURCES += ../src/settings.cpp ../src/profiles.cpp
 
-SOURCES += product_tests.cpp
+SOURCES += product_tests.cpp profile_tests.cpp
 
 HEADERS += ../src/layouteditor.h
 SOURCES += ../src/layouteditor.cpp

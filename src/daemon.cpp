@@ -1,5 +1,6 @@
 #include "daemon.h"
 #include "cli.h"
+#include "parameters.h"
 #include "theme.h"
 #include "sampler.h"
 #include "virtualenumerator.h"
@@ -18,6 +19,7 @@
 #include <QPainter>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QUuid>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -150,6 +152,10 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
         }
     }
     m_output.insert("devices", overrides);
+    m_activeProfile = m_settings.state().value("activeProfile").toString();
+    if (m_profiles.get(m_activeProfile).isEmpty()) {
+        m_activeProfile.clear();
+    }
     m_effectValues = m_settings.state().value("effects").toObject();
     m_deviceValues = m_settings.state().value("devices").toObject();
     connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::restoreDevices);
@@ -283,8 +289,10 @@ bool Daemon::start(QString *error)
     if (!selectEffect(savedId, {}, error)) {
         qWarning().noquote() << tr("Cannot restore effect: %1").arg(*error);
         m_renderer.loadFallback(error);
-        restartAudio();
-        restartScreen();
+        // The fallback borrows the solid effect's ID; keep the values remembered for the real one.
+        const auto remembered = m_effectValues;
+        effectLoaded(false);
+        m_effectValues = remembered;
     }
     updateCanvas(m_renderer.render(0, audioValues(), screenFrame()));
     m_uptime.start();
@@ -624,6 +632,11 @@ void Daemon::renderFrame()
 
 void Daemon::registerMethods()
 {
+    for (const QString action : {"list", "save", "update", "apply", "rename", "duplicate", "delete"}) {
+        m_methods.insert("profile." + action, [this, action](const QJsonObject &params, Reply reply) {
+            reply(profileCommand(action, params));
+        });
+    }
     m_methods.insert("output.get", [this](const QJsonObject &, Reply reply) {
         reply({m_output, {}, {}});
     });
@@ -1078,7 +1091,10 @@ void Daemon::registerMethods()
                 deviceStates.insert(state, deviceStates.value(state).toInt() + 1);
             }
         }
-        reply({QJsonObject{{"conflicts", m_conflicts.conflicts()}, {"version", Cli::Version}, {"protocol", 1},
+        const auto profiles = profileStatus();
+        reply({QJsonObject{{"activeProfile", profiles.value("activeProfile")},
+                           {"unsavedChanges", profiles.value("unsavedChanges")},
+                           {"conflicts", m_conflicts.conflicts()}, {"version", Cli::Version}, {"protocol", 1},
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
                            {"devices", devices.size()}, {"deviceStates", deviceStates},
@@ -1390,11 +1406,21 @@ void Daemon::dispatch(const QByteArray &line, std::function<void(const QJsonObje
 
 void Daemon::saveState()
 {
-    m_settings.setState({{"version", 1}, {"activeEffect", m_renderer.id()},
-                         {"effects", m_effectValues}, {"devices", m_deviceValues}, {"output", m_output}});
+    m_settings.setState(currentState(m_activeProfile));
 }
 
 void Daemon::saveLayout(const QJsonObject &names, const QJsonObject &zoneNames)
+{
+    m_layoutSettings.setState(layoutState(names, zoneNames));
+}
+
+QJsonObject Daemon::currentLayout() const
+{
+    const auto stored = m_layoutSettings.state();
+    return layoutState(stored.value("names").toObject(), stored.value("zoneNames").toObject());
+}
+
+QJsonObject Daemon::layoutState(const QJsonObject &names, const QJsonObject &zoneNames) const
 {
     QJsonObject state{{"version", 1}, {"placements", m_layout.toJson()}, {"names", names}};
     const auto zones = m_layout.zonesToJson();
@@ -1404,7 +1430,7 @@ void Daemon::saveLayout(const QJsonObject &names, const QJsonObject &zoneNames)
     if (!zoneNames.isEmpty()) {
         state.insert("zoneNames", zoneNames);
     }
-    m_layoutSettings.setState(state);
+    return state;
 }
 
 QJsonObject Daemon::deviceZonesJson(const QString &id, const QJsonArray &devices) const
@@ -1465,6 +1491,14 @@ bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString
     if (!m_renderer.load(id, values, error)) {
         return false;
     }
+    effectLoaded(editingActiveEffect);
+    saveState();
+    return true;
+}
+
+void Daemon::effectLoaded(bool editingActiveEffect)
+{
+    const auto id = m_renderer.id();
     restartAudio();
     // Parameter edits keep the grant and any denial. A reloaded effect can
     // only keep capturing if it still declares the screen input.
@@ -1472,23 +1506,24 @@ bool Daemon::selectEffect(const QString &id, const QJsonObject &updates, QString
         m_screenDenied = false;
         restartScreen();
     }
-    values = {};
-    for (const auto &value : m_renderer.state().value("parameters").toArray()) {
+    QJsonObject values;
+    m_activeParameters = {};
+    const auto specs = m_renderer.state().value("parameters").toArray();
+    for (const auto &value : specs) {
         const auto spec = value.toObject();
-        if (!spec.contains("linked")) {
-            values.insert(spec.value("property").toString(), spec.value("value"));
-        } else if (spec.value("linked") != spec.value("default")) {
-            values.insert(spec.value("property").toString(), spec.value("linked"));
+        const auto key = spec.value("property").toString();
+        const auto parameter = spec.contains("linked") ? spec.value("linked") : spec.value("value");
+        // Profiles keep even default links explicit in case an effect changes its defaults.
+        m_activeParameters.insert(key, parameter);
+        if (!spec.contains("linked") || parameter != spec.value("default")) {
+            values.insert(key, parameter);
         }
     }
     if (id == "solid") {
-        m_color = QColor(m_renderer.state().value("parameters").toArray().first()
-                         .toObject().value("value").toString());
+        m_color = QColor(specs.first().toObject().value("value").toString());
     }
     m_effectValues.insert(id, values);
-    saveState();
     wake();
-    return true;
 }
 
 void Daemon::restoreDevices()
@@ -1557,4 +1592,203 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
         }
     });
     notifier->inhibit();
+}
+
+QJsonObject Daemon::currentState(const QString &active) const
+{
+    QJsonObject state{{"version", 1}, {"activeEffect", m_renderer.id()},
+                      {"effects", m_effectValues}, {"devices", m_deviceValues}, {"output", m_output}};
+    if (!active.isEmpty()) {
+        state.insert("activeProfile", active);
+    }
+    return state;
+}
+
+QJsonObject Daemon::profileStatus() const
+{
+    const auto profile = m_profiles.get(m_activeProfile);
+    if (profile.isEmpty()) {
+        return {{"activeProfile", QJsonValue::Null}, {"unsavedChanges", false}};
+    }
+    bool changed = profile.value("effect") != m_renderer.id()
+        || !Profiles::matches(profile, m_output, currentLayout());
+    auto parameters = profile.value("parameters").toObject();
+    const auto specs = m_renderer.state().value("parameters").toArray();
+    for (const auto &value : specs) {
+        const auto spec = value.toObject();
+        const auto key = spec.value("property").toString();
+        // An older profile lacks parameters the effect gained later; applying it uses defaults.
+        auto saved = parameters.contains(key) ? parameters.take(key) : spec.value("default");
+        if (spec.value("type") == "color" && saved.toString().startsWith('#')) {
+            saved = saved.toString().toLower();
+        }
+        changed = changed || saved != m_activeParameters.value(key);
+    }
+    changed = changed || !parameters.isEmpty();
+    return {{"activeProfile", QJsonObject{{"id", m_activeProfile}, {"name", profile.value("name")}}},
+            {"unsavedChanges", changed}};
+}
+
+QJsonObject Daemon::snapshot(const QString &name) const
+{
+    const auto layout = currentLayout();
+    QStringList known = m_deviceValues.keys() + m_output.value("devices").toObject().keys();
+    for (const auto &field : {"placements", "zones", "names", "zoneNames"}) {
+        known += layout.value(field).toObject().keys();
+    }
+    for (const auto &device : m_devices->devices()) {
+        known.append(device.toObject().value("id").toString());
+    }
+    known.removeDuplicates();
+    known.sort();
+    return {{"version", 1}, {"name", name}, {"knownDevices", QJsonArray::fromStringList(known)},
+            {"effect", m_renderer.id()}, {"parameters", m_activeParameters},
+            {"layout", layout}, {"output", m_output}};
+}
+
+Daemon::Result Daemon::profileCommand(const QString &action, const QJsonObject &params)
+{
+    const auto list = [this]() -> Result {
+        auto result = profileStatus();
+        result.insert("profiles", m_profiles.list());
+        return {result, {}, {}};
+    };
+    if (action == "list") {
+        return list();
+    }
+    const auto raw = params.value("name").toString();
+    const auto name = raw.trimmed();
+    const auto other = params.value("newName").toString();
+    const bool copy = action == "duplicate";
+    if (!Profiles::validName(raw) || ((copy || action == "rename") && !Profiles::validName(other))) {
+        return {{}, "invalid_params", tr("Use a profile name of 1 to 64 characters without control characters.")};
+    }
+    if (action == "save" && params.contains("replace") && !params.value("replace").isBool()) {
+        return {{}, "invalid_params", tr("Expected a boolean replace flag.")};
+    }
+    auto id = m_profiles.find(name);
+    if (action != "save" && id.isEmpty()) {
+        return {{}, "profile_not_found", tr("Unknown profile: %1").arg(name)};
+    }
+    if (action == "apply") {
+        const auto result = applyProfile(id);
+        return result.code.isEmpty() ? list() : result;
+    }
+
+    auto profile = m_profiles.get(id);
+    auto active = m_activeProfile;
+    if (action == "delete") {
+        if (id == active) {
+            active.clear();
+        }
+    } else if (action == "rename" || copy) {
+        const auto existing = m_profiles.find(other.trimmed());
+        if (!existing.isEmpty() && (copy || existing != id)) {
+            return {{}, "profile_exists", tr("Profile already exists: %1").arg(other.trimmed())};
+        }
+        if (copy) {
+            id = QUuid::createUuid().toString(QUuid::Id128);
+        }
+        profile.insert("name", other.trimmed());
+    } else {
+        if (action == "save") {
+            if (!id.isEmpty() && !params.value("replace").toBool()) {
+                return {{}, "profile_exists", tr("Profile already exists: %1").arg(name)};
+            }
+            if (id.isEmpty()) {
+                id = QUuid::createUuid().toString(QUuid::Id128);
+            }
+            active = id;
+        }
+        profile = snapshot(profile.value("name").toString(name));
+    }
+    const auto persist = [&] {
+        return action == "delete" ? m_profiles.remove(id) : m_profiles.store(id, profile);
+    };
+    const bool saved = active == m_activeProfile ? persist()
+        : m_settings.commit(currentState(active), persist);
+    if (!saved) {
+        return {{}, "profile_io_error", tr("Cannot save profile changes.")};
+    }
+    m_activeProfile = active;
+    return list();
+}
+
+Daemon::Result Daemon::applyProfile(const QString &id)
+{
+    const auto profile = m_profiles.get(id);
+    const auto effect = profile.value("effect").toString();
+    const auto parameters = profile.value("parameters").toObject();
+    QJsonObject metadata;
+    for (const auto &entry : m_renderer.catalog()) {
+        const auto candidate = entry.toObject();
+        if (candidate.value("id") == effect && candidate.value("error").toString().isEmpty()) {
+            metadata = candidate;
+            break;
+        }
+    }
+    if (metadata.isEmpty()) {
+        return {{}, "invalid_profile", tr("Unknown effect: %1").arg(effect)};
+    }
+    auto remaining = parameters;
+    auto remembered = parameters;
+    for (const auto &value : metadata.value("parameters").toArray()) {
+        const auto spec = value.toObject();
+        const auto key = spec.value("property").toString();
+        if (!remaining.contains(key)) {
+            // The effect gained this parameter after the profile was saved; use its default.
+            continue;
+        }
+        const auto saved = remaining.take(key);
+        if (!Parameters::effectValue(spec.toVariantMap(), saved.toVariant())) {
+            return {{}, "invalid_profile", tr("Invalid parameter value: %1").arg(key)};
+        }
+        if (spec.value("type") == "color" && saved == spec.value("default")
+            && Parameters::themeKey(saved.toVariant())) {
+            remembered.remove(key);
+        }
+    }
+    if (!remaining.isEmpty()) {
+        return {{}, "invalid_profile", tr("Unknown parameter: %1").arg(remaining.begin().key())};
+    }
+    auto output = m_output;
+    auto layout = currentLayout();
+    Profiles::restore(profile, &output, &layout);
+    Layout parsed;
+    QString error;
+    if (!Layout::fromJson(layout.value("placements").toObject(), &parsed, &error)
+        || !Layout::zonesFromJson(layout.value("zones").toObject(), &parsed.zones, &error)) {
+        return {{}, "invalid_profile", error};
+    }
+    auto state = currentState(id);
+    auto effects = m_effectValues;
+    effects.insert(effect, remembered);
+    state.insert("activeEffect", effect);
+    state.insert("effects", effects);
+    state.insert("output", output);
+
+    // Restarting a live capture would ask for the screen again and blank the lights.
+    const auto capture = m_screenBuffer ? m_screenSource->status().state : ScreenSource::State::Denied;
+    const bool keepCapture = effect == m_renderer.id() && capture != ScreenSource::State::Denied
+        && capture != ScreenSource::State::Unavailable;
+
+    // load() builds a candidate before replacing the live effect. It must be
+    // the last fallible step, as even a previously valid QML file may disappear.
+    const bool committed = m_settings.commit(state, [&] {
+        return m_layoutSettings.commit(layout, [&] {
+            return m_renderer.load(effect, parameters, &error);
+        });
+    });
+    if (!committed) {
+        if (!error.isEmpty()) {
+            return {{}, "invalid_profile", error};
+        }
+        return {{}, "profile_io_error", tr("Cannot save the applied setup.")};
+    }
+    m_activeProfile = id;
+    m_output = output;
+    m_corrections.clear();
+    m_layout = std::move(parsed);
+    effectLoaded(keepCapture);
+    return {};
 }

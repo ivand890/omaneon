@@ -85,6 +85,32 @@ int statusCommand(QCoreApplication &app, const Cli::Options &options)
     });
 }
 
+int profileCommand(QCoreApplication &app, const Cli::Options &options)
+{
+    return sendOneRequest(app, "profile." + options.profileAction, options.profileParams,
+                          options.json, [&](const QJsonValue &value, QTextStream &out) {
+        const auto result = value.toObject();
+        if (options.json) {
+            out << QJsonDocument(result).toJson(QJsonDocument::Compact) << Qt::endl;
+            return;
+        }
+        const auto active = result.value("activeProfile").toObject().value("id");
+        const auto profiles = result.value("profiles").toArray();
+        if (profiles.isEmpty()) {
+            out << QObject::tr("No profiles.") << Qt::endl;
+        }
+        for (const auto &entry : profiles) {
+            const auto profile = entry.toObject();
+            const bool selected = profile.value("id") == active;
+            out << (selected ? "* " : "  ") << profile.value("name").toString();
+            if (selected && result.value("unsavedChanges").toBool()) {
+                out << QObject::tr(" (unsaved changes)");
+            }
+            out << Qt::endl;
+        }
+    });
+}
+
 int devicesCommand(QCoreApplication &app, const Cli::Options &options)
 {
     return sendOneRequest(app, "devices.list", {}, options.json,
@@ -688,6 +714,8 @@ int main(int argc, char *argv[])
                 }
             }
         });
+    case Cli::Command::Profile:
+        return profileCommand(app, options);
     case Cli::Command::Devices:
         return devicesCommand(app, options);
     case Cli::Command::Device:
@@ -705,6 +733,8 @@ int main(int argc, char *argv[])
         QTextStream(stdout) << QObject::tr("Usage: omaneon [doctor [--json] | daemon | status [--json] | devices [--json] | "
                                           "device <device-id> [name=value ...] [--json] | "
                                           "theme [--json] | color [#rrggbb] [--json] | effects [--json] | "
+                                          "profile [list | save <name> [--replace] | apply <name> | update <name> | "
+                                          "rename <name> <new-name> | duplicate <name> <new-name> | delete <name>] [--json] | "
                                           "effect [id] [name=value ...] [--json] | "
                                           "output [--device id] [gamma=value saturation=value brightness=value "
                                           "red=value green=value blue=value] [--json] | "

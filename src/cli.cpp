@@ -17,13 +17,52 @@ Cli::Options Cli::parse(const QStringList &arguments)
     const QHash<QString, Command> commands{{"output", Command::Output}, {"doctor", Command::Doctor},
                                           {"daemon", Command::Daemon}, {"status", Command::Status},
                                           {"devices", Command::Devices}, {"device", Command::Device},
-                                          {"color", Command::Color},
+                                          {"color", Command::Color}, {"profile", Command::Profile},
                                           {"layout", Command::Layout}, {"effects", Command::Effects},
                                           {"theme", Command::Theme}, {"effect", Command::Effect},
                                           {"--help", Command::Help}, {"--version", Command::Version}};
     result.command = commands.value(command, Command::Error);
     if (result.command == Command::Error) {
         result.error = QCoreApplication::translate("Cli", "Unknown subcommand or option: %1").arg(command);
+        return result;
+    }
+    if (result.command == Command::Profile) {
+        QStringList words;
+        bool positional = false;
+        bool replace = false;
+        for (const auto &argument : arguments.mid(1)) {
+            if (positional || !argument.startsWith("--")) {
+                words.append(argument);
+            } else if (argument == "--") {
+                positional = true;
+            } else if (argument == "--json" && !result.json) {
+                result.json = true;
+            } else if (argument == "--replace" && !replace) {
+                replace = true;
+            } else {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Unexpected argument: %1").arg(argument);
+                return result;
+            }
+        }
+        result.profileAction = words.isEmpty() ? QStringLiteral("list") : words.takeFirst();
+        const QHash<QString, int> arity{{"list", 0}, {"save", 1}, {"apply", 1}, {"update", 1},
+                                        {"rename", 2}, {"duplicate", 2}, {"delete", 1}};
+        if (words.size() != arity.value(result.profileAction, -1)
+            || (replace && result.profileAction != "save")) {
+            result.command = Command::Error;
+            result.error = QCoreApplication::translate("Cli", "Invalid profile command. See omaneon --help.");
+            return result;
+        }
+        if (!words.isEmpty()) {
+            result.profileParams.insert("name", words.first());
+        }
+        if (words.size() == 2) {
+            result.profileParams.insert("newName", words.last());
+        }
+        if (replace) {
+            result.profileParams.insert("replace", true);
+        }
         return result;
     }
     for (int i = 1; i < arguments.size(); ++i) {
