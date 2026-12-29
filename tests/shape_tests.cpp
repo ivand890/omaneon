@@ -1,8 +1,12 @@
 #include "cli.h"
 #include "daemon.h"
+#include "daemonclient.h"
 #include "layout.h"
+#include "layouteditor.h"
 #include "sampler.h"
 #include "shape.h"
+#include "theme.h"
+#include "translator.h"
 #include "virtualenumerator.h"
 #include <QDir>
 #include <QFile>
@@ -11,13 +15,20 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QPainter>
 #include <QProcess>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickWindow>
 #include <QRegularExpression>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QtMath>
 #include <QtTest>
 #include <cmath>
+#include <functional>
 
 namespace {
 constexpr const char *SingleZonePlugin = R"JS(
@@ -1138,6 +1149,727 @@ private slots:
         QCOMPARE(run({"layout", "shape", "virtual:0", "line", "--json"}), 0);
         QCOMPARE(QJsonDocument::fromJson(output).object()["virtual:0"].toObject()["shape"]
                      .toObject()["type"], "line");
+    }
+
+    void ringHistoryPreservesOtherPlacements()
+    {
+        addVirtual(0);
+        start({root.filePath("zoned")});
+        const QString id = "virtual:0";
+        call("layout.restore", {{"devices", QJsonObject{{id, QJsonObject{
+            {"placement", QJsonValue::Null},
+            {"zones", QJsonObject{{"split", true}, {"placements", QJsonObject{}}}}
+        }}}}});
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(id) && !client.devices().isEmpty());
+        const auto placements = [&] {
+            return call("layout.get", {{"includeZones", true}})[id].toObject()["zoneLayout"]
+                .toObject()["placements"].toObject();
+        };
+        const auto moveRight = [&](double x) {
+            call("layout.set", {{"id", id}, {"zone", "right"},
+                                {"placement", Layout::json({x, 0.3, 0.2, 0.2, 15})}});
+            QTRY_COMPARE(client.layout()[id].toMap()["zoneLayout"].toMap()["placements"]
+                         .toMap()["right"].toMap()["x"].toDouble(), x);
+        };
+        client.setShape({id, "left"}, {Shape::Kind::Ring});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto rounded = placements().value("left");
+        QVERIFY(rounded.isObject());
+        moveRight(0.12);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!placements().contains("left"));
+        QCOMPARE(placements()["right"].toObject()["x"].toDouble(), 0.12);
+        moveRight(0.34);
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(placements().value("left"), rounded);
+        QCOMPARE(placements()["right"].toObject()["x"].toDouble(), 0.34);
+    }
+
+    void rejectedShapeHistory()
+    {
+        addVirtual(0);
+        start({root.filePath("unzoned")});
+        const Layout::Target target{"virtual:0", {}};
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(target.device));
+        client.setShape(target, {Shape::Kind::Frame});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto file = config + "/layout.json";
+        const auto blockSave = [&] {
+            QVERIFY(QFile::rename(file, file + ".saved"));
+            QVERIFY(QDir().mkdir(file));
+        };
+        const auto allowSave = [&] {
+            QVERIFY(QDir().rmdir(file));
+            QVERIFY(QFile::rename(file + ".saved", file));
+        };
+        blockSave();
+        client.setShape(target, {Shape::Kind::Ring});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.error().isEmpty());
+        QTRY_VERIFY(!client.layout()[target.device].toMap().contains("shape"));
+        QVERIFY(!client.canUndoLayout());
+        QVERIFY(client.canRedoLayout());
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.error().isEmpty());
+        QVERIFY(!client.canUndoLayout());
+        QVERIFY(client.canRedoLayout());
+        allowSave();
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get")[target.device].toObject()["shape"].toObject()["type"], "frame");
+        blockSave();
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.error().isEmpty());
+        QVERIFY(client.canUndoLayout());
+        QVERIFY(!client.canRedoLayout());
+        allowSave();
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!call("layout.get")[target.device].toObject().contains("shape"));
+    }
+
+    void rejectedShapeBeforeAnotherEdit_data()
+    {
+        QTest::addColumn<bool>("move");
+        QTest::newRow("then-move") << true;
+        QTest::newRow("then-frame") << false;
+    }
+
+    void rejectedShapeBeforeAnotherEdit()
+    {
+        QFETCH(bool, move);
+        addVirtual(0);
+        start({root.filePath("unzoned")});
+        const Layout::Target target{"virtual:0", {}};
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(target.device));
+        const auto initial = call("layout.get");
+        // Reject only the first request, with both edits already in flight.
+        auto &restore = daemon->m_methods["layout.restore"];
+        restore = [original = restore, first = true](const QJsonObject &params, Daemon::Reply reply) mutable {
+            if (first) {
+                first = false;
+                reply({{}, "layout_io_error", "Write failed"});
+            } else {
+                original(params, reply);
+            }
+        };
+        client.setShape(target, {Shape::Kind::Ring});
+        if (move) {
+            client.setItems({{target, {0.2, 0.2, 0.25, 0.4, 30}}}, true);
+        } else {
+            client.setShape(target, {Shape::Kind::Frame});
+        }
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.m_undo.size(), 1);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get"), initial);
+    }
+
+    void pendingShapeHistory()
+    {
+        addVirtual(0);
+        start({root.filePath("unzoned")});
+        const Layout::Target target{"virtual:0", {}};
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(target.device));
+        client.setShape(target, {Shape::Kind::Ring});
+        QVERIFY(!client.canUndoLayout());
+        client.setItems({{target, {0.2, 0.2, 0.25, 0.4, 30}}}, true);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.m_undo.size(), 2);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto ring = call("layout.get")[target.device].toObject();
+        QCOMPARE(ring["shape"].toObject()["type"], "ring");
+        QCOMPARE(ring["rotation"].toDouble(), 0.);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(call("layout.get")[target.device].toObject()["automatic"].toBool());
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get")[target.device].toObject(), ring);
+        client.setShape(target, {Shape::Kind::Frame});
+        client.m_socket.abort();
+        QCOMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.canUndoLayout() && !client.canRedoLayout());
+    }
+
+    void selectedRingMarkerClearOfLabel()
+    {
+        DaemonClient client({});
+        const Layout::Target target{"virtual:0", {}};
+        auto entry = Layout::json({65. / 320, 0, 190. / 320, 190. / 200, 0}).toVariantMap();
+        entry.insert("name", "Virtual Ring");
+        entry.insert("connected", true);
+        entry.insert("shape", Shape{Shape::Kind::Ring}.toJson().toVariantMap());
+        client.m_layout.insert(target.device, entry);
+        client.m_devices.append(makeStripDevice(target.device, 16).toVariantMap());
+        client.m_previewImage = QImage(320, 200, QImage::Format_RGB32);
+        client.m_previewImage.fill(Qt::red);
+        LayoutEditor editor;
+        editor.setSize({320, 200});
+        editor.setClient(&client);
+        editor.setSelected(target.device);
+        const auto dots = editor.m_leds.value(target);
+        QCOMPARE(dots.size(), 16);
+        QImage image(320, 200, QImage::Format_RGB32);
+        QPainter painter(&image);
+        editor.paint(&painter);
+        painter.end();
+        const auto dir = qEnvironmentVariable("OMANEON_SHAPE_SHOT_DIR");
+        if (!dir.isEmpty()) {
+            QVERIFY(QDir().mkpath(dir));
+            QVERIFY(image.save(dir + "/selected-ring.png"));
+        }
+        const QPointF first = editor.pixel(dots.first());
+        const QLineF direction(first, editor.pixel(dots[1]));
+        QCOMPARE(image.pixelColor(first.toPoint()), QColor(Qt::red));
+        const auto arrow = direction.pointAt(11. / direction.length()).toPoint();
+        QVERIFY(image.pixelColor(arrow).lightness() > 220);
+    }
+
+    void ringStackingOrder_data()
+    {
+        QTest::addColumn<bool>("backward");
+        QTest::addColumn<bool>("selectedRing");
+        QTest::addColumn<bool>("otherRing");
+        for (bool backward : {false, true}) {
+            const QByteArray prefix = backward ? "backward-" : "forward-";
+            QTest::newRow(prefix + "ring-rectangle") << backward << true << false;
+            QTest::newRow(prefix + "rectangle-ring") << backward << false << true;
+            QTest::newRow(prefix + "ring-ring") << backward << true << true;
+        }
+    }
+
+    void ringStackingOrder()
+    {
+        QFETCH(bool, backward);
+        QFETCH(bool, selectedRing);
+        QFETCH(bool, otherRing);
+        DaemonClient client({});
+        const Layout::Target selected{"a", {}}, corner{"b", {}}, crossing{"c", {}};
+        const auto add = [&](const Layout::Target &target, Placement p, bool ring) {
+            auto entry = Layout::json(p).toVariantMap();
+            entry.insert("connected", true);
+            if (ring) {
+                entry.insert("shape", Shape{Shape::Kind::Ring}.toJson().toVariantMap());
+            }
+            client.m_layout.insert(target.device, entry);
+        };
+        const Placement large{0.2, 0.1, 0.5, 0.8, 60};
+        const Placement small{0.2, 0.1, 0.04, 0.06, 20};
+        add(selected, selectedRing ? large : small, selectedRing);
+        add(corner, selectedRing ? small : large, otherRing);
+        add(crossing, {0.1, 0.04, 0.3, 0.3, 30}, otherRing);
+        client.m_order = backward ? Layout::Order{crossing, corner, selected}
+                                  : Layout::Order{selected, corner, crossing};
+        LayoutEditor editor;
+        editor.setClient(&client);
+        editor.setSelected(selected.device);
+        if (backward) {
+            editor.sendBackward();
+        } else {
+            editor.bringForward();
+        }
+        const auto expected = backward ? Layout::Order{selected, crossing, corner}
+                                       : Layout::Order{corner, crossing, selected};
+        QCOMPARE(client.order(), expected);
+    }
+
+    void windowZonedShapesAndUndo()
+    {
+        addVirtual(0);
+        start({root.filePath("zoned")});
+        const QString id = "virtual:0";
+        call("effect.set", {{"id", "gradient"}, {"parameters", QJsonObject{
+            {"from", "#ff4040"}, {"to", "#4080ff"}, {"angle", 35}, {"speed", 0}}}});
+        // Use 16 LEDs (8 per zone) so Ring, Frame, and Matrix are clearly distinct on the canvas.
+        call("devices.setProperty", {{"id", id}, {"property", "ledCount"}, {"value", 16}});
+        QTRY_COMPARE(call("devices.get", {{"id", id}})["ledCount"].toInt(), 16);
+
+        QVERIFY(QDir(config).mkdir("theme"));
+        write(config + "/theme/colors.toml",
+              "mode = \"dark\"\naccent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\n"
+              "lighter_background = \"#24283b\"\nforeground = \"#a9b1d6\"\n");
+        Theme theme(config, nullptr, "/nonexistent/hyprctl");
+        Translator translator(config + "/language", ":/i18n");
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(40);
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1160, 800);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        std::function<QQuickItem *(QQuickItem *, const QString &)> find =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = find(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        const auto item = [&](const QString &name) { return find(window->contentItem(), name); };
+        const auto clickItem = [&](const QString &name) {
+            auto *target = item(name);
+            QVERIFY2(target && target->isVisible() && target->isEnabled(), qPrintable(name));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              target->mapToScene(target->boundingRect().center()).toPoint());
+        };
+        const auto keyCanvas = [&](Qt::Key k, Qt::KeyboardModifiers mods = {}) {
+            editor->forceActiveFocus();
+            QTest::keyClick(window, k, mods);
+        };
+        const auto daemonZoneShape = [&](const QString &zone) {
+            return call("layout.get", {{"includeZones", true}})[id].toObject()["zoneShapes"]
+                .toObject().value(zone);
+        };
+        const auto compareDots = [&](const Layout::Target &target, const Shape &expectedShape, int ledCount) {
+            const auto dots = editor->m_leds.value(target);
+            const auto placement = editor->m_placements.value(target);
+            const auto samples = Shape::samples(expectedShape, ledCount, placement);
+            QCOMPARE(dots.size(), samples.size());
+            for (int i = 0; i < samples.size(); ++i) {
+                QVERIFY2(std::abs(dots[i].x() - samples[i].center.x()) < 1e-9
+                         && std::abs(dots[i].y() - samples[i].center.y()) < 1e-9,
+                         qPrintable(QString("LED %1 mismatch").arg(i)));
+            }
+        };
+        const QString shotDir = qEnvironmentVariable("OMANEON_SHAPE_SHOT_DIR");
+        const auto saveShot = [&](const QString &fileName) {
+            if (!shotDir.isEmpty()) {
+                QVERIFY(QDir().mkpath(shotDir));
+                QTest::mouseMove(window, {1, 1});
+                QTest::qWait(150);
+                QVERIFY(window->grabWindow().save(shotDir + "/" + fileName));
+            }
+        };
+
+        QTRY_VERIFY(!client.previewImage().isNull() && client.devices().size() == 1
+                    && client.layout().contains(id));
+        QTRY_VERIFY(editor->width() > 100 && editor->height() > 100);
+
+        // 1. Unsplit zoned device shows the explanation and hides shape buttons.
+        editor->setSelected(id);
+        QVERIFY(!editor->split());
+        QVERIFY(editor->unsplitZoned());
+        QVERIFY(!editor->canShape());
+        QVERIFY(item("inspectorShapeSection")->isVisible());
+        QVERIFY(item("shapeUnsplitNote")->isVisible());
+        QVERIFY(!item("shapeKindGrid")->isVisible());
+        QCOMPARE(item("shapeUnsplitNote")->property("text").toString(),
+                 QString("Shapes are set per zone after splitting."));
+        saveShot("unsplit-explanation.png");
+
+        // 2. Split with NO stored zone placements (automatic zone placements).
+        call("layout.restore", {{"devices", QJsonObject{{id, QJsonObject{
+            {"placement", QJsonValue::Null},
+            {"zones", QJsonObject{{"split", true}, {"placements", QJsonObject{}}}}
+        }}}}});
+        QTRY_VERIFY(editor->split());
+        editor->select(id, "left");
+        QCOMPARE(editor->selectedZone(), QString("left"));
+        QVERIFY(editor->canShape());
+        QVERIFY(!editor->unsplitZoned());
+        QVERIFY(editor->placement()["automatic"].toBool());
+        QVERIFY(item("shapeKindGrid")->isVisible());
+        QVERIFY(!item("shapeUnsplitNote")->isVisible());
+        // Line is default: only the 4 kind buttons are shown, no option controls.
+        QCOMPARE(editor->shape()["type"].toString(), QString("line"));
+        QVERIFY(!item("shapeColumns")->isVisible());
+        QVERIFY(!item("shapeZigzag")->isVisible());
+        QVERIFY(!item("shapeReverse")->isVisible());
+
+        // Line shape uses the plugin's exact positions (same as whole-grid unmoved zone).
+        {
+            const auto devJson = call("devices.get", {{"id", id}});
+            const auto wholeEntry = call("layout.get")[id].toObject();
+            Placement wholeP;
+            QVERIFY(Layout::placementFromJson(Layout::geometry(wholeEntry.toVariantMap()), &wholeP, nullptr));
+            const auto dots = editor->m_leds.value({id, "left"});
+            QCOMPARE(dots.size(), 8);
+            const auto leds = devJson["leds"].toArray();
+            for (int i = 0; i < 8; ++i) {
+                const auto expected = Layout::ledPoint(devJson, leds.at(i).toObject(), wholeP);
+                QCOMPARE(dots[i], expected);
+            }
+        }
+        saveShot("line.png");
+
+        // 3. Choose Ring on an automatic zone: rounds placement in ONE undo step,
+        //    undo restores Line AND automatic placement, redo restores Ring AND rounded placement.
+        const Placement beforeRing = editor->m_placements.value({id, "left"});
+        const int undoBeforeRing = client.m_undo.size();
+        clickItem("shapeKind-ring");
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.m_undo.size(), undoBeforeRing + 1);
+        QCOMPARE(editor->shape()["type"].toString(), QString("ring"));
+        QCOMPARE(daemonZoneShape("left").toObject()["type"].toString(), QString("ring"));
+        QVERIFY(!editor->placement()["automatic"].toBool());
+        const Placement afterRing = editor->m_placements.value({id, "left"});
+        QVERIFY(std::abs(afterRing.width * 320.0 - afterRing.height * 200.0) < 1e-6);
+        QVERIFY(item("shapeReverse")->isVisible());
+        QVERIFY(!item("shapeColumns")->isVisible());
+        QVERIFY(!item("shapeZigzag")->isVisible());
+        compareDots({id, "left"}, Shape{Shape::Kind::Ring, 1, false, false}, 8);
+        // Rounding yields long fractions; the fields must still show the leading digits.
+        for (const auto *field : {"x", "y", "width", "height"}) {
+            const auto text = item(QString("placement-") + field)->property("text").toString();
+            QVERIFY2(text.size() <= 8, qPrintable(text));
+            QVERIFY(std::abs(text.toDouble() - editor->placement()[field].toDouble()) < 1e-4);
+        }
+        saveShot("ring.png");
+
+        // Undo Ring -> restores Line AND automatic placement!
+        keyCanvas(Qt::Key_Z, Qt::ControlModifier);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(editor->shape()["type"].toString(), QString("line"));
+        QVERIFY(daemonZoneShape("left").isUndefined());
+        QVERIFY(editor->placement()["automatic"].toBool());
+        QVERIFY(std::abs(editor->m_placements.value({id, "left"}).width - beforeRing.width) < 1e-9);
+        QVERIFY(std::abs(editor->m_placements.value({id, "left"}).height - beforeRing.height) < 1e-9);
+        QVERIFY(!call("layout.get", {{"includeZones", true}})[id].toObject()["zoneLayout"]
+                     .toObject()["placements"].toObject().contains("left"));
+
+        // Redo Ring -> restores Ring AND rounded placement!
+        keyCanvas(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(editor->shape()["type"].toString(), QString("ring"));
+        QCOMPARE(daemonZoneShape("left").toObject()["type"].toString(), QString("ring"));
+        QVERIFY(!editor->placement()["automatic"].toBool());
+        QCOMPARE(editor->m_placements.value({id, "left"}), afterRing);
+
+        // 4. Move after Ring, then undo move -> keeps Ring!
+        keyCanvas(Qt::Key_Right);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const Placement movedRing = editor->m_placements.value({id, "left"});
+        QVERIFY(movedRing.x > afterRing.x);
+        compareDots({id, "left"}, Shape{Shape::Kind::Ring, 1, false, false}, 8);
+        keyCanvas(Qt::Key_Z, Qt::ControlModifier);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(editor->m_placements.value({id, "left"}), afterRing);
+        QCOMPARE(editor->shape()["type"].toString(), QString("ring"));
+        QCOMPARE(daemonZoneShape("left").toObject()["type"].toString(), QString("ring"));
+
+        // 5. Ring rotation handle drag moves LED 0 around the circle while keeping box unrotated.
+        {
+            const auto p0 = editor->m_placements.value({id, "left"});
+            const auto handlePx = editor->handlePixel(p0, editor->ringRotationHandle(p0));
+            const auto centerPx = editor->pixel({p0.x + p0.width / 2.0, p0.y + p0.height / 2.0});
+            const double radiusPx = QLineF(centerPx, handlePx).length();
+            // Drag clockwise by 60 degrees from 12 o'clock (to 2 o'clock).
+            const double targetTheta = qDegreesToRadians(60.0) - M_PI / 2.0;
+            const QPointF dragTarget = centerPx + QPointF(radiusPx * std::cos(targetTheta),
+                                                          radiusPx * std::sin(targetTheta));
+            const QPoint pressPt = editor->mapToScene(handlePx).toPoint();
+            const QPoint midPt = editor->mapToScene((handlePx + dragTarget) / 2.0).toPoint();
+            const QPoint releasePt = editor->mapToScene(dragTarget).toPoint();
+            QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, pressPt);
+            QTest::mouseMove(window, midPt);
+            QTest::mouseMove(window, releasePt);
+            // Live dots update BEFORE mouse release (before daemon answers)!
+            QVERIFY(editor->m_placements.value({id, "left"}).rotation > 40.0);
+            compareDots({id, "left"}, Shape{Shape::Kind::Ring, 1, false, false}, 8);
+            QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, releasePt);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            const auto pRot = editor->m_placements.value({id, "left"});
+            QCOMPARE(pRot.rotation, 60.0);
+            QVERIFY(std::abs(pRot.width - p0.width) < 1e-9);
+            QVERIFY(std::abs(pRot.height - p0.height) < 1e-9);
+            compareDots({id, "left"}, Shape{Shape::Kind::Ring, 1, false, false}, 8);
+            saveShot("ring-rotated.png");
+        }
+
+        // Ring hit-test: inside circle hits; outer corner of bounding square misses.
+        {
+            const auto p = editor->m_placements.value({id, "left"});
+            const QPointF inside = editor->pixel({p.x + p.width * 0.5, p.y + p.height * 0.5});
+            const QPointF outsideCorner = editor->pixel({p.x + p.width * 0.03, p.y + p.height * 0.03});
+            QVERIFY(editor->hits(inside).contains(Layout::Target{id, "left"}));
+            QVERIFY(!editor->hits(outsideCorner).contains(Layout::Target{id, "left"}));
+        }
+
+        // Resize a rotated Ring (60 deg) along right edge: changes width, preserves rotation!
+        {
+            const auto pBefore = editor->m_placements.value({id, "left"});
+            keyCanvas(Qt::Key_W, Qt::ShiftModifier);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            const auto pAfter = editor->m_placements.value({id, "left"});
+            QVERIFY(pAfter.width > pBefore.width);
+            QVERIFY(std::abs(pAfter.height - pBefore.height) < 1e-9);
+            QCOMPARE(pAfter.rotation, pBefore.rotation);
+            compareDots({id, "left"}, Shape{Shape::Kind::Ring, 1, false, false}, 8);
+            keyCanvas(Qt::Key_Z, Qt::ControlModifier);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+        }
+
+        // Ring reverse option toggle (via keyboard Space on Switch) + screenshot.
+        {
+            // Reset rotation to 0 for a crisp Ring-reversed screenshot.
+            editor->edit("rotation", 0);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            auto *revSwitch = item("shapeReverse");
+            QVERIFY(revSwitch && revSwitch->isVisible());
+            revSwitch->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_Space);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(editor->shape()["reverse"].toBool(), true);
+            QCOMPARE(daemonZoneShape("left").toObject()["reverse"].toBool(), true);
+            compareDots({id, "left"}, Shape{Shape::Kind::Ring, 1, false, true}, 8);
+            saveShot("ring-reversed.png");
+        }
+
+        // Compact 640x460 screenshot with Ring selected!
+        if (!shotDir.isEmpty()) {
+            window->resize(640, 460);
+            window->setProperty("compactTab", "inspector");
+            QTest::qWait(150);
+            if (auto *scroll = item("inspectorScroll")) {
+                if (auto *flickable = scroll->property("contentItem").value<QQuickItem *>()) {
+                    flickable->setProperty("contentY", 340.0);
+                }
+            }
+            saveShot("ring-640x460.png");
+            window->resize(1160, 800);
+            QTest::qWait(120);
+        }
+
+        // 6. Frame shape with rotation & reverse (verify dots match daemon geometry).
+        {
+            auto *frameBtn = item("shapeKind-frame");
+            QVERIFY(frameBtn && frameBtn->isVisible());
+            frameBtn->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_Space);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(editor->shape()["type"].toString(), QString("frame"));
+            QVERIFY(item("shapeReverse")->isVisible());
+            QVERIFY(!item("shapeColumns")->isVisible());
+            QVERIFY(!item("shapeZigzag")->isVisible());
+            editor->edit("x", 0.08);
+            editor->edit("y", 0.30);
+            editor->edit("width", 0.35);
+            editor->edit("height", 0.35);
+            editor->edit("rotation", 30);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            compareDots({id, "left"}, Shape{Shape::Kind::Frame, 1, false, false}, 8);
+            saveShot("frame.png");
+            clickItem("shapeReverse");
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            compareDots({id, "left"}, Shape{Shape::Kind::Frame, 1, false, true}, 8);
+        }
+
+        // 7. Matrix shape: columns commit, zigzag, reverse, rotation, AND selection-change safety!
+        {
+            clickItem("shapeKind-matrix");
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(editor->shape()["type"].toString(), QString("matrix"));
+            QVERIFY(item("shapeColumns")->isVisible());
+            QVERIFY(item("shapeZigzag")->isVisible());
+            QVERIFY(item("shapeReverse")->isVisible());
+
+            auto *colsField = item("shapeColumns");
+            auto *validator = colsField->property("validator").value<QObject *>();
+            QVERIFY(validator);
+            QVERIFY(validator->setProperty("locale", "en_US"));
+            colsField->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+            for (auto key : {Qt::Key_1, Qt::Key_Comma, Qt::Key_0, Qt::Key_0, Qt::Key_0}) {
+                QTest::keyClick(window, key);
+            }
+            QCOMPARE(colsField->property("text").toString(), QString("1,000"));
+            QVERIFY(colsField->property("acceptableInput").toBool());
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(daemonZoneShape("left").toObject()["columns"].toInt(), 1000);
+
+            colsField->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClick(window, Qt::Key_4);
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(editor->shape()["columns"].toInt(), 4);
+            QCOMPARE(daemonZoneShape("left").toObject()["columns"].toInt(), 4);
+
+            clickItem("shapeZigzag");
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(editor->shape()["zigzag"].toBool(), true);
+            compareDots({id, "left"}, Shape{Shape::Kind::Matrix, 4, true, false}, 8);
+            saveShot("matrix.png");
+
+            clickItem("shapeReverse");
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            compareDots({id, "left"}, Shape{Shape::Kind::Matrix, 4, true, true}, 8);
+
+            // Set "right" to Matrix(columns=2), then edit "left"'s columns without committing
+            // and switch selection to "right": "right" must keep columns=2!
+            editor->select(id, "right");
+            clickItem("shapeKind-matrix");
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            editor->setShapeOption("columns", 2);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(daemonZoneShape("right").toObject()["columns"].toInt(), 2);
+
+            editor->select(id, "left");
+            QCOMPARE(editor->shape()["columns"].toInt(), 4);
+            colsField->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClick(window, Qt::Key_7);
+            QCOMPARE(colsField->property("dirty").toBool(), true);
+            // Switch selection while dirty; the uncommitted "7" must NOT apply to "right"!
+            editor->select(id, "right");
+            editor->forceActiveFocus();
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(editor->shape()["columns"].toInt(), 2);
+            QCOMPARE(daemonZoneShape("right").toObject()["columns"].toInt(), 2);
+            QCOMPARE(daemonZoneShape("left").toObject()["columns"].toInt(), 4);
+        }
+
+        // 8. Group containing a rotated Ring: rotating the group orbits the ring's center
+        //    and advances its LED 0 rotation while keeping it round!
+        {
+            editor->select(id, "left");
+            clickItem("shapeKind-ring");
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            call("layout.set", {{"id", id}, {"zone", "left"},
+                                {"placement", Layout::json({0.15, 0.3, 0.2, 0.32, 45})}});
+            call("layout.set", {{"id", id}, {"zone", "right"},
+                                {"placement", Layout::json({0.55, 0.3, 0.2, 0.2, 0})}});
+            QTRY_VERIFY(std::abs(editor->m_placements.value({id, "left"}).rotation - 45.0) < 1e-6);
+
+            // Select both zones and group them.
+            editor->setSelection({{id, "left"}, {id, "right"}}, {id, "left"});
+            QCOMPARE(editor->selectionCount(), 2);
+            // Selection box must use the unrotated ring bounds (x starts at 0.15, not rotated overhang).
+            const Placement groupBox = editor->selectionBox();
+            QVERIFY(std::abs(groupBox.x - 0.15) < 1e-6);
+            QVERIFY(std::abs((groupBox.x + groupBox.width) - 0.75) < 1e-6);
+
+            const Placement ringBefore = editor->m_placements.value({id, "left"});
+            const QPointF ringCenterBefore(ringBefore.x + ringBefore.width / 2.0,
+                                           ringBefore.y + ringBefore.height / 2.0);
+            const QPointF pivot(groupBox.x + groupBox.width / 2.0,
+                                groupBox.y + groupBox.height / 2.0);
+
+            keyCanvas(Qt::Key_BracketRight); // +15 degrees group rotation
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            const Placement ringAfter = editor->m_placements.value({id, "left"});
+            const QPointF ringCenterAfter(ringAfter.x + ringAfter.width / 2.0,
+                                          ringAfter.y + ringAfter.height / 2.0);
+            const double rad = qDegreesToRadians(15.0);
+            const QPointF d = ringCenterBefore - pivot;
+            const QPointF expectedCenter(pivot.x() + d.x() * std::cos(rad) - d.y() * std::sin(rad),
+                                         pivot.y() + d.x() * std::sin(rad) + d.y() * std::cos(rad));
+            QVERIFY(QLineF(ringCenterAfter, expectedCenter).length() < 1e-6);
+            QVERIFY(std::abs(ringAfter.rotation - 60.0) < 1e-6);
+            QVERIFY(std::abs(ringAfter.width - ringBefore.width) < 1e-9);
+            QVERIFY(std::abs(ringAfter.height - ringBefore.height) < 1e-9);
+            compareDots({id, "left"}, Shape{Shape::Kind::Ring, 1, false, false}, 8);
+        }
+
+        QVERIFY(warnings.isEmpty());
+    }
+
+    void windowUnzonedZeroOneLedsAndUnplugged()
+    {
+        addVirtual(0);
+        start({root.filePath("unzoned")});
+        const QString id = "virtual:0";
+
+        QVERIFY(QDir(config).mkdir("theme"));
+        write(config + "/theme/colors.toml",
+              "mode = \"dark\"\naccent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\n"
+              "lighter_background = \"#24283b\"\nforeground = \"#a9b1d6\"\n");
+        Theme theme(config, nullptr, "/nonexistent/hyprctl");
+        Translator translator(config + "/language", ":/i18n");
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(40);
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1000, 700);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        QTRY_VERIFY(!client.previewImage().isNull() && client.devices().size() == 1
+                    && client.layout().contains(id));
+
+        // Unzoned device with automatic placement can set Ring and undo back to automatic.
+        editor->setSelected(id);
+        QVERIFY(editor->canShape());
+        QVERIFY(!editor->unsplitZoned());
+        QVERIFY(editor->placement()["automatic"].toBool());
+        editor->setShapeKind("ring");
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!editor->placement()["automatic"].toBool());
+        QCOMPARE(call("layout.get")[id].toObject()["shape"].toObject()["type"].toString(), QString("ring"));
+
+        // 0 LEDs and 1 LED render cleanly and match Shape::samples.
+        call("devices.setProperty", {{"id", id}, {"property", "ledCount"}, {"value", 0}});
+        QTRY_COMPARE(editor->m_leds.value({id, {}}).size(), 0);
+        QVERIFY(!window->grabWindow().isNull());
+
+        call("devices.setProperty", {{"id", id}, {"property", "ledCount"}, {"value", 1}});
+        QTRY_COMPARE(editor->m_leds.value({id, {}}).size(), 1);
+        const auto oneSample = Shape::samples(Shape{Shape::Kind::Ring, 1, false, false}, 1,
+                                              editor->m_placements.value({id, {}}));
+        QCOMPARE(editor->m_leds.value({id, {}}).first(), oneSample.first().center);
+        QVERIFY(!window->grabWindow().isNull());
+
+        // Undo Ring on automatic unzoned device -> returns to Line and automatic placement!
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(editor->placement()["automatic"].toBool());
+        QVERIFY(!call("layout.get")[id].toObject().contains("shape"));
+        QVERIFY(call("layout.get")[id].toObject()["automatic"].toBool());
+
+        // Unplugged unzoned device with stored placement still accepts shape edits.
+        editor->edit("x", 0.2);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        devices.removeEndpoint(id);
+        QTRY_VERIFY(editor->absent());
+        QVERIFY(editor->canShape());
+        editor->setShapeKind("frame");
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get")[id].toObject()["shape"].toObject()["type"].toString(), QString("frame"));
+
+        QVERIFY(warnings.isEmpty());
     }
 };
 

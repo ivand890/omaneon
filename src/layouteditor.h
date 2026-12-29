@@ -1,6 +1,7 @@
 #pragma once
 #include "daemonclient.h"
 #include "layout.h"
+#include "shape.h"
 #include "translator.h"
 #include <QAbstractItemModel>
 #include <QPointer>
@@ -27,6 +28,9 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(bool canSendToBack READ canSendToBack NOTIFY changed)
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
+    Q_PROPERTY(bool canShape READ canShape NOTIFY changed)
+    Q_PROPERTY(bool unsplitZoned READ unsplitZoned NOTIFY changed)
+    Q_PROPERTY(QVariantMap shape READ shape NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
     Q_PROPERTY(QAbstractItemModel *rowModel READ rowModel CONSTANT)
     Q_PROPERTY(QString listView READ listView WRITE setListView NOTIFY listViewChanged)
@@ -53,6 +57,11 @@ public:
     QString selectedName() const { return deviceName(m_selected); }
     bool split() const;
     bool canSplit() const { return selectionCount() == 1 && (split() || m_zoned.contains(selected())); }
+    bool canShape() const;
+    bool unsplitZoned() const;
+    QVariantMap shape() const;
+    Q_INVOKABLE void setShapeKind(const QString &kind);
+    Q_INVOKABLE void setShapeOption(const QString &option, const QVariant &value);
     int selectionCount() const { return m_selection.size(); }
     QString groupName() const;
     bool canGroup() const;
@@ -117,6 +126,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
 private:
+    friend class ShapeTests;
     using Target = Layout::Target;
     class RowModel;
     static QString deviceFoldKey(const QString &id);
@@ -129,8 +139,16 @@ private:
     void updateRows();
     QList<Target> members(const Target &target) const;
     Layout::Items selectedItems() const;
+    Layout::Items visualItems(const Layout::Items &items) const;
+    Layout::Items applyRingTransform(const Layout::Items &items,
+                                     const std::function<Layout::Items(Layout::Items)> &transform) const;
+    Shape shapeFor(const Target &target) const;
+    bool isRing(const Target &target) const;
+    bool isSingleRing() const;
+    int defaultMatrixColumns(const Target &target) const;
     Placement selectionBox() const;
     void drawHandles(QPainter *painter, const Placement &box) const;
+    void drawFirstLed(QPainter *painter, const QList<QPointF> &dots, const QColor &color) const;
     QList<Target> hits(QPointF point) const;
     Placement current() const;
     void setView(double scale, QPointF offset);
@@ -141,8 +159,10 @@ private:
     QPointF pixel(QPointF point) const;
     QPointF handlePixel(const Placement &p, QPointF local) const;
     QPointF rotationHandle(const Placement &p) const;
+    QPointF ringRotationHandle(const Placement &p) const;
     QList<QPointF> handlesFor(const Placement &p) const;
     void apply(const Placement &p, bool commit);
+    Layout::Order reordered(Layout::OrderAction action) const;
     bool canReorder(Layout::OrderAction action) const;
     void reorder(Layout::OrderAction action);
     void clientChanged();
@@ -167,6 +187,8 @@ private:
     QSet<QString> m_expanded;
     QSet<QString> m_foldableKeys;
     QSet<QString> m_zoned;
+    QSet<QString> m_shapeZoned;
+    QMap<Target, Shape> m_shapes;
     QMap<Target, QString> m_zoneNames;
     Layout::Items m_placements;
     Layout::Items m_inactive;

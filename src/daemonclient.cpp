@@ -29,6 +29,7 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
         m_status = {};
         m_profiles.clear();
         emit profilesChanged();
+        m_pendingShapes.clear();
         m_undo.clear();
         m_redo.clear();
         m_layoutTimer.stop();
@@ -167,6 +168,7 @@ void DaemonClient::acceptProfileState(const QJsonObject &result, const QString &
         m_edits.removeIf([](const auto &edit) { return edit.key().startsWith('/'); });
         m_dragging = false;
         m_dragOrigin.clear();
+        m_pendingShapes.clear();
         m_undo.clear();
         m_redo.clear();
         refresh();
@@ -602,13 +604,17 @@ void DaemonClient::setItems(const Layout::Items &items, bool commit)
     }
 }
 
-void DaemonClient::writeLayout(const QString &method, const QJsonObject &params)
+void DaemonClient::writeLayout(const QString &method, const QJsonObject &params,
+                               std::function<void(bool)> done)
 {
     ++m_layoutRevision;
     ++m_layoutPending;
-    requestLighting(method, params, [this](const QJsonObject &, const QString &error) {
+    requestLighting(method, params, [this, done = std::move(done)](const QJsonObject &, const QString &error) {
         --m_layoutPending;
         m_error = error;
+        if (done) {
+            done(error.isEmpty());
+        }
         emit changed();
     });
 }
@@ -684,6 +690,84 @@ void DaemonClient::renameZone(const Layout::Target &target, const QString &name)
     }
 }
 
+void DaemonClient::setShape(const Layout::Target &target, const Shape &shape)
+{
+    if (target.isEmpty() || !m_layout.contains(target.device)) {
+        return;
+    }
+    cancelLayoutDrag();
+    sendPlacements();
+    const auto beforeEntry = m_layout.value(target.device).toMap();
+    Shape previous;
+    const QJsonValue previousValue = target.zone.isEmpty()
+        ? QJsonValue::fromVariant(beforeEntry.value("shape"))
+        : QJsonValue::fromVariant(beforeEntry.value("zoneShapes").toMap().value(target.zone));
+    if (previousValue.isObject()) {
+        Shape::fromJson(previousValue, &previous);
+    }
+    if (previous == shape) {
+        return;
+    }
+    LayoutEdit edit;
+    edit.before.shaped = target;
+    edit.before.shape = previous;
+    edit.after.shaped = target;
+    edit.after.shape = shape;
+
+    // Choosing Ring also rounds the target's placement in the same atomic undo step.
+    if (shape.kind == Shape::Kind::Ring && previous.kind != Shape::Kind::Ring) {
+        if (target.zone.isEmpty()) {
+            Placement current;
+            if (Layout::placementFromJson(Layout::geometry(beforeEntry), &current, nullptr)) {
+                const Placement rounded = Shape::roundPlacement(current, false);
+                if (!(rounded == current) || beforeEntry.value("automatic").toBool()) {
+                    auto original = Layout::json(current).toVariantMap();
+                    original.insert("automatic", beforeEntry.value("automatic").toBool());
+                    edit.before.shapePlacement = original;
+                    edit.after.shapePlacement = Layout::json(rounded).toVariantMap();
+                }
+            }
+        } else {
+            const auto state = beforeEntry.value("zoneLayout").toMap();
+            const auto placements = state.value("placements").toMap();
+            const bool hasZonePlacement = placements.contains(target.zone);
+            if (state.value("split").toBool() || hasZonePlacement) {
+                Placement current;
+                bool valid = false;
+                if (hasZonePlacement) {
+                    valid = Layout::placementFromJson(
+                        QJsonObject::fromVariantMap(placements.value(target.zone).toMap()),
+                        &current, nullptr, true);
+                } else if (Layout::placementFromJson(Layout::geometry(beforeEntry), &current, nullptr)) {
+                    valid = true;
+                    for (const auto &value : std::as_const(m_devices)) {
+                        if (value.toMap().value("id") != target.device) {
+                            continue;
+                        }
+                        const auto device = QJsonObject::fromVariantMap(value.toMap());
+                        for (const auto &item : device.value("zones").toArray()) {
+                            const auto zone = item.toObject();
+                            if (zone.value("id") == target.zone) {
+                                current = Layout::zonePlacementFromWhole(device, zone, current);
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (valid) {
+                    const Placement rounded = Shape::roundPlacement(current, true);
+                    if (!(rounded == current) || !hasZonePlacement) {
+                        edit.before.shapePlacement = placements.value(target.zone).toMap();
+                        edit.after.shapePlacement = Layout::json(rounded).toVariantMap();
+                    }
+                }
+            }
+        }
+    }
+    submitShape(edit, HistoryAction::Add);
+}
+
 void DaemonClient::setGroups(const Layout::Groups &groups)
 {
     cancelLayoutDrag();
@@ -737,11 +821,154 @@ void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layou
 
 void DaemonClient::pushLayoutEdit(const LayoutEdit &edit)
 {
+    // A later move must stay above an earlier shape change, even before its reply.
+    if (!m_pendingShapes.isEmpty()) {
+        m_pendingShapes.last()->following.append(edit);
+    } else {
+        commitLayoutEdit(edit);
+    }
+}
+
+void DaemonClient::commitLayoutEdit(const LayoutEdit &edit)
+{
     m_undo.append(edit);
     if (m_undo.size() > 100) {
         m_undo.removeFirst();
     }
     m_redo.clear();
+}
+
+void DaemonClient::applyShape(QVariantMap &layout, const LayoutState &state)
+{
+    auto entry = layout.value(state.shaped.device).toMap();
+    if (state.shapePlacement) {
+        if (state.shaped.zone.isEmpty()) {
+            entry.insert(*state.shapePlacement);
+            entry.insert("automatic", state.shapePlacement->value("automatic").toBool());
+        } else {
+            auto zones = entry.value("zoneLayout").toMap();
+            auto placements = zones.value("placements").toMap();
+            if (state.shapePlacement->isEmpty()) {
+                placements.remove(state.shaped.zone);
+            } else {
+                placements.insert(state.shaped.zone, *state.shapePlacement);
+            }
+            if (placements.isEmpty() && !zones.value("split").toBool()) {
+                entry.remove("zoneLayout");
+            } else {
+                zones.insert("split", zones.value("split").toBool());
+                zones.insert("placements", placements);
+                entry.insert("zoneLayout", zones);
+            }
+        }
+    }
+    if (state.shaped.zone.isEmpty()) {
+        if (state.shape.isDefault()) {
+            entry.remove("shape");
+        } else {
+            entry.insert("shape", state.shape.toJson().toVariantMap());
+        }
+    } else {
+        auto shapes = entry.value("zoneShapes").toMap();
+        if (state.shape.isDefault()) {
+            shapes.remove(state.shaped.zone);
+        } else {
+            shapes.insert(state.shaped.zone, state.shape.toJson().toVariantMap());
+        }
+        if (shapes.isEmpty()) {
+            entry.remove("zoneShapes");
+        } else {
+            entry.insert("zoneShapes", shapes);
+        }
+    }
+    layout.insert(state.shaped.device, entry);
+}
+
+void DaemonClient::submitShape(const LayoutEdit &edit, HistoryAction action)
+{
+    sendPlacements();
+    const auto pending = std::make_shared<PendingShape>(PendingShape{edit, action, {}, {}});
+    m_pendingShapes.append(pending);
+    auto state = action == HistoryAction::Undo ? edit.before : edit.after;
+    applyShape(m_layout, state);
+    if (state.shapePlacement) {
+        // The wire format requires both geometry fields. Merge only at send time.
+        state.devices.insert(state.shaped.device, m_layout.value(state.shaped.device));
+    }
+    sendRestore(state, [this, pending](bool accepted) {
+        pending->accepted = accepted;
+        finishShapes();
+    });
+    emit changed();
+}
+
+void DaemonClient::finishShapes()
+{
+    while (!m_pendingShapes.isEmpty() && m_pendingShapes.first()->accepted.has_value()) {
+        const auto step = m_pendingShapes.takeFirst();
+        if (*step->accepted) {
+            switch (step->action) {
+            case HistoryAction::Add:
+                commitLayoutEdit(step->edit);
+                break;
+            case HistoryAction::Undo:
+                m_redo.append(m_undo.takeLast());
+                break;
+            case HistoryAction::Redo:
+                m_undo.append(m_redo.takeLast());
+                break;
+            }
+        } else {
+            rejectShape(*step);
+        }
+        for (const auto &edit : std::as_const(step->following)) {
+            commitLayoutEdit(edit);
+        }
+    }
+}
+
+void DaemonClient::rejectShape(PendingShape &step)
+{
+    // Later edits saw the optimistic shape. Correct their starting point
+    // too, or undoing one of them can resurrect a rejected Ring.
+    const bool undo = step.action == HistoryAction::Undo;
+    auto previous = undo ? step.edit.after : step.edit.before;
+    auto attempted = undo ? step.edit.before : step.edit.after;
+    const auto repair = [&](QVariantMap &layout) {
+        if (!layout.contains(previous.shaped.device)) {
+            return;
+        }
+        if (previous.shapePlacement) {
+            auto expected = layout;
+            applyShape(expected, attempted);
+            if (expected != layout) {
+                // A subsequent move superseded the rejected placement.
+                previous.shapePlacement.reset();
+            }
+        }
+        applyShape(layout, previous);
+    };
+    const auto repairEdits = [&](QList<LayoutEdit> &edits) {
+        for (auto &edit : edits) {
+            repair(edit.before.devices);
+            repair(edit.after.devices);
+        }
+    };
+    repairEdits(step.following);
+    for (const auto &next : std::as_const(m_pendingShapes)) {
+        if (next->edit.before.shaped == previous.shaped) {
+            next->edit.before.shape = previous.shape;
+            previous.shape = next->edit.after.shape;
+            attempted.shape = previous.shape;
+            if (previous.shapePlacement && next->edit.before.shapePlacement) {
+                next->edit.before.shapePlacement = previous.shapePlacement;
+                previous.shapePlacement.reset();
+            }
+        }
+        repairEdits(next->following);
+    }
+    repair(m_dragOrigin);
+    repair(m_layout);
 }
 
 void DaemonClient::restoreLayout(const LayoutState &state)
@@ -799,7 +1026,7 @@ void DaemonClient::restoreLayout(const LayoutState &state)
     emit changed();
 }
 
-void DaemonClient::sendRestore(const LayoutState &state)
+void DaemonClient::sendRestore(const LayoutState &state, std::function<void(bool)> done)
 {
     QJsonObject devices;
     for (auto it = state.devices.begin(); it != state.devices.end(); ++it) {
@@ -810,8 +1037,20 @@ void DaemonClient::sendRestore(const LayoutState &state)
             {"zones", QJsonValue::fromVariant(entry.value("zoneLayout"))}});
     }
     if (!state.renamed.isEmpty()) {
-        const QJsonObject labels{{state.renamed.zone, state.name}};
-        devices.insert(state.renamed.device, QJsonObject{{"customZoneNames", labels}});
+        auto device = devices.value(state.renamed.device).toObject();
+        device.insert("customZoneNames", QJsonObject{{state.renamed.zone, state.name}});
+        devices.insert(state.renamed.device, device);
+    }
+    if (!state.shaped.isEmpty()) {
+        auto device = devices.value(state.shaped.device).toObject();
+        const QJsonValue shapeValue = state.shape.isDefault()
+            ? QJsonValue::Null : QJsonValue(state.shape.toJson());
+        if (state.shaped.zone.isEmpty()) {
+            device.insert("shape", shapeValue);
+        } else {
+            device.insert("zoneShapes", QJsonObject{{state.shaped.zone, shapeValue}});
+        }
+        devices.insert(state.shaped.device, device);
     }
     QJsonObject params{{"devices", devices}};
     if (state.groups) {
@@ -820,12 +1059,16 @@ void DaemonClient::sendRestore(const LayoutState &state)
     if (state.order) {
         params.insert("order", Layout::orderToJson(*state.order));
     }
-    writeLayout("layout.restore", params);
+    writeLayout("layout.restore", params, std::move(done));
 }
 
 void DaemonClient::undoLayout()
 {
-    if (m_dragging || m_undo.isEmpty()) {
+    if (m_dragging || !m_pendingShapes.isEmpty() || m_undo.isEmpty()) {
+        return;
+    }
+    if (!m_undo.last().after.shaped.isEmpty()) {
+        submitShape(m_undo.last(), HistoryAction::Undo);
         return;
     }
     const auto edit = m_undo.takeLast();
@@ -835,7 +1078,11 @@ void DaemonClient::undoLayout()
 
 void DaemonClient::redoLayout()
 {
-    if (m_dragging || m_redo.isEmpty()) {
+    if (m_dragging || !m_pendingShapes.isEmpty() || m_redo.isEmpty()) {
+        return;
+    }
+    if (!m_redo.last().after.shaped.isEmpty()) {
+        submitShape(m_redo.last(), HistoryAction::Redo);
         return;
     }
     const auto edit = m_redo.takeLast();
@@ -890,11 +1137,17 @@ void DaemonClient::updateZones(const QString &id, const QString &resetZone)
                 continue;
             }
             const auto device = QJsonObject::fromVariantMap(value.toMap());
+            const auto zoneShapes = entry.value("zoneShapes").toMap();
             for (const auto &item : device.value("zones").toArray()) {
                 const auto zone = item.toObject();
                 const auto key = zone.value("id").toString();
                 if (reset ? key == resetZone : !placements.contains(key)) {
-                    const auto seed = Layout::zonePlacementFromWhole(device, zone, whole);
+                    auto seed = Layout::zonePlacementFromWhole(device, zone, whole);
+                    Shape zoneShape;
+                    if (!reset && Shape::fromJson(QJsonValue::fromVariant(zoneShapes.value(key)), &zoneShape)
+                        && zoneShape.kind == Shape::Kind::Ring) {
+                        seed = Shape::roundPlacement(seed, true);
+                    }
                     placements.insert(key, Layout::json(seed).toVariantMap());
                 }
             }

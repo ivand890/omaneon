@@ -1,6 +1,8 @@
 #pragma once
 
 #include "layout.h"
+#include "shape.h"
+#include <memory>
 #include <optional>
 #include <QImage>
 #include <QJsonObject>
@@ -61,6 +63,7 @@ public:
     Layout::Groups groups() const { return m_groups; }
     Layout::Order order() const { return m_order; }
     void renameZone(const Layout::Target &target, const QString &name);
+    void setShape(const Layout::Target &target, const Shape &shape);
     void setGroups(const Layout::Groups &groups);
     void setOrder(const Layout::Order &order);
     void setItems(const Layout::Items &items, bool commit);
@@ -94,6 +97,7 @@ signals:
 private:
     friend class ProductTests;
     friend class OrderTests;
+    friend class ShapeTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -116,19 +120,36 @@ private:
         std::optional<Layout::Order> order;
         Layout::Target renamed = {};
         QString name = {};
+        Layout::Target shaped = {};
+        Shape shape = {};
+        // No adjustment, an automatic placement, or the target's own geometry.
+        std::optional<QVariantMap> shapePlacement = {};
     };
     struct LayoutEdit { LayoutState before; LayoutState after; };
+    enum class HistoryAction { Add, Undo, Redo };
+    struct PendingShape {
+        LayoutEdit edit;
+        HistoryAction action;
+        std::optional<bool> accepted;
+        QList<LayoutEdit> following;
+    };
+    QList<std::shared_ptr<PendingShape>> m_pendingShapes;
+    static void applyShape(QVariantMap &layout, const LayoutState &state);
+    void submitShape(const LayoutEdit &edit, HistoryAction action);
+    void finishShapes();
+    void rejectShape(PendingShape &step);
     void pushLayoutEdit(const LayoutEdit &edit);
+    void commitLayoutEdit(const LayoutEdit &edit);
     void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {},
                         std::optional<Layout::Order> order = {});
     void restoreLayout(const LayoutState &state);
-    void sendRestore(const LayoutState &state);
+    void sendRestore(const LayoutState &state, std::function<void(bool)> done = {});
     void updateZones(const QString &id, const QString &resetZone);
     void resetDevice(const QString &id);
     Layout::Groups m_groups;
     Layout::Order m_order;
     QList<LayoutEdit> m_undo, m_redo;
-    void writeLayout(const QString &method, const QJsonObject &params);
+    void writeLayout(const QString &method, const QJsonObject &params, std::function<void(bool)> done = {});
     void changeZones(const QString &id, const QString &resetZone);
     QString m_startError;
     QProcess m_startProcess;
