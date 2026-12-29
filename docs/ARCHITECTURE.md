@@ -261,8 +261,18 @@ inspector shows the active effect's description, parameters and global brightnes
 when nothing is selected, or the selected device's full name, state, placement
 fields, `Reset placement`, per-device brightness (with inheritance status) and
 `Set up device →` jump when a device is selected. Zoned devices offer
-`Split into zones` or `Rejoin` (canvas shortcut `S`). Split devices show indented
-zone rows, with empty zones marked in text. The parent row keeps device
+`Split into zones` or `Rejoin` (canvas shortcut `S`). Split devices fold their
+indented zone rows under the device in the list; folded state is kept in
+window-local `LayoutEditor` state keyed by a generic fold key (so future
+foldable rows share the same mechanism) and is exposed through an incremental
+`QAbstractListModel` so periodic refreshes and fold toggles preserve delegate
+identity, keyboard focus and scroll position. Zones start folded (including
+after undo/redo, profile apply, CLI split or window reopen), unfold when split
+in the window or when selection changes to a zone (revealing the row), and can
+be toggled by mouse on the row arrow or with `Right`/`Left` on the focused row
+(mirrored in right-to-left layouts). A folded row shows its zone count and a
+text badge when a zone inside is selected, with empty zones marked in text when
+unfolded. The parent row keeps device
 settings available. Selecting a zone exposes its placement and a Zone name
 field (F2 from the canvas). The label includes the plugin name. Enter or
 focus loss commits the edit, Escape cancels it and clearing restores the

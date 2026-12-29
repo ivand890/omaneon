@@ -136,7 +136,13 @@ nothing is selected; placement, device brightness and a **Set up device** jump
 when a device is selected). Select a device on the canvas or in the list, drag or
 resize it, or edit its placement numerically. Hover for the full device name.
 For a controller with zones, choose **Split into zones** in the inspector or
-press `S` on the canvas. Select a zone under the device name or drag its box
+press `S` on the canvas. Zones fold under their device in the list so the
+sidebar stays short; splitting in the window unfolds them, and selecting a zone
+on the canvas or with `Tab` unfolds its device and scrolls to the row. Click the
+arrow on a split device row or press `Right` / `Left` while focused to unfold
+or fold its zones (mirrored in right-to-left layouts); a folded row shows its
+zone count and whether any zone inside is selected. Select a zone under the
+device name or drag its box
 to the fan or strip's position. Click **Zone name** in the inspector or press
 `F2` on the canvas. Enter up to 64 characters and press Enter to save, or clear
 the field and press Enter to restore the plugin name. Placement resets and
@@ -176,6 +182,8 @@ the active profile. Applying any profile discards those changes.
 | Selection | Ctrl+Click | Select clicked group member |
 | Selection | Ctrl+G | Group selected items |
 | Selection | Ctrl+Shift+G | Ungroup selected groups |
+| Selection | Right | Unfold zones in device list |
+| Selection | Left | Fold zones in device list |
 | Selection | Escape | Deselect |
 | View | Ctrl++ | Zoom in |
 | View | Ctrl+- | Zoom out |

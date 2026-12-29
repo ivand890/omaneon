@@ -2421,15 +2421,18 @@ export function Shutdown() {}
         client.undoLayout();
         QTRY_COMPARE(snapshot(), unplugged);
         // The zone with a saved placement stays on the canvas and can be edited.
+        editor.select("virtual:1", "right");
+        QCOMPARE(editor.selectedZone(), "right");
+        QCOMPARE(editor.selectedName(), "Omaneon Virtual Strip · Right");
+        bool foundRight = false;
         for (const auto &value : editor.rows()) {
             const auto row = value.toMap();
             if (row["zone"] == "right") {
                 QCOMPARE(row["empty"], false);
+                foundRight = true;
             }
         }
-        editor.select("virtual:1", "right");
-        QCOMPARE(editor.selectedZone(), "right");
-        QCOMPARE(editor.selectedName(), "Omaneon Virtual Strip · Right");
+        QVERIFY(foundRight);
         editor.manipulate("rotate", 15, 0);
         QTRY_COMPARE(client.m_layoutPending, 0);
         QCOMPARE(call(socket, "layout.zones")["result"].toObject()["virtual:1"].toObject()["zones"]
@@ -2755,6 +2758,9 @@ private:
         action([&] { click("splitButton"); });
         QVERIFY(editor->split());
         QCOMPARE(zones()["split"], true);
+        // action() ends with redo, which starts folded; unfold through the row arrow.
+        QCOMPARE(editor->rows().size(), 1);
+        click("lightsFold-virtual:0");
         QCOMPARE(editor->rows().size(), 3);
         QVERIFY(item("inspectorDeviceBrightness")->isVisible());
         QVERIFY(item("setupDeviceButton")->isVisible());
@@ -5408,6 +5414,411 @@ private slots:
         QTRY_VERIFY(!window->property("helpVisible").toBool());
 
         QVERIFY(!quitTriggered);
+        for (const auto &warning : warnings) {
+            qDebug().noquote() << warning.toString();
+        }
+        QVERIFY(warnings.isEmpty());
+    }
+
+    void windowDeviceListFold()
+    {
+        const auto previousDirection = QGuiApplication::layoutDirection();
+        const auto restoreDirection = qScopeGuard([&] {
+            QGuiApplication::setLayoutDirection(previousDirection);
+        });
+
+        QTemporaryDir runtime("/tmp/omfl.XXXXXX");
+        QTemporaryDir plugins;
+        write(plugins.filePath("zoned-controller.js"), R"JS(
+// Source: original virtual test plugin for Omaneon UI fold tests; no external protocol.
+export function Name() { return "Nollie 8 v2"; }
+export function Publisher() { return "Omaneon"; }
+export function Type() { return "virtual"; }
+export function Size() { return [2, 8]; }
+export function LedNames() {
+    const names = [];
+    for (let ch = 1; ch <= 8; ++ch) {
+        if (ch <= 4) {
+            names.push("Ch" + ch + " LED 1", "Ch" + ch + " LED 2");
+        }
+    }
+    return names;
+}
+export function LedPositions() {
+    const pos = [];
+    for (let ch = 0; ch < 4; ++ch) {
+        pos.push([0, ch], [1, ch]);
+    }
+    return pos;
+}
+export function Zones() {
+    const zones = [];
+    let index = 0;
+    for (let ch = 1; ch <= 8; ++ch) {
+        const leds = ch <= 4 ? [index++, index++] : [];
+        const positions = ch <= 4 ? [[0, 0], [1, 0]] : [];
+        zones.push({
+            id: "ch" + ch,
+            name: "Channel " + ch,
+            size: [ch <= 4 ? 2 : 1, 1],
+            leds,
+            positions
+        });
+    }
+    return zones;
+}
+let role = 0;
+export function Initialize() {
+    const reply = device.read(1, 0);
+    role = reply.length > 0 ? reply[0] : 0;
+    const names = [
+        "Nollie 8 v2",
+        "MSI MPG Z690 CARBON WIFI (Mystic Light)",
+        "ASUS Aura GPU (NVIDIA, ENE)",
+        "Aula F75",
+        "Logitech G502 HERO",
+        "Logitech G733"
+    ];
+    device.name = names[role] || "Nollie 8 v2";
+}
+export function Render() {}
+export function Shutdown() {}
+)JS");
+
+        VirtualEnumerator enumerator(6);
+        for (int i = 0; i < 6; ++i) {
+            QVERIFY(enumerator.queueReadReply(QString("virtual:%1").arg(i), QByteArray(1, char(i))));
+        }
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QTRY_COMPARE(call(socket, "devices.list")["result"].toArray().size(), 6);
+        QVERIFY(call(socket, "effect.set", {{"id", "rainbow"}}).contains("result"));
+
+        // Split virtual:0 and virtual:5 before the window opens (and give distinct placements).
+        QVERIFY(call(socket, "layout.split", {{"id", "virtual:0"}}).contains("result"));
+        QVERIFY(call(socket, "layout.split", {{"id", "virtual:5"}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch1"},
+            {"placement", Layout::json({0.05, 0.08, 0.28, 0.16, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch2"},
+            {"placement", Layout::json({0.05, 0.30, 0.28, 0.16, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:5"}, {"zone", "ch1"},
+            {"placement", Layout::json({0.62, 0.72, 0.30, 0.18, 0})}}).contains("result"));
+
+        QVERIFY(QDir(runtime.path()).mkpath("theme"));
+        write(runtime.filePath("theme/colors.toml"),
+            "mode = \"dark\"\naccent = \"#7aa2f7\"\nselection = \"#292e42\"\nmuted = \"#414868\"\n"
+            "background = \"#1a1b26\"\nlighter_background = \"#24283b\"\nforeground = \"#c0caf5\"\n"
+            "dark_foreground = \"#565f89\"\nred = \"#f7768e\"\nyellow = \"#e0af68\"\n");
+        Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+        Translator translator(runtime.filePath("language"), runtime.path());
+        qApp->installTranslator(&translator);
+        const auto removeTranslator = qScopeGuard([&] { qApp->removeTranslator(&translator); });
+
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(50);
+
+        QQmlApplicationEngine engine;
+        connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+        QList<QQmlError> warnings;
+        connect(&engine, &QQmlEngine::warnings, this,
+                [&](const QList<QQmlError> &errors) { warnings.append(errors); });
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1160, 800);
+
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        QTRY_COMPARE_WITH_TIMEOUT(client.devices().size(), 6, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.previewImage().isNull(), 10000);
+        QTRY_COMPARE(editor->rows().size(), 6);
+
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = findItem(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        const auto clickItem = [&](const QString &name) {
+            auto *target = findItem(window->contentItem(), name);
+            QVERIFY2(target, qPrintable("Missing item: " + name));
+            QTRY_VERIFY2(target->isVisible(), qPrintable("Hidden item: " + name));
+            const auto pt = target->mapToScene(target->boundingRect().center()).toPoint();
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
+        };
+        const QString shotDir = qEnvironmentVariable("OMANEON_FOLD_SHOT_DIR");
+        const auto grabShot = [&](const QString &name) {
+            if (shotDir.isEmpty()) {
+                return;
+            }
+            QVERIFY(QDir().mkpath(shotDir));
+            QTest::mouseMove(window, {1, 1});
+            QTest::qWait(140);
+            QVERIFY(window->grabWindow().save(QDir(shotDir).filePath(name)));
+        };
+
+        // 1. Pre-split devices start folded; non-split devices have no arrow.
+        auto *dev0 = findItem(window->contentItem(), "lightsDevice-virtual:0");
+        auto *fold0 = findItem(window->contentItem(), "lightsFold-virtual:0");
+        auto *count0 = findItem(window->contentItem(), "lightsFoldCount-virtual:0");
+        auto *sel0 = findItem(window->contentItem(), "lightsFoldSelected-virtual:0");
+        auto *fold1 = findItem(window->contentItem(), "lightsFold-virtual:1");
+        QVERIFY(dev0 && fold0 && count0 && sel0 && fold1);
+        QVERIFY(fold0->isVisible());
+        QVERIFY(!fold1->isVisible());
+        QVERIFY(count0->isVisible());
+        QCOMPARE(count0->property("text").toString(), QString("8 zones"));
+        QVERIFY(!sel0->isVisible());
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        auto *fold0Content = fold0->property("contentItem").value<QQuickItem *>();
+        QVERIFY(fold0Content);
+        QCOMPARE(fold0Content->property("text").toString(), QString("▸"));
+        auto *fold0Acc = QAccessible::queryAccessibleInterface(fold0);
+        QVERIFY(fold0Acc);
+        QCOMPARE(fold0Acc->text(QAccessible::Name), QString("Show zones for Nollie 8 v2"));
+        grabShot("fold-folded-1160x800.png");
+
+        // 2. Clicking the arrow unfolds without changing selection; clicking rest of row selects device.
+        QVERIFY(editor->selected().isEmpty());
+        clickItem("lightsFold-virtual:0");
+        QCOMPARE(editor->rows().size(), 14);
+        QVERIFY(editor->selected().isEmpty());
+        QCOMPARE(fold0Content->property("text").toString(), QString("▾"));
+        QCOMPARE(fold0Acc->text(QAccessible::Name), QString("Hide zones for Nollie 8 v2"));
+        QVERIFY(!count0->isVisible());
+        auto *zone1 = findItem(window->contentItem(), "lightsZone-virtual:0-ch1");
+        auto *zone8 = findItem(window->contentItem(), "lightsZone-virtual:0-ch8");
+        auto *dev1 = findItem(window->contentItem(), "lightsDevice-virtual:1");
+        QVERIFY(zone1 && zone8 && dev1);
+        QVERIFY(zone1->isVisible() && zone1->isEnabled());
+        QVERIFY(zone8->isVisible() && !zone8->isEnabled());
+        QTest::qWait(50);
+        // Inserted zones sit visually between device 0 and device 1.
+        QVERIFY(dev0->mapToScene({0, 0}).y() < zone1->mapToScene({0, 0}).y());
+        QVERIFY(zone1->mapToScene({0, 0}).y() < zone8->mapToScene({0, 0}).y());
+        QVERIFY(zone8->mapToScene({0, 0}).y() < dev1->mapToScene({0, 0}).y());
+        grabShot("fold-unfolded-1160x800.png");
+
+        // Clicking the rest of the row selects the device without re-folding.
+        clickItem("lightsDevice-virtual:0");
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QVERIFY(editor->selectedZone().isEmpty());
+        QCOMPARE(editor->rows().size(), 14);
+
+        // The strip below the arrow belongs to the row, so it selects instead of doing nothing.
+        clickItem("lightsDevice-virtual:1");
+        QCOMPARE(editor->selected(), QString("virtual:1"));
+        QVERIFY(dev0->height() > fold0->y() + fold0->height() + 4);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          dev0->mapToScene({fold0->x() + fold0->width() / 2, dev0->height() - 3}).toPoint());
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QCOMPARE(editor->rows().size(), 14);
+
+        // 3. Keyboard Left/Right on the focused row folds and unfolds without recreating delegates.
+        QPointer<QQuickItem> dev0Ptr = dev0;
+        dev0->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(dev0->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Left);
+        QCOMPARE(editor->rows().size(), 6);
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:0"), dev0Ptr.data());
+        QVERIFY(dev0Ptr->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(editor->rows().size(), 14);
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:0"), dev0Ptr.data());
+        QVERIFY(dev0Ptr->hasActiveFocus());
+
+        // Left on a focused zone row returns focus to its parent device row.
+        auto *zone2 = findItem(window->contentItem(), "lightsZone-virtual:0-ch2");
+        QVERIFY(zone2);
+        zone2->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(zone2->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Left);
+        QVERIFY(dev0Ptr->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Left);
+        QCOMPARE(editor->rows().size(), 6);
+
+        // 4. Splitting in the window unfolds; undo/redo, profile apply, and CLI split start folded.
+        clickItem("lightsDevice-virtual:1");
+        QCOMPARE(editor->selected(), QString("virtual:1"));
+        clickItem("splitButton");
+        QTRY_VERIFY(editor->split());
+        QCOMPARE(editor->rows().size(), 14);
+        QVERIFY(findItem(window->contentItem(), "lightsZone-virtual:1-ch1"));
+        // Rejoin, then undo to restore split -> starts folded.
+        clickItem("splitButton");
+        QTRY_VERIFY(!editor->split());
+        QCOMPARE(editor->rows().size(), 6);
+        editor->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QTRY_VERIFY(editor->split());
+        QCOMPARE(editor->rows().size(), 6);
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:1-ch1"));
+        // Save profile with virtual:1 split, rejoin, then apply profile -> starts folded.
+        client.profile("save", "FoldCheck");
+        QTRY_VERIFY(!client.profileBusy());
+        clickItem("splitButton");
+        QTRY_VERIFY(!editor->split());
+        client.profile("apply", "FoldCheck");
+        QTRY_VERIFY(!client.profileBusy() && editor->split());
+        QCOMPARE(editor->rows().size(), 6);
+        // External CLI/socket split on virtual:2 starts folded.
+        QVERIFY(call(socket, "layout.split", {{"id", "virtual:2"}}).contains("result"));
+        QTRY_VERIFY(findItem(window->contentItem(), "lightsFold-virtual:2")->isVisible());
+        QCOMPARE(editor->rows().size(), 6);
+
+        // Splitting with S in the middle of a drag also unfolds the new zones.
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:4"},
+            {"placement", Layout::json({0.40, 0.10, 0.14, 0.14, 0})}}).contains("result"));
+        clickItem("lightsDevice-virtual:4");
+        QCOMPARE(editor->selected(), QString("virtual:4"));
+        QTRY_VERIFY(!client.layout().value("virtual:4").toMap().value("automatic").toBool());
+        const auto dragStart = editor->mapToScene(
+            QPointF(editor->width() * 0.47, editor->height() * 0.17)).toPoint();
+        const auto beforeDrag = client.layout().value("virtual:4").toMap().value("x").toDouble();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, dragStart);
+        QTest::mouseMove(window, dragStart + QPoint(30, 0));
+        QTest::mouseMove(window, dragStart + QPoint(60, 0));
+        QVERIFY(client.layout().value("virtual:4").toMap().value("x").toDouble() > beforeDrag);
+        QTest::keyClick(window, Qt::Key_S);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, dragStart + QPoint(60, 0));
+        QTRY_VERIFY(editor->split());
+        QCOMPARE(editor->rows().size(), 14);
+        QVERIFY(findItem(window->contentItem(), "lightsZone-virtual:4-ch1"));
+        clickItem("lightsDevice-virtual:4");
+        clickItem("splitButton");
+        QTRY_VERIFY(!editor->split());
+        QCOMPARE(editor->rows().size(), 6);
+
+        // 5. Selecting a zone on the canvas unfolds its device and scrolls to reveal the row.
+        auto *scroll = findItem(window->contentItem(), "lightsDevicesScroll");
+        QVERIFY(scroll);
+        auto *flick = scroll->property("contentItem").value<QQuickItem *>();
+        QVERIFY(flick);
+        // Scroll to the top while virtual:5 (at the bottom) is folded.
+        flick->setProperty("contentY", 0.0);
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:5-ch1"));
+        const auto canvasZone5 = editor->mapToScene(QPointF(editor->width() * 0.77, editor->height() * 0.81)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, canvasZone5);
+        QCOMPARE(editor->selected(), QString("virtual:5"));
+        QCOMPARE(editor->selectedZone(), QString("ch1"));
+        auto *zone5 = findItem(window->contentItem(), "lightsZone-virtual:5-ch1");
+        QVERIFY(zone5 && zone5->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const auto scrollRect = scroll->mapRectToScene(scroll->boundingRect());
+            const auto zoneRect = zone5->mapRectToScene(zone5->boundingRect());
+            return zoneRect.top() >= scrollRect.top() - 1.0
+                && zoneRect.bottom() <= scrollRect.bottom() + 1.0;
+        })(), 2000);
+
+        // Tab to a zone of folded virtual:0 unfolds virtual:0 and scrolls back up to it.
+        editor->setSelected({});
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        editor->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Tab);
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QCOMPARE(editor->selectedZone(), QString("ch1"));
+        auto *tabZone = findItem(window->contentItem(), "lightsZone-virtual:0-ch1");
+        QVERIFY(tabZone && tabZone->isVisible());
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const auto scrollRect = scroll->mapRectToScene(scroll->boundingRect());
+            const auto zoneRect = tabZone->mapRectToScene(tabZone->boundingRect());
+            return zoneRect.top() >= scrollRect.top() - 1.0
+                && zoneRect.bottom() <= scrollRect.bottom() + 1.0;
+        })(), 2000);
+
+        // 6. Folding a device with a selected zone keeps selection and shows non-color indicator.
+        clickItem("lightsFold-virtual:0");
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QCOMPARE(editor->selectedZone(), QString("ch1"));
+        QVERIFY(count0->isVisible());
+        QCOMPARE(count0->property("text").toString(), QString("8 zones"));
+        QVERIFY(sel0->isVisible());
+        auto *sel0Label = sel0->childItems().isEmpty() ? nullptr : sel0->childItems().first();
+        QVERIFY(sel0Label);
+        QCOMPARE(sel0Label->property("text").toString(), QString("1 selected"));
+        auto *dev0Acc = QAccessible::queryAccessibleInterface(dev0);
+        QVERIFY(dev0Acc);
+        QVERIFY(dev0Acc->text(QAccessible::Name).contains("8 zones"));
+        QVERIFY(dev0Acc->text(QAccessible::Name).contains("1 selected"));
+        grabShot("fold-selected-1160x800.png");
+
+        // 7. Periodic refresh neither unfolds a folded device nor loses keyboard focus or scroll.
+        dev0->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(dev0->hasActiveFocus());
+        const qreal savedScrollY = flick->property("contentY").toReal();
+        QSignalSpy refreshes(&client, &DaemonClient::changed);
+        // Also change another device externally so clientChanged() actually rebuilds m_baseRows.
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:3"},
+            {"placement", Layout::json({0.35, 0.55, 0.2, 0.15, 0})}}).contains("result"));
+        QTRY_VERIFY(refreshes.size() >= 6);
+        QTest::qWait(120);
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:0"), dev0Ptr.data());
+        QVERIFY(dev0Ptr->hasActiveFocus());
+        QCOMPARE(flick->property("contentY").toReal(), savedScrollY);
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QCOMPARE(editor->selectedZone(), QString("ch1"));
+
+        // 8. Compact layout (640 x 460): arrow folds/unfolds without switching tab; rest of row switches.
+        window->resize(640, 460);
+        QTest::qWait(120);
+        clickItem("compactTabDevices");
+        QTest::qWait(100);
+        QCOMPARE(window->property("compactTab").toString(), QString("devices"));
+        QVERIFY(fold0->isVisible() && count0->isVisible() && sel0->isVisible());
+        grabShot("fold-compact-640x460.png");
+        clickItem("lightsFold-virtual:0");
+        QCOMPARE(window->property("compactTab").toString(), QString("devices"));
+        QVERIFY(findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        clickItem("lightsFold-virtual:0");
+        QCOMPARE(window->property("compactTab").toString(), QString("devices"));
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        clickItem("lightsDevice-virtual:0");
+        QCOMPARE(window->property("compactTab").toString(), QString("inspector"));
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QVERIFY(editor->selectedZone().isEmpty());
+
+        // 9. Right-to-left layout: arrow and keyboard mirror cleanly.
+        window->resize(1160, 800);
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        QTest::qWait(120);
+        QVERIFY(fold0->isVisible());
+        QCOMPARE(fold0Content->property("text").toString(), QString("◂"));
+        const auto dev0Rect = dev0->mapRectToScene(dev0->boundingRect());
+        const auto fold0Rect = fold0->mapRectToScene(fold0->boundingRect());
+        QVERIFY(fold0Rect.center().x() > dev0Rect.center().x());
+        dev0->forceActiveFocus(Qt::TabFocusReason);
+        // In RTL, Left unfolds and Right folds.
+        QTest::keyClick(window, Qt::Key_Left);
+        auto *rtlZone = findItem(window->contentItem(), "lightsZone-virtual:0-ch1");
+        QVERIFY(rtlZone && rtlZone->isVisible());
+        QCOMPARE(fold0Content->property("text").toString(), QString("▾"));
+        QCOMPARE(fold0Acc->text(QAccessible::Name), QString("Hide zones for Nollie 8 v2"));
+        QTest::qWait(60);
+        QVERIFY(rtlZone->mapRectToScene(rtlZone->boundingRect()).right() < dev0Rect.right() - 8.0);
+        grabShot("fold-rtl-1160x800.png");
+        QTest::keyClick(window, Qt::Key_Right);
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        QCOMPARE(fold0Content->property("text").toString(), QString("◂"));
+
         for (const auto &warning : warnings) {
             qDebug().noquote() << warning.toString();
         }

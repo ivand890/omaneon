@@ -2,6 +2,7 @@
 #include "daemonclient.h"
 #include "layout.h"
 #include "translator.h"
+#include <QAbstractItemModel>
 #include <QPointer>
 #include <QQuickPaintedItem>
 #include <QImage>
@@ -23,6 +24,7 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
+    Q_PROPERTY(QAbstractItemModel *rowModel READ rowModel CONSTANT)
     Q_PROPERTY(QVariantMap placement READ placement NOTIFY changed)
     Q_PROPERTY(bool absent READ absent NOTIFY changed)
     Q_PROPERTY(QColor accent MEMBER m_accent NOTIFY changed)
@@ -54,6 +56,10 @@ public:
     Q_INVOKABLE void isolate();
     Q_INVOKABLE void extend(bool skip);
     QVariantList rows() const { return m_rows; }
+    QAbstractItemModel *rowModel() const;
+    Q_INVOKABLE bool isFolded(const QString &key) const;
+    Q_INVOKABLE void setFolded(const QString &key, bool folded);
+    Q_INVOKABLE void toggleFolded(const QString &key);
     Q_INVOKABLE void select(const QString &id, const QString &zone);
     Q_INVOKABLE void toggleSplit();
     Q_INVOKABLE void resetSelection();
@@ -75,6 +81,7 @@ signals:
     void changed();
     void selectedChanged();
     void rowsChanged();
+    void revealRequested(const QString &rowKey);
     void viewChanged();
     void hoverChanged();
 protected:
@@ -89,6 +96,10 @@ protected:
     void wheelEvent(QWheelEvent *event) override;
 private:
     using Target = Layout::Target;
+    class RowModel;
+    static QString deviceFoldKey(const QString &id);
+    static QString targetRowKey(const Target &target);
+    void unfoldForTarget(const Target &target);
     void selectTarget(const Target &target, bool toggle = false, bool single = false);
     void setSelection(QList<Target> targets, Target primary);
     void updateRows();
@@ -123,6 +134,9 @@ private:
     QVariantMap m_entries;
     QVariantList m_devices;
     QVariantList m_rows;
+    RowModel *m_rowModel = nullptr;
+    QSet<QString> m_expanded;
+    QSet<QString> m_foldableKeys;
     QSet<QString> m_zoned;
     QMap<Target, QString> m_zoneNames;
     Layout::Items m_placements;

@@ -566,6 +566,50 @@ ApplicationWindow {
                     anchors.bottom: parent.bottom
                     width: lightsWorkspace.sidebarWidth
 
+                    property string pendingRevealKey: ""
+                    function findDeviceRow(rowKey) {
+                        for (let i = 0; i < lightsDevicesRepeater.count; ++i) {
+                            const delegate = lightsDevicesRepeater.itemAt(i)
+                            if (delegate && delegate.modelData.rowKey === rowKey)
+                                return delegate
+                        }
+                        return null
+                    }
+                    function revealPendingRow() {
+                        if (!pendingRevealKey || !lightsDevicesScroll.visible)
+                            return
+                        const target = findDeviceRow(pendingRevealKey)
+                        if (target && target.visible)
+                            lightsDevicesScroll.reveal(target)
+                    }
+                    function clearPendingReveal() {
+                        pendingRevealKey = ""
+                        revealSettleTimer.stop()
+                    }
+                    Timer {
+                        id: revealSettleTimer
+                        interval: 80
+                        onTriggered: {
+                            lightsDevicesPanel.revealPendingRow()
+                            lightsDevicesPanel.pendingRevealKey = ""
+                        }
+                    }
+                    Connections {
+                        target: editor
+                        function onRevealRequested(rowKey) {
+                            lightsDevicesPanel.pendingRevealKey = rowKey
+                            Qt.callLater(lightsDevicesPanel.revealPendingRow)
+                            revealSettleTimer.restart()
+                        }
+                    }
+                    Connections {
+                        target: lightsDevicesScroll.contentItem
+                        ignoreUnknownSignals: true
+                        function onMovementStarted() {
+                            lightsDevicesPanel.clearPendingReveal()
+                        }
+                    }
+
                     ColumnLayout {
                         anchors.fill: parent
                         spacing: 0
@@ -601,8 +645,13 @@ ApplicationWindow {
                             verticalInset: 4
 
                             ColumnLayout {
+                                id: lightsDevicesColumn
                                 width: lightsDevicesScroll.availableWidth
                                 spacing: 2
+                                onHeightChanged: {
+                                    if (lightsDevicesPanel.pendingRevealKey)
+                                        Qt.callLater(lightsDevicesPanel.revealPendingRow)
+                                }
 
                                 Label {
                                     visible: editor.rows.length === 0
@@ -614,102 +663,263 @@ ApplicationWindow {
                                 }
 
                                 Repeater {
-                                    model: editor.rows.length
-                                    Button {
+                                    id: lightsDevicesRepeater
+                                    model: editor.rowModel
+                                    FocusScope {
                                         id: lightsDevItem
-                                        required property int index
-                                        readonly property var modelData: editor.rows[index] ?? ({})
+                                        required property var row
+                                        readonly property var modelData: row ?? ({})
+                                        readonly property bool rtl: Qt.application.layoutDirection === Qt.RightToLeft
                                         readonly property bool isZone: !!modelData.zone
+                                        readonly property bool foldable: !!modelData.foldable
+                                        readonly property bool folded: !!modelData.folded
+                                        readonly property int childCount: modelData.childCount ?? 0
+                                        readonly property int selectedChildCount: modelData.selectedChildCount ?? 0
+                                        readonly property bool hasSelectedChild: !!modelData.hasSelectedChild
                                         readonly property bool selected: !!modelData.selected
                                         readonly property string label: modelData.customName || win.dynamicText(modelData.name)
                                         readonly property bool hasError: (modelData.error || "").length > 0
+                                        readonly property string zoneCountText: qsTr("%n zones", "", childCount)
+                                        readonly property string selectedChildText: qsTr("%n selected", "", selectedChildCount)
+                                        readonly property string accessibleRowName: {
+                                            if (foldable && folded) {
+                                                return hasSelectedChild
+                                                    ? qsTr("%1 · %2 · %3").arg(label).arg(zoneCountText).arg(selectedChildText)
+                                                    : qsTr("%1 · %2").arg(label).arg(zoneCountText)
+                                            }
+                                            if (modelData.group)
+                                                return qsTr("%1 · %2").arg(label).arg(modelData.group)
+                                            if (modelData.empty && modelData.connected)
+                                                return qsTr("%1 (empty)").arg(label)
+                                            return label
+                                        }
                                         objectName: isZone ? "lightsZone-" + modelData.id + "-" + modelData.zone
                                                            : "lightsDevice-" + modelData.id
                                         enabled: !modelData.empty
-                                        onSelectedChanged: {
-                                            if (selected) Qt.callLater(lightsDevicesScroll.reveal, lightsDevItem)
-                                        }
-                                        onVisibleChanged: {
-                                            if (visible && selected) Qt.callLater(lightsDevicesScroll.reveal, lightsDevItem)
-                                        }
-                                        flat: true
-                                        topInset: 0
-                                        bottomInset: 0
-                                        leftInset: 0
-                                        rightInset: 0
-                                        topPadding: 6
-                                        bottomPadding: 6
-                                        leftPadding: 10
-                                        rightPadding: 10
+                                        opacity: modelData.state === "absent" ? 0.6 : 1.0
                                         Layout.fillWidth: true
                                         Layout.leftMargin: isZone ? 18 : 0
-                                        opacity: modelData.state === "absent" ? 0.6 : 1.0
-                                        Accessible.name: modelData.group ? qsTr("%1 · %2").arg(label).arg(modelData.group)
-                                            : modelData.empty && modelData.connected ? qsTr("%1 (empty)").arg(label) : label
-                                        onClicked: {
-                                            editor.select(modelData.id, modelData.zone)
-                                            if (win.compact)
-                                                win.compactTab = "inspector"
+                                        implicitHeight: rowFrame.implicitHeight
+                                        Accessible.role: Accessible.ListItem
+                                        Accessible.name: accessibleRowName
+                                        onVisibleChanged: {
+                                            if (visible && selected)
+                                                Qt.callLater(lightsDevicesScroll.reveal, lightsDevItem)
                                         }
-                                        background: Rectangle {
+                                        onYChanged: {
+                                            if (lightsDevicesPanel.pendingRevealKey === modelData.rowKey)
+                                                Qt.callLater(lightsDevicesPanel.revealPendingRow)
+                                        }
+                                        onHeightChanged: {
+                                            if (lightsDevicesPanel.pendingRevealKey === modelData.rowKey)
+                                                Qt.callLater(lightsDevicesPanel.revealPendingRow)
+                                        }
+
+                                        Rectangle {
+                                            id: rowFrame
+                                            anchors.fill: parent
+                                            implicitHeight: devItemRow.implicitHeight
                                             radius: Math.max(4, theme.radius)
                                             color: lightsDevItem.selected ? theme.selection
-                                                : (lightsDevItem.hovered ? theme.surface : "transparent")
-                                            border.width: lightsDevItem.visualFocus ? 2
-                                                : editor.selectionCount > 1 && editor.selected === lightsDevItem.modelData.id
-                                                && editor.selectedZone === lightsDevItem.modelData.zone ? 1 : 0
+                                                : (lightsDevItem.folded && lightsDevItem.hasSelectedChild
+                                                    ? Qt.alpha(theme.selection, 0.55)
+                                                    : (mainRowButton.hovered ? theme.surface : "transparent"))
+                                            border.width: mainRowButton.visualFocus ? 2
+                                                : (lightsDevItem.folded && lightsDevItem.hasSelectedChild)
+                                                    || (editor.selectionCount > 1 && editor.selected === lightsDevItem.modelData.id
+                                                        && editor.selectedZone === lightsDevItem.modelData.zone) ? 1 : 0
                                             border.color: theme.accent
-                                        }
-                                        contentItem: RowLayout {
-                                            id: devItemRow
-                                            spacing: 6
-                                            ColumnLayout {
-                                                Layout.fillWidth: true
-                                                spacing: 1
-                                                Label {
-                                                    text: lightsDevItem.label
-                                                    textFormat: Text.PlainText
-                                                    color: lightsDevItem.selected ? theme.accentText : theme.foreground
-                                                    font.bold: lightsDevItem.selected
-                                                    font.pixelSize: 13
-                                                    elide: Text.ElideRight
-                                                    Layout.fillWidth: true
-                                                }
-                                                Label {
-                                                    visible: !!lightsDevItem.modelData.group
-                                                    textFormat: Text.PlainText
-                                                    text: qsTr("Group · %1").arg(lightsDevItem.modelData.group ?? "")
-                                                    color: theme.secondaryText
-                                                    font.pixelSize: 11
-                                                    elide: Text.ElideRight
-                                                    Layout.fillWidth: true
-                                                }
-                                                Label {
-                                                    visible: !lightsDevItem.isZone
-                                                    textFormat: Text.PlainText
-                                                    text: !lightsDevItem.modelData.connected ? qsTr("Not connected")
-                                                        : lightsDevItem.hasError
-                                                        ? qsTr("Device error: %1").arg(win.errorText(lightsDevItem.modelData.error))
-                                                        : win.deviceStateText(lightsDevItem.modelData.state)
-                                                    color: lightsDevItem.hasError ? theme.error : theme.secondaryText
-                                                    font.pixelSize: 11
-                                                    elide: Text.ElideRight
-                                                    Layout.fillWidth: true
-                                                }
+
+                                            // The arrow is shorter than the row; the strip below it still selects.
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: mainRowButton.click()
                                             }
-                                            Label {
-                                                visible: !!lightsDevItem.modelData.empty && lightsDevItem.modelData.connected
-                                                text: qsTr("Empty")
-                                                color: theme.secondaryText
-                                                font.pixelSize: 11
-                                            }
-                                            Rectangle {
-                                                width: 6
-                                                height: 6
-                                                radius: 3
-                                                color: theme.accent
-                                                visible: !lightsDevItem.isZone && win.hasOutputOverrides(lightsDevItem.modelData.id)
-                                                Accessible.name: qsTr("Customized output")
+
+                                            // Keep the fold arrow and the row button as sibling controls so fast
+                                            // repeated clicks on the arrow never leak double-clicks to row selection.
+                                            RowLayout {
+                                                id: devItemRow
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                spacing: 0
+
+                                                Button {
+                                                    id: foldButton
+                                                    objectName: "lightsFold-" + lightsDevItem.modelData.id
+                                                    visible: lightsDevItem.foldable
+                                                    flat: true
+                                                    focusPolicy: Qt.NoFocus
+                                                    topInset: 0
+                                                    bottomInset: 0
+                                                    leftInset: 0
+                                                    rightInset: 0
+                                                    padding: 0
+                                                    implicitWidth: win.compact ? 28 : 24
+                                                    implicitHeight: win.compact ? 28 : 24
+                                                    Layout.alignment: Qt.AlignTop
+                                                    Layout.topMargin: 3
+                                                    Layout.leftMargin: 3
+                                                    Accessible.role: Accessible.Button
+                                                    Accessible.name: lightsDevItem.folded
+                                                        ? qsTr("Show zones for %1").arg(lightsDevItem.label)
+                                                        : qsTr("Hide zones for %1").arg(lightsDevItem.label)
+                                                    onClicked: {
+                                                        lightsDevicesPanel.clearPendingReveal()
+                                                        mainRowButton.forceActiveFocus(Qt.MouseFocusReason)
+                                                        editor.toggleFolded(lightsDevItem.modelData.foldKey)
+                                                    }
+                                                    background: Rectangle {
+                                                        radius: Math.max(4, theme.radius)
+                                                        color: foldButton.hovered ? theme.selection : "transparent"
+                                                    }
+                                                    contentItem: Label {
+                                                        text: !lightsDevItem.folded ? qsTr("▾")
+                                                            : (lightsDevItem.rtl ? qsTr("◂") : qsTr("▸"))
+                                                        color: lightsDevItem.selected || (lightsDevItem.folded && lightsDevItem.hasSelectedChild)
+                                                            ? theme.accentText : theme.secondaryText
+                                                        font.pixelSize: win.compact ? 20 : 18
+                                                        horizontalAlignment: Text.AlignHCenter
+                                                        verticalAlignment: Text.AlignVCenter
+                                                    }
+                                                }
+
+                                                Button {
+                                                    id: mainRowButton
+                                                    focus: true
+                                                    flat: true
+                                                    Layout.fillWidth: true
+                                                    topInset: 0
+                                                    bottomInset: 0
+                                                    leftInset: 0
+                                                    rightInset: 0
+                                                    topPadding: 6
+                                                    bottomPadding: 6
+                                                    // Physical paddings do not mirror in Controls, so tighten the arrow's edge explicitly.
+                                                    leftPadding: lightsDevItem.foldable && !lightsDevItem.rtl ? 4 : 10
+                                                    rightPadding: lightsDevItem.foldable && lightsDevItem.rtl ? 4 : 10
+                                                    Accessible.name: lightsDevItem.accessibleRowName
+                                                    onClicked: {
+                                                        editor.select(lightsDevItem.modelData.id, lightsDevItem.modelData.zone)
+                                                        if (win.compact)
+                                                            win.compactTab = "inspector"
+                                                    }
+                                                    Keys.onPressed: event => {
+                                                        const expandKey = lightsDevItem.rtl ? Qt.Key_Left : Qt.Key_Right
+                                                        const collapseKey = lightsDevItem.rtl ? Qt.Key_Right : Qt.Key_Left
+                                                        if (lightsDevItem.foldable && event.key === expandKey) {
+                                                            lightsDevicesPanel.clearPendingReveal()
+                                                            if (lightsDevItem.folded)
+                                                                editor.setFolded(lightsDevItem.modelData.foldKey, false)
+                                                            event.accepted = true
+                                                        } else if (lightsDevItem.foldable && event.key === collapseKey) {
+                                                            lightsDevicesPanel.clearPendingReveal()
+                                                            if (!lightsDevItem.folded)
+                                                                editor.setFolded(lightsDevItem.modelData.foldKey, true)
+                                                            event.accepted = true
+                                                        } else if (lightsDevItem.modelData.parentFoldKey && event.key === collapseKey) {
+                                                            const parentRow = lightsDevicesPanel.findDeviceRow(lightsDevItem.modelData.parentFoldKey)
+                                                            if (parentRow)
+                                                                parentRow.forceActiveFocus(Qt.TabFocusReason)
+                                                            event.accepted = true
+                                                        }
+                                                    }
+                                                    background: Item {}
+                                                    contentItem: RowLayout {
+                                                        spacing: 6
+                                                        ColumnLayout {
+                                                            Layout.fillWidth: true
+                                                            spacing: 1
+                                                            Label {
+                                                                text: lightsDevItem.label
+                                                                textFormat: Text.PlainText
+                                                                color: lightsDevItem.selected ? theme.accentText : theme.foreground
+                                                                font.bold: lightsDevItem.selected
+                                                                font.pixelSize: 13
+                                                                elide: Text.ElideRight
+                                                                horizontalAlignment: Text.AlignLeft
+                                                                Layout.fillWidth: true
+                                                            }
+                                                            Label {
+                                                                visible: !!lightsDevItem.modelData.group
+                                                                textFormat: Text.PlainText
+                                                                text: qsTr("Group · %1").arg(lightsDevItem.modelData.group ?? "")
+                                                                color: theme.secondaryText
+                                                                font.pixelSize: 11
+                                                                elide: Text.ElideRight
+                                                                horizontalAlignment: Text.AlignLeft
+                                                                Layout.fillWidth: true
+                                                            }
+                                                            Label {
+                                                                visible: !lightsDevItem.isZone
+                                                                textFormat: Text.PlainText
+                                                                text: !lightsDevItem.modelData.connected ? qsTr("Not connected")
+                                                                    : lightsDevItem.hasError
+                                                                    ? qsTr("Device error: %1").arg(win.errorText(lightsDevItem.modelData.error))
+                                                                    : win.deviceStateText(lightsDevItem.modelData.state)
+                                                                color: lightsDevItem.hasError ? theme.error : theme.secondaryText
+                                                                font.pixelSize: 11
+                                                                elide: Text.ElideRight
+                                                                horizontalAlignment: Text.AlignLeft
+                                                                Layout.fillWidth: true
+                                                            }
+                                                            RowLayout {
+                                                                visible: lightsDevItem.foldable && lightsDevItem.folded
+                                                                Layout.fillWidth: true
+                                                                Layout.topMargin: 2
+                                                                spacing: 6
+                                                                Label {
+                                                                    objectName: "lightsFoldCount-" + lightsDevItem.modelData.id
+                                                                    text: lightsDevItem.zoneCountText
+                                                                    textFormat: Text.PlainText
+                                                                    color: theme.secondaryText
+                                                                    font.pixelSize: 11
+                                                                    elide: Text.ElideRight
+                                                                    horizontalAlignment: Text.AlignLeft
+                                                                    Layout.minimumWidth: 0
+                                                                    Layout.fillWidth: !lightsDevItem.hasSelectedChild
+                                                                }
+                                                                Rectangle {
+                                                                    objectName: "lightsFoldSelected-" + lightsDevItem.modelData.id
+                                                                    visible: lightsDevItem.hasSelectedChild
+                                                                    radius: Math.max(4, theme.radius)
+                                                                    color: theme.selection
+                                                                    border.width: 1
+                                                                    border.color: theme.accent
+                                                                    implicitWidth: foldSelectedLabel.implicitWidth + 10
+                                                                    implicitHeight: foldSelectedLabel.implicitHeight + 2
+                                                                    Label {
+                                                                        id: foldSelectedLabel
+                                                                        anchors.centerIn: parent
+                                                                        text: lightsDevItem.selectedChildText
+                                                                        textFormat: Text.PlainText
+                                                                        color: theme.accentText
+                                                                        font.pixelSize: 10
+                                                                        font.bold: true
+                                                                    }
+                                                                }
+                                                                Item {
+                                                                    visible: lightsDevItem.hasSelectedChild
+                                                                    Layout.fillWidth: true
+                                                                }
+                                                            }
+                                                        }
+                                                        Label {
+                                                            visible: !!lightsDevItem.modelData.empty && lightsDevItem.modelData.connected
+                                                            text: qsTr("Empty")
+                                                            color: theme.secondaryText
+                                                            font.pixelSize: 11
+                                                        }
+                                                        Rectangle {
+                                                            width: 6
+                                                            height: 6
+                                                            radius: 3
+                                                            color: theme.accent
+                                                            visible: !lightsDevItem.isZone && win.hasOutputOverrides(lightsDevItem.modelData.id)
+                                                            Accessible.name: qsTr("Customized output")
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
