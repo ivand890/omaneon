@@ -694,7 +694,7 @@ void DaemonClient::renameZone(const Layout::Target &target, const QString &name)
         // Replay only this label, even if another client moves a zone in the meantime.
         LayoutEdit edit{{{}, {}, {}, {}, target, previous}, {{}, {}, {}, {}, target, name.trimmed()}};
         pushLayoutEdit(edit);
-        restoreLayout(edit.after);
+        restoreLayout(edit.after, edit.before);
     }
 }
 
@@ -829,8 +829,20 @@ void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layou
         edit.after.order = m_order;
     }
     if (hidden && *hidden != m_hidden) {
-        edit.before.hidden = hidden;
-        edit.after.hidden = m_hidden;
+        // History owns only the targets this edit changed. Other clients can
+        // change the rest of the set before either undo or redo.
+        edit.before.hidden.emplace();
+        edit.after.hidden.emplace();
+        for (const auto &target : *hidden) {
+            if (!m_hidden.count(target)) {
+                edit.before.hidden->insert(target);
+            }
+        }
+        for (const auto &target : m_hidden) {
+            if (!hidden->count(target)) {
+                edit.after.hidden->insert(target);
+            }
+        }
     }
     // Store only edited devices so undo cannot revert unrelated hotplug or polling state.
     for (auto it = before.begin(); it != before.end(); ++it) {
@@ -998,7 +1010,7 @@ void DaemonClient::rejectShape(PendingShape &step)
     repair(m_layout);
 }
 
-void DaemonClient::restoreLayout(const LayoutState &state)
+void DaemonClient::restoreLayout(const LayoutState &state, const LayoutState &previous)
 {
     sendPlacements();
     for (auto it = state.devices.begin(); it != state.devices.end(); ++it) {
@@ -1036,7 +1048,10 @@ void DaemonClient::restoreLayout(const LayoutState &state)
         m_order = *state.order;
     }
     if (state.hidden) {
-        m_hidden = *state.hidden;
+        for (const auto &target : *previous.hidden) {
+            m_hidden.erase(target);
+        }
+        m_hidden.insert(state.hidden->begin(), state.hidden->end());
     }
     // Another client may have split or rejoined a member since this edit.
     const auto stale = [this](const Layout::Target &target) {
@@ -1109,7 +1124,7 @@ void DaemonClient::undoLayout()
         return;
     }
     const auto edit = m_undo.takeLast();
-    restoreLayout(edit.before);
+    restoreLayout(edit.before, edit.after);
     m_redo.append(edit);
 }
 
@@ -1123,7 +1138,7 @@ void DaemonClient::redoLayout()
         return;
     }
     const auto edit = m_redo.takeLast();
-    restoreLayout(edit.after);
+    restoreLayout(edit.after, edit.before);
     m_undo.append(edit);
 }
 

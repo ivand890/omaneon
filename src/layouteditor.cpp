@@ -425,16 +425,12 @@ bool LayoutEditor::isWholeGroupSelected(const QString &groupId, const QList<Targ
     if (group.members.isEmpty()) {
         return false;
     }
-    int present = 0;
     for (const auto &member : group.members) {
-        if (m_placements.contains(member) || m_inactive.contains(member)) {
-            ++present;
-            if (!selection.contains(member)) {
-                return false;
-            }
+        if (!selection.contains(member)) {
+            return false;
         }
     }
-    return present > 0;
+    return true;
 }
 
 bool LayoutEditor::isFolded(const QString &key) const
@@ -478,7 +474,10 @@ void LayoutEditor::resetSelection()
 {
     if (m_client && !m_selected.isEmpty()) {
         if (selectionCount() > 1) {
-            m_client->resetItems(m_selection);
+            const auto targets = selectedItems().keys();
+            if (!targets.isEmpty()) {
+                m_client->resetItems(targets);
+            }
         } else {
             m_client->resetPlacement(selected(), selectedZone());
         }
@@ -536,17 +535,13 @@ void LayoutEditor::selectGroup(const QString &groupId)
 
 QList<LayoutEditor::Target> LayoutEditor::members(const Target &target) const
 {
-    QList<Target> result;
+    // Visibility applies to the stored group even when a plugin omits a
+    // member. Only placement operations need the narrower selectedItems().
     const auto group = m_groups.value(m_membership.value(target));
-    for (const auto &member : group.members) {
-        if (m_placements.contains(member) || m_inactive.contains(member)) {
-            result.append(member);
-        }
-    }
     if (group.members.isEmpty() && !target.isEmpty()) {
-        result.append(target);
+        return {target};
     }
-    return result;
+    return group.members;
 }
 
 QString LayoutEditor::groupName() const
@@ -881,12 +876,12 @@ void LayoutEditor::selectTarget(const Target &target, bool toggle, bool single)
 bool LayoutEditor::setSelection(QList<Target> targets, Target primary)
 {
     // An all-empty group still needs a primary member for rename and ungroup.
-    if (m_inactive.contains(primary) || (targets.isEmpty() && !primary.isEmpty())) {
+    if (!m_placements.contains(primary) && m_membership.contains(primary)) {
         const auto active = std::find_if(targets.cbegin(), targets.cend(),
             [this](const Target &t) { return m_placements.contains(t); });
         if (active != targets.cend()) {
             primary = *active;
-        } else if (targets.size() < 2 || targets != members(primary)) {
+        } else if (!isWholeGroupSelected(m_membership.value(primary), targets)) {
             primary = {primary.device, {}};
             targets = {primary};
         }
@@ -992,7 +987,9 @@ void LayoutEditor::updateRows()
         row.insert("folded", foldable && !m_expanded.contains(foldKey));
         row.insert("selectedChildCount", selectedCount);
         row.insert("hasSelectedChild", selectedCount > 0 && !selected);
-        row.insert("canHide", !targets.isEmpty());
+        // An empty member still counts towards its group, but its own row
+        // only needs a visibility control to undo an earlier hide.
+        row.insert("canHide", !targets.isEmpty() && (!row.value("empty").toBool() || hiddenCount > 0));
         row.insert("hidden", hiddenCount > 0 && hiddenCount == targets.size());
         row.insert("hiddenChildCount", hiddenCount);
         rows.append(row);
@@ -1082,11 +1079,18 @@ void LayoutEditor::clientChanged()
         m_clicked = {};
     }
     const bool hiddenChanged = m_hidden != hidden;
+    // A hidden zone missing from the device needs its own row until it is shown.
+    const auto needsRow = [this](const Target &target) {
+        return !target.zone.isEmpty() && !m_placements.contains(target) && !m_inactive.contains(target);
+    };
+    const bool rebuildRows = hiddenChanged
+        && (std::any_of(hidden.begin(), hidden.end(), needsRow)
+            || std::any_of(m_hidden.begin(), m_hidden.end(), needsRow));
     if (hiddenChanged) {
         m_hidden = hidden;
         m_clicked = {};
     }
-    if (entries == m_entries && devices == m_devices && groups == m_groups) {
+    if (!rebuildRows && entries == m_entries && devices == m_devices && groups == m_groups) {
         if (hiddenChanged) {
             updateVisiblePlacements();
             updateRows();
@@ -1215,6 +1219,22 @@ void LayoutEditor::clientChanged()
             }
             continue;
         }
+        const auto reportedCount = zones.size();
+        if (detailed) {
+            const auto names = entry.value("zoneNames").toMap();
+            for (const auto &target : std::as_const(m_hidden)) {
+                if (target.device != id || target.zone.isEmpty()) {
+                    continue;
+                }
+                const auto reported = [&](const QJsonValue &zone) {
+                    return zone.toObject().value("id") == target.zone;
+                };
+                if (std::none_of(zones.constBegin(), zones.constEnd(), reported)) {
+                    zones.append(QJsonObject{{"id", target.zone},
+                        {"name", names.value(target.zone, target.zone).toString()}});
+                }
+            }
+        }
         QString foldKey;
         if (!zones.isEmpty()) {
             foldKey = deviceFoldKey(id);
@@ -1226,8 +1246,8 @@ void LayoutEditor::clientChanged()
             deviceRows[deviceRowIndex] = deviceRow;
         }
         QVariantList ungroupedZones;
-        for (const auto &value : zones) {
-            const auto zone = value.toObject();
+        for (qsizetype i = 0; i < zones.size(); ++i) {
+            const auto zone = zones.at(i).toObject();
             const Target key{id, zone.value("id").toString()};
             const auto name = zone.value("name").toString();
             const auto indices = zone.value("leds").toArray();
@@ -1246,7 +1266,8 @@ void LayoutEditor::clientChanged()
             if (!m_membership.contains(key)) {
                 ungroupedZones.append(zoneRow);
             }
-            if (empty && !m_membership.contains(key)) {
+            // A missing member has no geometry the connected plugin will accept.
+            if (i >= reportedCount || (empty && !m_membership.contains(key))) {
                 continue;
             }
             const auto seed = Layout::zonePlacementFromWhole(device, zone, whole);
@@ -1379,6 +1400,7 @@ void LayoutEditor::clientChanged()
     auto remaining = m_selection;
     remaining.removeIf([&](const Target &t) {
         return !m_placements.contains(t) && !m_inactive.contains(t)
+            && !isWholeGroupSelected(m_membership.value(t), m_selection)
             && (selectionCount() > 1 || !t.zone.isEmpty()
             || (m_selectedPlaced && !entries.contains(t.device)));
     });
@@ -1395,7 +1417,7 @@ void LayoutEditor::clientChanged()
             }
         }
     }
-    if (remaining != m_selection || m_inactive.contains(m_selected)) {
+    if (remaining != m_selection || (m_membership.contains(m_selected) && !m_placements.contains(m_selected))) {
         if (remaining.isEmpty() && entries.contains(selected())) {
             setSelected(selected());
             return;

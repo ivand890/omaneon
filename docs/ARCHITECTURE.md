@@ -287,7 +287,9 @@ removes zone entries.
 The daemon stores canvas visibility as a set of up to 1024 unique targets
 in `hidden` in `layout.json`, profiles and `layout.restore`. The window requests
 the set with `includeHidden` in `layout.get`. A missing set means all items
-are visible. Each visibility edit records one undo step. Unplugging preserves
+are visible. Each visibility edit records one undo step. Undo and redo apply
+only the changed targets to the latest set received from the daemon, including
+when a split, rejoin or reset removed hidden targets. Unplugging preserves
 the set. Splitting removes the whole device from it, and rejoining removes
 its zones. The newly active items start visible. Restore accepts remembered
 zones that a plugin no longer reports. Invalid saved entries trigger a
@@ -377,12 +379,17 @@ offers a name field for a group, stacking order actions
 for all selected placements.
 
 `V` hides the selection if any member is visible and shows it otherwise.
-Selection stays active. `Shift+V` or **Show all** restores every target.
+A group selection includes stored members the plugin no longer reports.
+`Ctrl+click` or `I` isolates one member. Selection stays active.
+`Shift+V` or **Show all** restores every target.
 The inspector offers **Hide** for multiple items and **Show** when any
 selected item is hidden. In both list views the eye button changes visibility
 without changing selection. Parent rows summarize hidden children even when
 folded. The button on a split controller in **Groups** acts on its ungrouped
-zones. The row's accessible name includes its hidden status.
+zones. A hidden zone stays listed even if its plugin stops reporting it.
+Empty and missing zones keep their Show button available by mouse and keyboard
+while placement controls stay disabled. The row's accessible name includes its
+hidden status.
 
 Placement resets retain membership. Splitting removes a whole-device member.
 Rejoining (including reset of a connected split device) removes zone members.
@@ -657,7 +664,7 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true`, `includeOrder: true` and `includeHidden: true` wrap this result as `{devices, groups?, order?, hidden?}`. Groups and hidden items include unplugged automatic targets in `devices`. Order alone adds no device entries and retains unplugged targets in `order` |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices or when `includeHidden` is set) where present. Optional `includeGroups: true`, `includeOrder: true` and `includeHidden: true` wrap this result as `{devices, groups?, order?, hidden?}`. Groups and hidden items include unplugged automatic targets in `devices`. Order alone adds no device entries and retains unplugged targets in `order` |
 | `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply `customZoneNames`, `shape` (for devices without zones) or `zoneShapes` (for zoned devices) patches alone or alongside both geometry fields; shape changes commit atomically to `layout.json`. Optional `groups` replaces the complete group map, optional `order` replaces the bottom-to-top stacking order array and optional `hidden` replaces the hidden canvas target set atomically with the device edits. With `groups`, `order` or `hidden`, `devices` may be empty. Returns `{}` |
 | `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, customName?, shape?, size, ledCount, x, y, width, height, rotation, automatic}]}` |
 | `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement, rounded when a zone has shape `ring`) and returns its zone entry |
@@ -849,8 +856,9 @@ fields are `version`, `activeEffect`, `effects` (effect ID → parameter values)
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
 `{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, shapes?: {deviceId: shape}, zoneShapes?: {deviceId: {zoneId: shape}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
 `zoneNames` remembers plugin labels, including those for temporarily missing
-zones with a saved placement, shape or custom name. A connected device only
-accepts edits to zones it currently reports. `customZoneNames` stores only user
+zones with a saved placement, shape, custom name, group, stacking entry or
+hidden state. A connected device only accepts placement, shape and name edits
+to zones it currently reports. `customZoneNames` stores only user
 overrides, up to 256 per device and 1024 total. `shapes` stores non-default
 shapes for devices without zones (up to 1024), and `zoneShapes` stores
 non-default zone shapes (up to 256 per device and 1024 total). Both records

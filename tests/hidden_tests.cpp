@@ -23,7 +23,6 @@
 #include <QUuid>
 #include <QtTest>
 #include <cmath>
-#include <functional>
 
 class HiddenTests : public QObject
 {
@@ -91,6 +90,19 @@ class HiddenTests : public QObject
             QTest::qFail(qPrintable(method + " " + QJsonDocument(reply).toJson()), __FILE__, __LINE__);
         }
         return reply["result"].toObject();
+    }
+
+    static QQuickItem *findItem(QQuickItem *item, const QString &name)
+    {
+        if (item->objectName() == name) {
+            return item;
+        }
+        for (auto *child : item->childItems()) {
+            if (auto *found = findItem(child, name)) {
+                return found;
+            }
+        }
+        return nullptr;
     }
 
 private slots:
@@ -370,6 +382,232 @@ private slots:
         QVERIFY(!QFileInfo::exists(config + "/layout.json.bad"));
     }
 
+    void automaticZoneReferences_data()
+    {
+        QTest::addColumn<QString>("field");
+        for (const auto *field : {"hidden", "order", "groups"}) {
+            QTest::newRow(field) << QString(field);
+        }
+    }
+
+    void automaticZoneReferences()
+    {
+        QFETCH(QString, field);
+        const auto file = root.filePath("plugins/virtual.js");
+        const auto original = read(file);
+        const auto restore = qScopeGuard([&] { write(file, original); });
+        add(0);
+        start();
+        const Layout::Target left{"virtual:0", "left"}, right{"virtual:0", "right"};
+        const auto group = QUuid::createUuid().toString(QUuid::Id128);
+        const QJsonObject references{
+            {"hidden", Layout::hiddenToJson({left})},
+            {"order", Layout::orderToJson({left, right})},
+            {"groups", Layout::groupsToJson({{group, {"Pair", {left, right}}}})}};
+        const QJsonObject automatic{{"split", true}, {"placements", QJsonObject{}}};
+        const QJsonObject geometry{{"placement", QJsonValue::Null}, {"zones", automatic}};
+        call("layout.restore", {{"devices", QJsonObject{{left.device, geometry}}},
+                                {field, references.value(field)}});
+        stop();
+        write(file, QByteArray(original).replace("id: \"left\"", "id: \"renamed\""));
+        start();
+        const QJsonObject rename{{"customZoneNames", QJsonObject{{"right", "Fans"}}}};
+        call("layout.restore", {{"devices", QJsonObject{{left.device, rename}}}});
+        stop();
+        start();
+        const auto snapshot = call("layout.get", {{"includeGroups", true}, {"includeOrder", true},
+                                                  {"includeHidden", true}});
+        QCOMPARE(snapshot.value(field), references.value(field));
+        QVERIFY(!QFileInfo::exists(config + "/layout.json.bad"));
+    }
+
+    void unavailableZoneEye_data()
+    {
+        QTest::addColumn<bool>("missing");
+        QTest::newRow("empty") << false;
+        QTest::newRow("missing") << true;
+    }
+
+    void unavailableZoneEye()
+    {
+        QFETCH(bool, missing);
+        const auto file = root.filePath("plugins/virtual.js");
+        const auto original = read(file);
+        const auto restore = qScopeGuard([&] { write(file, original); });
+        add(0);
+        start();
+        const Layout::Target left{"virtual:0", "left"};
+        call("layout.split", {{"id", left.device}});
+        call("layout.restore", {{"devices", QJsonObject{}}, {"hidden", Layout::hiddenToJson({left})}});
+        if (missing) {
+            stop();
+            write(file, QByteArray(original).replace("id: \"left\"", "id: \"renamed\""));
+            start();
+        }
+
+        Theme theme(config, nullptr, "/nonexistent/hyprctl");
+        Translator translator(config + "/language", ":/i18n");
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1160, 800);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        const auto item = [&](const QString &name) { return findItem(window->contentItem(), name); };
+        QTRY_COMPARE(client.hidden(), Layout::Hidden{left});
+        QTRY_COMPARE(client.devices().size(), 1);
+        if (!missing) {
+            client.setParameter(left.device, "ledCount", 1);
+            QTRY_COMPARE(client.devices().first().toMap()["leds"].toList().size(), 1);
+        }
+        const auto parent = item("lightsDevice-virtual:0");
+        QVERIFY(parent);
+        QCOMPARE(parent->property("hiddenChildCount").toInt(), 1);
+        QCOMPARE(parent->property("childCount").toInt(), missing ? 3 : 2);
+        editor->setFolded("device:virtual:0", false);
+        const auto row = item("lightsZone-virtual:0-left");
+        const auto eye = item("lightsHide-virtual:0-left");
+        QVERIFY(row && eye && eye->isVisible() && eye->isEnabled());
+        QCOMPARE(row->property("label").toString(), "Left");
+        const auto selected = editor->selectedRowKey();
+        QTRY_VERIFY(row->width() > 0 && row->height() > 0);
+        QTest::mouseClick(window, Qt::LeftButton, {}, row->mapToScene(row->boundingRect().center()).toPoint());
+        QCOMPARE(editor->selectedRowKey(), selected);
+        const auto parentEye = item("lightsHide-virtual:0");
+        QVERIFY(parentEye);
+        parentEye->forceActiveFocus(Qt::TabFocusReason);
+        for (int i = 0; i < 6 && !eye->hasActiveFocus(); ++i) {
+            QTest::keyClick(window, Qt::Key_Tab);
+        }
+        QVERIFY(eye->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(client.hidden().empty());
+        QCOMPARE(parent->property("hiddenChildCount").toInt(), 0);
+        QCOMPARE(parent->property("childCount").toInt(), 2);
+        QCOMPARE(bool(item("lightsZone-virtual:0-left")), !missing);
+        if (!missing) {
+            QVERIFY(!row->isEnabled());
+        }
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto restored = item("lightsHide-virtual:0-left");
+        QVERIFY(restored && restored->isEnabled());
+        QTRY_VERIFY(restored->width() > 0 && restored->height() > 0);
+        QTest::mouseClick(window, Qt::LeftButton, {},
+                          restored->mapToScene(restored->boundingRect().center()).toPoint());
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get", {{"includeHidden", true}})["hidden"].toArray(), QJsonArray{});
+        QCOMPARE(editor->selectedRowKey(), selected);
+        QVERIFY(warnings.isEmpty());
+    }
+
+    void groupVisibilityWithMissingMember()
+    {
+        const auto file = root.filePath("plugins/virtual.js");
+        const auto original = read(file);
+        const auto restore = qScopeGuard([&] { write(file, original); });
+        add(0);
+        add(1);
+        start();
+        const Layout::Target device{"virtual:0", {}}, left{"virtual:1", "left"};
+        const auto group = QUuid::createUuid().toString(QUuid::Id128);
+        const Layout::Hidden both{device, left};
+        call("layout.split", {{"id", left.device}});
+        call("layout.restore", {{"devices", QJsonObject{}},
+            {"groups", Layout::groupsToJson({{group, {"Pair", {left, device}}}})},
+            {"hidden", Layout::hiddenToJson(both)}});
+        stop();
+        write(file, QByteArray(original).replace("id: \"left\"", "id: \"renamed\""));
+        start();
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QTRY_COMPARE(client.devices().size(), 2);
+        QTRY_COMPARE(client.hidden(), both);
+        editor.selectGroup(group);
+        editor.toggleSelectionVisibility();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(client.hidden().empty());
+        editor.toggleSelectionVisibility();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.hidden(), both);
+        editor.isolate();
+        editor.toggleSelectionVisibility();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.hidden(), Layout::Hidden{left});
+        editor.selectGroup(group);
+        QVERIFY(editor.selectionAnyHidden());
+        QVERIFY(!editor.selectionAllHidden());
+        editor.selectMember(device.device, {});
+        editor.toggleSelectionVisibility();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.hidden(), both);
+        QVERIFY(client.error().isEmpty());
+    }
+
+    void concurrentVisibilityUndo_data()
+    {
+        QTest::addColumn<QString>("action");
+        for (const auto *action : {"hide", "split", "rejoin", "reset"}) {
+            QTest::newRow(action) << QString(action);
+        }
+    }
+
+    void concurrentVisibilityUndo()
+    {
+        QFETCH(QString, action);
+        add(0);
+        add(1);
+        start();
+        const bool split = action == "rejoin" || action == "reset";
+        const Layout::Target a{"virtual:0", split ? "left" : ""}, b{"virtual:1", {}};
+        if (split) {
+            call("layout.split", {{"id", a.device}});
+        }
+        const Layout::Hidden before = action == "hide" ? Layout::Hidden{} : Layout::Hidden{a};
+        auto after = before.empty() ? Layout::Hidden{a} : Layout::Hidden{};
+        call("layout.restore", {{"devices", QJsonObject{}}, {"hidden", Layout::hiddenToJson(before)}});
+        DaemonClient first(root.filePath("omaneon/daemon.sock")), second(root.filePath("omaneon/daemon.sock"));
+        first.startMonitoring(30);
+        second.startMonitoring(30);
+        QTRY_COMPARE(first.layout().size(), 2);
+        QTRY_COMPARE(second.layout().size(), 2);
+        QTRY_COMPARE(first.devices().size(), 2);
+        if (action == "hide") {
+            first.setHidden(after);
+        } else if (action == "reset") {
+            first.resetPlacement(a.device);
+        } else {
+            first.toggleSplit(a.device);
+        }
+        QTRY_COMPARE(first.m_layoutPending, 0);
+        QTRY_COMPARE(second.hidden(), after);
+        after.insert(b);
+        second.setHidden(after);
+        QTRY_COMPARE(first.hidden(), after);
+        first.undoLayout();
+        QTRY_COMPARE(first.m_layoutPending, 0);
+        auto undone = before;
+        undone.insert(b);
+        QTRY_COMPARE_WITH_TIMEOUT(second.hidden(), undone, 1000);
+        first.redoLayout();
+        QTRY_COMPARE(first.m_layoutPending, 0);
+        QTRY_COMPARE(second.hidden(), after);
+        QVERIFY(first.error().isEmpty());
+    }
+
     void shapeThenHide_data()
     {
         QTest::addColumn<bool>("reject");
@@ -509,19 +747,7 @@ private slots:
 
         auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
         QVERIFY(editor);
-        std::function<QQuickItem *(QQuickItem *, const QString &)> find =
-            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
-            if (item->objectName() == name) {
-                return item;
-            }
-            for (auto *child : item->childItems()) {
-                if (auto *found = find(child, name)) {
-                    return found;
-                }
-            }
-            return nullptr;
-        };
-        const auto item = [&](const QString &name) { return find(window->contentItem(), name); };
+        const auto item = [&](const QString &name) { return findItem(window->contentItem(), name); };
         const auto point = [&](double x, double y) {
             return editor->mapToScene(QPointF(x * editor->width(), y * editor->height())).toPoint();
         };

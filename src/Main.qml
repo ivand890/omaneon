@@ -977,7 +977,7 @@ ApplicationWindow {
                                         // Newly inserted delegates have no geometry until the next layout pass.
                                         // Keep their controls from catching a second click on the parent arrow.
                                         clip: true
-                                        enabled: !modelData.empty && !isSection
+                                        enabled: !isSection && (!modelData.empty || canHide)
                                         opacity: !isSection && !isGroup && modelData.state === "absent" ? 0.6 : 1.0
                                         Layout.fillWidth: true
                                         Layout.leftMargin: isIndented ? 18 : 0
@@ -1049,6 +1049,7 @@ ApplicationWindow {
                                             // The arrow is shorter than the row; the strip below it still selects.
                                             MouseArea {
                                                 anchors.fill: parent
+                                                enabled: mainRowButton.enabled
                                                 onClicked: mainRowButton.click()
                                             }
 
@@ -1109,7 +1110,8 @@ ApplicationWindow {
                                                 Button {
                                                     id: mainRowButton
                                                     visible: !lightsDevItem.isSection
-                                                    focus: !lightsDevItem.isSection
+                                                    enabled: !lightsDevItem.modelData.empty
+                                                    focus: enabled && visible
                                                     flat: true
                                                     Layout.fillWidth: true
                                                     topInset: 0

@@ -147,7 +147,7 @@ private:
     void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {},
                         std::optional<Layout::Order> order = {},
                         std::optional<Layout::Hidden> hidden = {});
-    void restoreLayout(const LayoutState &state);
+    void restoreLayout(const LayoutState &state, const LayoutState &previous);
     void sendRestore(const LayoutState &state, std::function<void(bool)> done = {});
     void updateZones(const QString &id, const QString &resetZone);
     void resetDevice(const QString &id);

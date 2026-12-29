@@ -112,8 +112,8 @@ struct ZoneLabels
     QJsonObject remembered;
 };
 
-static ZoneLabels zoneLabels(const QJsonObject &device, const QJsonObject &saved,
-                             const ZoneLayout &layout, const QMap<QString, Shape> &shapes,
+static ZoneLabels zoneLabels(const QString &id, const QJsonObject &device, const QJsonObject &saved,
+                             const Layout &layout, const QMap<QString, Shape> &shapes,
                              const QJsonObject &custom)
 {
     // A plugin can omit empty zones. Their labels still validate saved records on
@@ -124,10 +124,26 @@ static ZoneLabels zoneLabels(const QJsonObject &device, const QJsonObject &saved
         labels.editable.insert(zone.value("id").toString(), zone.value("name"));
     }
     labels.remembered = device.isEmpty() ? saved : labels.editable;
-    for (const auto &key : layout.placements.keys() + shapes.keys() + custom.keys()) {
+    const auto remember = [&](const QString &key) {
         if (!labels.remembered.contains(key)) {
             labels.remembered.insert(key, saved.value(key).toString(key));
         }
+    };
+    for (const auto &key : layout.zones.value(id).placements.keys() + shapes.keys() + custom.keys()) {
+        remember(key);
+    }
+    // Automatic zones may have no other record to validate these targets on restart.
+    const auto rememberTargets = [&](const auto &targets) {
+        for (const auto &target : targets) {
+            if (target.device == id && !target.zone.isEmpty()) {
+                remember(target.zone);
+            }
+        }
+    };
+    rememberTargets(layout.hidden);
+    rememberTargets(layout.order);
+    for (const auto &group : layout.groups) {
+        rememberTargets(group.members);
     }
     if (device.isEmpty()) {
         labels.editable = labels.remembered;
@@ -950,7 +966,7 @@ void Daemon::registerMethods()
                 if ((!connected || hasZones) && m_zoneShapes.contains(it.key())) {
                     entry.insert("zoneShapes", zoneShapesJson(m_zoneShapes.value(it.key())));
                 }
-                if (!connected) {
+                if (!connected || includeHidden) {
                     entry.insert("zoneNames", m_layoutSettings.state().value("zoneNames")
                         .toObject().value(it.key()));
                 }
@@ -1047,7 +1063,7 @@ void Daemon::registerMethods()
                 }
             }
             const auto [known, remembered] = zoneLabels(
-                device, zoneNames.value(id).toObject(), m_layout.zones.value(id),
+                id, device, zoneNames.value(id).toObject(), m_layout,
                 m_zoneShapes.value(id), custom.value(id).toObject());
             if (!deviceShapePatch.isUndefined()) {
                 hasShapeChanges = true;
@@ -1278,7 +1294,7 @@ void Daemon::registerMethods()
             names.insert(id, connectedDevice.value("name"));
         }
         const auto [knownZones, remembered] = zoneLabels(
-            connectedDevice, zoneNames.value(id).toObject(), m_layout.zones.value(id),
+            id, connectedDevice, zoneNames.value(id).toObject(), m_layout,
             m_zoneShapes.value(id), m_customZoneNames.value(id).toObject());
         const bool zoned = !connectedDevice.isEmpty() ? !knownZones.isEmpty()
             : (!knownZones.isEmpty() || m_layout.zones.contains(id)
