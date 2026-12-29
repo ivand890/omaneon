@@ -681,5 +681,14 @@
   "%n members": {
     "one": "%n member",
     "other": "%n members"
-  }
+  },
+  "Shape": "Shape",
+  "Line": "Line",
+  "Ring": "Ring",
+  "Frame": "Frame",
+  "Matrix": "Matrix",
+  "Columns": "Columns",
+  "Zigzag": "Zigzag",
+  "Reversed": "Reversed",
+  "Shapes are set per zone after splitting.": "Shapes are set per zone after splitting."
 }

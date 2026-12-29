@@ -1,6 +1,7 @@
 #pragma once
 
 #include "layout.h"
+#include "shape.h"
 #include <optional>
 #include <QImage>
 #include <QJsonObject>
@@ -61,6 +62,7 @@ public:
     Layout::Groups groups() const { return m_groups; }
     Layout::Order order() const { return m_order; }
     void renameZone(const Layout::Target &target, const QString &name);
+    void setShape(const Layout::Target &target, const Shape &shape);
     void setGroups(const Layout::Groups &groups);
     void setOrder(const Layout::Order &order);
     void setItems(const Layout::Items &items, bool commit);
@@ -94,6 +96,7 @@ signals:
 private:
     friend class ProductTests;
     friend class OrderTests;
+    friend class ShapeTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -116,6 +119,8 @@ private:
         std::optional<Layout::Order> order;
         Layout::Target renamed = {};
         QString name = {};
+        Layout::Target shaped = {};
+        Shape shape = {};
     };
     struct LayoutEdit { LayoutState before; LayoutState after; };
     void pushLayoutEdit(const LayoutEdit &edit);

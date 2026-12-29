@@ -246,6 +246,109 @@ bool LayoutEditor::split() const
     return m_entries.value(selected()).toMap().value("zoneLayout").toMap().value("split").toBool();
 }
 
+Shape LayoutEditor::shapeFor(const Target &target) const
+{
+    return m_shapes.value(target);
+}
+
+bool LayoutEditor::isRing(const Target &target) const
+{
+    return m_shapes.value(target).kind == Shape::Kind::Ring;
+}
+
+bool LayoutEditor::isSingleRing() const
+{
+    return selectionCount() == 1 && isRing(m_selected);
+}
+
+bool LayoutEditor::canShape() const
+{
+    if (selectionCount() != 1 || !m_placements.contains(m_selected)) {
+        return false;
+    }
+    return !selectedZone().isEmpty() || (!split() && !m_shapeZoned.contains(selected()));
+}
+
+bool LayoutEditor::unsplitZoned() const
+{
+    return selectionCount() == 1 && selectedZone().isEmpty() && !split()
+        && m_shapeZoned.contains(selected());
+}
+
+int LayoutEditor::defaultMatrixColumns(const Target &target) const
+{
+    const int count = int(m_leds.value(target).size());
+    return count >= 2 ? int(std::ceil(std::sqrt(double(count)))) : 1;
+}
+
+QVariantMap LayoutEditor::shape() const
+{
+    const Shape current = shapeFor(m_selected);
+    return {
+        {"type", Shape::kindName(current.kind)},
+        {"columns", current.kind == Shape::Kind::Matrix ? current.columns : defaultMatrixColumns(m_selected)},
+        {"zigzag", current.zigzag},
+        {"reverse", current.reverse}
+    };
+}
+
+void LayoutEditor::setShapeKind(const QString &kind)
+{
+    if (!m_client || !canShape()) {
+        return;
+    }
+    Shape next;
+    if (kind == "line") {
+        next.kind = Shape::Kind::Line;
+    } else if (kind == "ring") {
+        next.kind = Shape::Kind::Ring;
+    } else if (kind == "frame") {
+        next.kind = Shape::Kind::Frame;
+    } else if (kind == "matrix") {
+        next.kind = Shape::Kind::Matrix;
+        next.columns = defaultMatrixColumns(m_selected);
+    } else {
+        return;
+    }
+    if (next.kind == shapeFor(m_selected).kind) {
+        return;
+    }
+    m_client->setShape(m_selected, next);
+}
+
+void LayoutEditor::setShapeOption(const QString &option, const QVariant &value)
+{
+    if (!m_client || !canShape()) {
+        return;
+    }
+    Shape next = shapeFor(m_selected);
+    if (option == "reverse") {
+        if (next.kind == Shape::Kind::Line) {
+            return;
+        }
+        next.reverse = value.toBool();
+    } else if (option == "zigzag") {
+        if (next.kind != Shape::Kind::Matrix) {
+            return;
+        }
+        next.zigzag = value.toBool();
+    } else if (option == "columns") {
+        if (next.kind != Shape::Kind::Matrix) {
+            return;
+        }
+        bool ok = false;
+        const double raw = value.toDouble(&ok);
+        if (!ok || !std::isfinite(raw) || std::floor(raw) != raw
+            || raw < 1 || raw > Shape::MaxColumns) {
+            return;
+        }
+        next.columns = int(raw);
+    } else {
+        return;
+    }
+    m_client->setShape(m_selected, next);
+}
+
 void LayoutEditor::toggleSplit()
 {
     if (m_client && canSplit()) {
@@ -507,7 +610,7 @@ void LayoutEditor::ungroup()
 
 bool LayoutEditor::canReorder(Layout::OrderAction action) const
 {
-    return Layout::reorder(m_placements, m_order, m_selection, action) != m_order;
+    return Layout::reorder(visualItems(m_placements), m_order, m_selection, action) != m_order;
 }
 
 void LayoutEditor::reorder(Layout::OrderAction action)
@@ -515,7 +618,7 @@ void LayoutEditor::reorder(Layout::OrderAction action)
     if (!m_client) {
         return;
     }
-    const auto next = Layout::reorder(m_placements, m_order, m_selection, action);
+    const auto next = Layout::reorder(visualItems(m_placements), m_order, m_selection, action);
     if (next != m_order) {
         m_client->setOrder(next);
     }
@@ -732,9 +835,40 @@ Layout::Items LayoutEditor::selectedItems() const
     return items;
 }
 
+Layout::Items LayoutEditor::visualItems(const Layout::Items &items) const
+{
+    Layout::Items result = items;
+    for (auto it = result.begin(); it != result.end(); ++it) {
+        if (isRing(it.key())) {
+            it->rotation = 0;
+        }
+    }
+    return result;
+}
+
+Layout::Items LayoutEditor::applyRingTransform(
+    const Layout::Items &items, const std::function<Layout::Items(Layout::Items)> &transform) const
+{
+    QMap<Target, double> ringRotations;
+    Layout::Items adjusted = items;
+    for (auto it = adjusted.begin(); it != adjusted.end(); ++it) {
+        if (isRing(it.key())) {
+            ringRotations.insert(it.key(), it->rotation);
+            it->rotation = 0;
+        }
+    }
+    Layout::Items result = transform(std::move(adjusted));
+    for (auto it = ringRotations.cbegin(); it != ringRotations.cend(); ++it) {
+        if (result.contains(it.key())) {
+            result[it.key()] = Layout::rotate(result.value(it.key()), it.value(), false);
+        }
+    }
+    return result;
+}
+
 Placement LayoutEditor::selectionBox() const
 {
-    return selectionCount() > 1 ? Layout::bounds(selectedItems()) : current();
+    return selectionCount() > 1 ? Layout::bounds(visualItems(selectedItems())) : current();
 }
 
 void LayoutEditor::clientChanged()
@@ -782,8 +916,10 @@ void LayoutEditor::clientChanged()
     m_placements.clear();
     m_inactive.clear();
     m_leds.clear();
+    m_shapes.clear();
     m_zoneNames.clear();
     m_zoned.clear();
+    m_shapeZoned.clear();
     QVariantList deviceRows;
     QVariantList ungroupedRows;
     QMap<Target, QVariantMap> targetInfo;
@@ -822,6 +958,15 @@ void LayoutEditor::clientChanged()
         if (detailed ? !zones.isEmpty() : !stored.isEmpty()) {
             m_zoned.insert(id);
         }
+        const bool hasZones = detailed
+            ? !zones.isEmpty()
+            : (!stored.isEmpty()
+               || !entry.value("zoneNames").toMap().isEmpty()
+               || !entry.value("customZoneNames").toMap().isEmpty()
+               || !entry.value("zoneShapes").toMap().isEmpty());
+        if (hasZones) {
+            m_shapeZoned.insert(id);
+        }
         const auto rawDeviceName = entry.value("name", id);
         const auto devState = device.value("state").toString();
         const auto devError = device.value("error").toString();
@@ -846,8 +991,21 @@ void LayoutEditor::clientChanged()
         if (!split) {
             const Target key{id, {}};
             m_placements.insert(key, whole);
-            for (const auto &led : device.value("leds").toArray()) {
-                m_leds[key].append(Layout::ledPoint(device, led.toObject(), whole));
+            Shape deviceShape;
+            if (!hasZones && Shape::fromJson(QJsonValue::fromVariant(entry.value("shape")), &deviceShape)
+                && !deviceShape.isDefault()) {
+                m_shapes.insert(key, deviceShape);
+                const auto samples = Shape::samples(
+                    deviceShape, int(device.value("leds").toArray().size()), whole);
+                auto &dots = m_leds[key];
+                dots.reserve(samples.size());
+                for (const auto &sample : samples) {
+                    dots.append(sample.center);
+                }
+            } else {
+                for (const auto &led : device.value("leds").toArray()) {
+                    m_leds[key].append(Layout::ledPoint(device, led.toObject(), whole));
+                }
             }
             if (!m_membership.contains(key)) {
                 ungroupedRows.append(baseDeviceRow);
@@ -900,9 +1058,20 @@ void LayoutEditor::clientChanged()
             }
             m_zoneNames.insert(key, name);
             m_placements.insert(key, p);
-            // Mirror sampleZones, including its exact whole-grid path for unmoved zones.
+            // Mirror sampleZones: shaped zones always use Shape::samples, while default Line
+            // keeps the exact whole-grid path for unmoved zones.
             auto &dots = m_leds[key];
-            if (p == seed) {
+            Shape zoneShape;
+            if (Shape::fromJson(QJsonValue::fromVariant(
+                    entry.value("zoneShapes").toMap().value(key.zone)), &zoneShape)
+                && !zoneShape.isDefault()) {
+                m_shapes.insert(key, zoneShape);
+                const auto samples = Shape::samples(zoneShape, int(indices.size()), p);
+                dots.reserve(samples.size());
+                for (const auto &sample : samples) {
+                    dots.append(sample.center);
+                }
+            } else if (p == seed) {
                 const auto leds = device.value("leds").toArray();
                 for (const auto &index : indices) {
                     dots.append(Layout::ledPoint(device, leds.at(index.toInt()).toObject(), whole));
@@ -1047,21 +1216,55 @@ void LayoutEditor::setCompact(bool compact)
 
 QPointF LayoutEditor::handlePixel(const Placement &p, QPointF local) const
 {
-    if (selectedZone().isEmpty() || local.y() < 0 || local.y() > 1) {
-        return pixel(Layout::map(p, local));
+    const Placement box = isSingleRing() ? Placement{p.x, p.y, p.width, p.height, 0} : p;
+    const bool isRotation = local.x() < 0 || local.x() > 1 || local.y() < 0 || local.y() > 1;
+    if (selectedZone().isEmpty() || isRotation) {
+        return pixel(Layout::map(box, local));
     }
     // Spread collapsed resize handles on screen without changing the sampled box.
-    const auto center = pixel(Layout::map(p, {0.5, 0.5}));
+    const auto center = pixel(Layout::map(box, {0.5, 0.5}));
     auto offset = [&](QPointF axis) {
-        const auto vector = pixel(Layout::map(p, axis)) - center;
+        const auto vector = pixel(Layout::map(box, axis)) - center;
         const double length = std::hypot(vector.x(), vector.y());
         return length > 0 && length < 10 ? vector * (10 / length) : vector;
     };
     return center + offset({local.x(), 0.5}) + offset({0.5, local.y()});
 }
 
+QPointF LayoutEditor::ringRotationHandle(const Placement &p) const
+{
+    const Placement unrotated{p.x, p.y, p.width, p.height, 0};
+    const auto centerPx = pixel(Layout::map(unrotated, {0.5, 0.5}));
+    // Place the handle outside the unrotated bounding box along the ray through LED 0
+    // so it tracks LED 0 and never collides with corner resize handles at 45° multiples.
+    const auto handleAt = [&](double theta) -> QPointF {
+        const double c = std::cos(theta);
+        const double s = std::sin(theta);
+        const double tBox = 0.5 / qMax(std::abs(c), std::abs(s));
+        const QPointF boxLocal(0.5 + tBox * c, 0.5 + tBox * s);
+        const double boxDistPx = QLineF(centerPx, pixel(Layout::map(unrotated, boxLocal))).length();
+        const double gap = selectedZone().isEmpty() ? 18.0 : qMax(18.0, 26.0 - boxDistPx);
+        const double scale = boxDistPx > 1e-9 ? (boxDistPx + gap) / boxDistPx : 1.3;
+        return {0.5 + tBox * scale * c, 0.5 + tBox * scale * s};
+    };
+    const double theta0 = qDegreesToRadians(p.rotation) - M_PI / 2.0;
+    const auto reachable = [&](const QPointF &local) {
+        return boundingRect().adjusted(5, 5, -5, -5).contains(pixel(Layout::map(unrotated, local)));
+    };
+    for (const double offset : {0.0, M_PI, M_PI / 2.0, -M_PI / 2.0}) {
+        const QPointF candidate = handleAt(theta0 + offset);
+        if (reachable(candidate)) {
+            return candidate;
+        }
+    }
+    return handleAt(theta0);
+}
+
 QPointF LayoutEditor::rotationHandle(const Placement &p) const
 {
+    if (isSingleRing()) {
+        return ringRotationHandle(p);
+    }
     // Keep the handle a usable distance from the resize handles, however thin the box is.
     const double side = QLineF(pixel(Layout::map(p, {0.5, 0})), pixel(Layout::map(p, {0.5, 1}))).length();
     const double gap = selectedZone().isEmpty() ? 18.0 : qMax(18.0, 26.0 - side / 2);
@@ -1076,12 +1279,13 @@ QPointF LayoutEditor::rotationHandle(const Placement &p) const
 
 QList<QPointF> LayoutEditor::handlesFor(const Placement &p) const
 {
+    const Placement box = isSingleRing() ? Placement{p.x, p.y, p.width, p.height, 0} : p;
     QList<QPointF> handles{
         {0, 0}, {1, 0}, {1, 1}, {0, 1}, rotationHandle(p)
     };
     // Omit edge-midpoint handles on small boxes so corners remain usable without covering the box.
-    const double boxWidth = QLineF(pixel(Layout::map(p, {0, 0.5})), pixel(Layout::map(p, {1, 0.5}))).length();
-    const double boxHeight = QLineF(pixel(Layout::map(p, {0.5, 0})), pixel(Layout::map(p, {0.5, 1}))).length();
+    const double boxWidth = QLineF(pixel(Layout::map(box, {0, 0.5})), pixel(Layout::map(box, {1, 0.5}))).length();
+    const double boxHeight = QLineF(pixel(Layout::map(box, {0.5, 0})), pixel(Layout::map(box, {0.5, 1}))).length();
     if (selectionCount() == 1 && boxWidth >= 56.0) {
         handles.append({0.5, 0});
         handles.append({0.5, 1});
@@ -1169,8 +1373,11 @@ void LayoutEditor::fit()
         return;
     }
     QRectF bounds(0, 0, 1, 1);
-    for (const auto &p : std::as_const(m_placements)) {
-        bounds |= Layout::polygon(p).boundingRect();
+    for (auto it = m_placements.cbegin(); it != m_placements.cend(); ++it) {
+        const auto &p = it.value();
+        bounds |= isRing(it.key())
+            ? QRectF(p.x, p.y, p.width, p.height)
+            : Layout::polygon(p).boundingRect();
     }
     const double extent = qMax(bounds.width(), bounds.height());
     // A little space around overhanging boxes keeps their corner handles in reach.
@@ -1196,9 +1403,18 @@ QList<LayoutEditor::Target> LayoutEditor::hits(QPointF point) const
     const auto local = normalized(point);
     for (const auto &target : Layout::stackingOrder(m_placements, m_order)) {
         const auto &p = m_placements.value(target);
+        bool hit = false;
+        if (isRing(target)) {
+            const double rx = p.width / 2.0;
+            const double ry = p.height / 2.0;
+            const double dx = rx > 0 ? (local.x() - (p.x + rx)) / rx : 2.0;
+            const double dy = ry > 0 ? (local.y() - (p.y + ry)) / ry : 2.0;
+            hit = dx * dx + dy * dy <= 1.0;
+        } else {
+            hit = Layout::polygon(p).containsPoint(local, Qt::OddEvenFill);
+        }
         // Even a subpixel zone needs a draggable center.
-        if (Layout::polygon(p).containsPoint(local, Qt::OddEvenFill)
-            || (!target.zone.isEmpty() && QLineF(point, pixel(Layout::map(p, {0.5, 0.5}))).length() <= 4)) {
+        if (hit || (!target.zone.isEmpty() && QLineF(point, pixel(Layout::map(p, {0.5, 0.5}))).length() <= 4)) {
             result.prepend(target);
         }
     }
@@ -1269,12 +1485,18 @@ void LayoutEditor::manipulate(const QString &operation, double x, double y, bool
     if (selectionCount() > 1 && m_client) {
         const auto items = selectedItems();
         if (operation == "move") {
-            m_client->setItems(Layout::moveItems(items, {x, y}, snap), true);
+            m_client->setItems(applyRingTransform(items, [&](Layout::Items next) {
+                return Layout::moveItems(std::move(next), {x, y}, snap);
+            }), true);
         } else if (operation == "rotate") {
-            m_client->setItems(Layout::rotateItems(items, x, snap), true);
+            m_client->setItems(applyRingTransform(items, [&](Layout::Items next) {
+                return Layout::rotateItems(std::move(next), x, snap);
+            }), true);
         } else if (operation == "scale") {
-            const auto anchor = Layout::map(Layout::bounds(items), {.5, .5});
-            m_client->setItems(Layout::scaleItems(items, x, anchor), true);
+            const auto anchor = Layout::map(Layout::bounds(visualItems(items)), {.5, .5});
+            m_client->setItems(applyRingTransform(items, [&](Layout::Items next) {
+                return Layout::scaleItems(std::move(next), x, anchor);
+            }), true);
         }
         return;
     }
@@ -1286,6 +1508,11 @@ void LayoutEditor::manipulate(const QString &operation, double x, double y, bool
         p = Layout::rotate(p, x, snap);
     } else if (operation == "scale") {
         p = Layout::scale(p, x, zone);
+    } else if (isRing(m_selected)) {
+        const double savedRotation = p.rotation;
+        p.rotation = 0;
+        p = Layout::resize(p, {x == 0 ? 0.0 : 1.0, y == 0 ? 0.0 : 1.0}, {x, y}, false, snap, zone);
+        p.rotation = savedRotation;
     } else {
         const double angle = qDegreesToRadians(p.rotation);
         const QPointF delta(x * std::cos(angle) - y * std::sin(angle),
@@ -1343,13 +1570,19 @@ void LayoutEditor::paint(QPainter *painter)
         const auto p = m_placements.value(id);
         const bool selected = m_selection.contains(id);
         const bool hovered = id == m_hovered;
+        const bool ring = isRing(id);
         const auto entry = m_entries.value(id.device).toMap();
         const bool absent = !entry.value("connected", true).toBool();
         QPolygonF polygon;
-        for (const auto &point : Layout::polygon(p)) {
-            polygon.append(pixel(point));
+        QRectF ringRect;
+        if (ring) {
+            ringRect = QRectF(pixel({p.x, p.y}), pixel({p.x + p.width, p.y + p.height}));
+        } else {
+            for (const auto &point : Layout::polygon(p)) {
+                polygon.append(pixel(point));
+            }
         }
-        const auto box = polygon.boundingRect();
+        const auto box = ring ? ringRect : polygon.boundingRect();
         if (!selected && !box.intersects(boundingRect())) {
             continue;
         }
@@ -1363,40 +1596,82 @@ void LayoutEditor::paint(QPainter *painter)
             return pen;
         };
         painter->setBrush(Qt::NoBrush);
-        // Dual dark and light strokes keep outlines readable over black, white, or saturated effects.
-        if (selected) {
-            painter->setPen(outlinePen(Qt::black, 6.0));
-            painter->drawPolygon(polygon);
-            painter->setPen(outlinePen(Qt::white, 4.0));
-            painter->drawPolygon(polygon);
-            painter->setPen(outlinePen(m_accent, 2.0));
-            painter->drawPolygon(polygon);
+        if (ring) {
+            if (selected && selectionCount() == 1) {
+                // Show the unrotated resize frame and a stem connecting the ring to its rotation handle.
+                painter->setPen(QPen(Qt::black, 2));
+                painter->drawRect(ringRect);
+                painter->setPen(QPen(Qt::white, 1, Qt::DashLine));
+                painter->drawRect(ringRect);
+                const Placement unrotated{p.x, p.y, p.width, p.height, 0};
+                const QPointF handleLocal = ringRotationHandle(p);
+                const double stemAngle = std::atan2(handleLocal.y() - 0.5, handleLocal.x() - 0.5);
+                const QPointF edgePx = pixel(Layout::map(unrotated,
+                    {0.5 + 0.5 * std::cos(stemAngle), 0.5 + 0.5 * std::sin(stemAngle)}));
+                const QPointF handlePx = handlePixel(p, handleLocal);
+                painter->setPen(QPen(Qt::black, 3.5, Qt::SolidLine, Qt::RoundCap));
+                painter->drawLine(edgePx, handlePx);
+                painter->setPen(QPen(Qt::white, 1.5, Qt::SolidLine, Qt::RoundCap));
+                painter->drawLine(edgePx, handlePx);
+            }
+            if (selected) {
+                painter->setPen(outlinePen(Qt::black, 6.0));
+                painter->drawEllipse(ringRect);
+                painter->setPen(outlinePen(Qt::white, 4.0));
+                painter->drawEllipse(ringRect);
+                painter->setPen(outlinePen(m_accent, 2.0));
+                painter->drawEllipse(ringRect);
+            } else {
+                painter->setPen(outlinePen(Qt::black, hovered ? 5.0 : 3.0));
+                painter->drawEllipse(ringRect);
+                painter->setPen(outlinePen(Qt::white, hovered ? 3.0 : 1.0));
+                painter->drawEllipse(ringRect);
+            }
         } else {
-            // A crisp single white pixel with a black keyline stays legible on any effect.
-            painter->setRenderHint(QPainter::Antialiasing, false);
-            painter->setPen(outlinePen(Qt::black, hovered ? 5.0 : 3.0));
-            painter->drawPolygon(polygon);
-            painter->setPen(outlinePen(Qt::white, hovered ? 3.0 : 1.0));
-            painter->drawPolygon(polygon);
-            painter->setRenderHint(QPainter::Antialiasing);
+            // Dual dark and light strokes keep outlines readable over black, white, or saturated effects.
+            if (selected) {
+                painter->setPen(outlinePen(Qt::black, 6.0));
+                painter->drawPolygon(polygon);
+                painter->setPen(outlinePen(Qt::white, 4.0));
+                painter->drawPolygon(polygon);
+                painter->setPen(outlinePen(m_accent, 2.0));
+                painter->drawPolygon(polygon);
+            } else {
+                // A crisp single white pixel with a black keyline stays legible on any effect.
+                painter->setRenderHint(QPainter::Antialiasing, false);
+                painter->setPen(outlinePen(Qt::black, hovered ? 5.0 : 3.0));
+                painter->drawPolygon(polygon);
+                painter->setPen(outlinePen(Qt::white, hovered ? 3.0 : 1.0));
+                painter->drawPolygon(polygon);
+                painter->setRenderHint(QPainter::Antialiasing);
+            }
         }
         const double dotRadius = m_compact ? 3.0 : 4.0;
         if (!absent) {
             const auto dots = m_leds.value(id);
-            for (const auto &point : dots) {
+            const auto sampleColor = [&](const QPointF &point) {
+                return m_image.isNull() ? QColor(Qt::black)
+                    : m_image.pixelColor(qBound(0, int(point.x() * m_image.width()), m_image.width() - 1),
+                                         qBound(0, int(point.y() * m_image.height()), m_image.height() - 1));
+            };
+            // Draw LED 0 last on selected items so dense neighbors cannot cover its marker or arrow.
+            const qsizetype startIndex = selected && !dots.isEmpty() ? 1 : 0;
+            for (qsizetype i = startIndex; i < dots.size(); ++i) {
+                const auto &point = dots.at(i);
                 const QPointF dot = pixel(point);
                 if (!boundingRect().adjusted(-6, -6, 6, 6).contains(dot)) {
                     continue;
                 }
-                const QColor color = m_image.isNull() ? QColor(Qt::black)
-                    : m_image.pixelColor(qBound(0, int(point.x() * m_image.width()), m_image.width() - 1),
-                                         qBound(0, int(point.y() * m_image.height()), m_image.height() - 1));
+                const QColor color = sampleColor(point);
                 painter->setBrush(Qt::NoBrush);
                 painter->setPen(QPen(Qt::black, m_compact ? 2.4 : 3.0));
                 painter->drawEllipse(dot, dotRadius, dotRadius);
                 painter->setPen(QPen(Qt::white, m_compact ? 1.2 : 1.5));
                 painter->setBrush(color);
                 painter->drawEllipse(dot, dotRadius, dotRadius);
+            }
+            if (selected && !dots.isEmpty()) {
+                drawFirstLed(painter, dots, sampleColor(dots.first()));
             }
         }
         if ((selectionCount() <= 1 || !m_compact)
@@ -1407,7 +1682,7 @@ void LayoutEditor::paint(QPainter *painter)
                 || m_leds.value(id).size() > 8) {
                 auto bounds = box;
                 if (selected && selectionCount() == 1) {
-                    const auto handle = pixel(Layout::map(p, rotationHandle(p)));
+                    const auto handle = handlePixel(p, rotationHandle(p));
                     bounds |= QRectF(handle, QSizeF(1, 1));
                 }
                 const double top = bounds.top() - 26.0;
@@ -1432,6 +1707,53 @@ void LayoutEditor::paint(QPainter *painter)
         painter->setPen(QPen(Qt::white, 1));
         painter->drawRect(QRectF(m_press, m_corner).normalized());
     }
+}
+
+void LayoutEditor::drawFirstLed(QPainter *painter, const QList<QPointF> &dots,
+                                const QColor &color) const
+{
+    const QPointF p0 = pixel(dots.first());
+    if (!boundingRect().adjusted(-18, -18, 18, 18).contains(p0)) {
+        return;
+    }
+    const double firstRadius = m_compact ? 3.6 : 4.8;
+    const double haloRadius = m_compact ? 5.8 : 7.8;
+
+    // Direction arrow toward LED 1 uses high-contrast black casing and white fill
+    // so LED order and direction are recognizable without color over any effect.
+    if (dots.size() >= 2) {
+        const QPointF delta = pixel(dots.at(1)) - p0;
+        const double dist = std::hypot(delta.x(), delta.y());
+        if (dist >= 1e-3) {
+            const QPointF dir = delta / dist;
+            const QPointF perp(-dir.y(), dir.x());
+            const double baseDist = haloRadius + (m_compact ? 0.8 : 1.2);
+            const double arrowLen = m_compact ? 5.0 : 6.5;
+            const double halfWidth = m_compact ? 2.8 : 3.8;
+            const QPointF tip = p0 + dir * (baseDist + arrowLen);
+            const QPointF base = p0 + dir * baseDist;
+            const QPolygonF arrow{tip, base + perp * halfWidth, base - perp * halfWidth};
+            painter->setBrush(Qt::black);
+            painter->setPen(QPen(Qt::black, m_compact ? 2.2 : 2.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter->drawPolygon(arrow);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(Qt::white);
+            painter->drawPolygon(arrow);
+        }
+    }
+
+    // Concentric double-ring halo around the enlarged first LED dot.
+    painter->setBrush(Qt::NoBrush);
+    painter->setPen(QPen(Qt::black, m_compact ? 2.2 : 3.0));
+    painter->drawEllipse(p0, haloRadius, haloRadius);
+    painter->setPen(QPen(Qt::white, m_compact ? 1.1 : 1.4));
+    painter->drawEllipse(p0, haloRadius, haloRadius);
+
+    painter->setPen(QPen(Qt::black, m_compact ? 2.2 : 2.8));
+    painter->drawEllipse(p0, firstRadius, firstRadius);
+    painter->setPen(QPen(Qt::white, m_compact ? 1.1 : 1.4));
+    painter->setBrush(color);
+    painter->drawEllipse(p0, firstRadius, firstRadius);
 }
 
 void LayoutEditor::drawHandles(QPainter *painter, const Placement &p) const
@@ -1484,7 +1806,7 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
             const double distance = QLineF(point, handlePixel(cur, local)).length();
             if (distance < nearest) {
                 nearest = distance;
-                m_rotating = local.y() < 0 || local.y() > 1;
+                m_rotating = local.x() < 0 || local.x() > 1 || local.y() < 0 || local.y() > 1;
                 m_edges = {local.x() * 2 - 1, local.y() * 2 - 1};
             }
         }
@@ -1552,23 +1874,47 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         const auto center = Layout::map(m_origin, {0.5, 0.5});
         const auto a = m_start - center;
         const auto b = point - center;
-        const double angle = std::remainder(qRadiansToDegrees(std::atan2(b.y(), b.x())
-                                            - std::atan2(a.y(), a.x())), 360.);
         if (m_origins.size() > 1) {
-            m_client->setItems(Layout::rotateItems(m_origins, angle, snap), false);
+            const double angle = std::remainder(qRadiansToDegrees(std::atan2(b.y(), b.x())
+                                                - std::atan2(a.y(), a.x())), 360.);
+            m_client->setItems(applyRingTransform(m_origins, [&](Layout::Items next) {
+                return Layout::rotateItems(std::move(next), angle, snap);
+            }), false);
             return;
+        }
+        double angle = 0;
+        if (isRing(m_selected)) {
+            const double w = qMax(1e-9, m_origin.width);
+            const double h = qMax(1e-9, m_origin.height);
+            angle = std::remainder(qRadiansToDegrees(std::atan2(b.y() / h, b.x() / w)
+                                   - std::atan2(a.y() / h, a.x() / w)), 360.);
+        } else {
+            angle = std::remainder(qRadiansToDegrees(std::atan2(b.y(), b.x())
+                                   - std::atan2(a.y(), a.x())), 360.);
         }
         p = Layout::rotate(m_origin, angle, snap);
     } else if (m_origins.size() > 1) {
         if (m_edges.isNull()) {
-            m_client->setItems(Layout::moveItems(m_origins, point - m_start, snap), false);
+            m_client->setItems(applyRingTransform(m_origins, [&](Layout::Items next) {
+                return Layout::moveItems(std::move(next), point - m_start, snap);
+            }), false);
         } else {
-            m_client->setItems(Layout::resizeItems(m_origins, m_edges, point - m_start, snap), false);
+            m_client->setItems(applyRingTransform(m_origins, [&](Layout::Items next) {
+                return Layout::resizeItems(std::move(next), m_edges, point - m_start, snap);
+            }), false);
         }
         return;
     } else if (!m_edges.isNull()) {
-        p = Layout::resize(m_origin, m_edges, point - m_start,
-                            event->modifiers() & Qt::ShiftModifier, snap, !selectedZone().isEmpty());
+        if (isRing(m_selected)) {
+            Placement unrotated = m_origin;
+            unrotated.rotation = 0;
+            p = Layout::resize(unrotated, m_edges, point - m_start,
+                               event->modifiers() & Qt::ShiftModifier, snap, !selectedZone().isEmpty());
+            p.rotation = m_origin.rotation;
+        } else {
+            p = Layout::resize(m_origin, m_edges, point - m_start,
+                               event->modifiers() & Qt::ShiftModifier, snap, !selectedZone().isEmpty());
+        }
     } else {
         p = Layout::move(m_origin, point - m_start, snap, !selectedZone().isEmpty());
     }
@@ -1591,7 +1937,22 @@ void LayoutEditor::mouseReleaseEvent(QMouseEvent *event)
             QPolygonF area(rect);
             QList<Target> selection;
             for (auto it = m_placements.cbegin(); it != m_placements.cend(); ++it) {
-                if (area.intersects(Layout::polygon(it.value()))) {
+                bool intersects = false;
+                if (isRing(it.key())) {
+                    const auto &p = it.value();
+                    const double rx = p.width / 2.0;
+                    const double ry = p.height / 2.0;
+                    const double cx = p.x + rx;
+                    const double cy = p.y + ry;
+                    const double nx = qBound(rect.left(), cx, rect.right());
+                    const double ny = qBound(rect.top(), cy, rect.bottom());
+                    const double dx = rx > 0 ? (nx - cx) / rx : 2.0;
+                    const double dy = ry > 0 ? (ny - cy) / ry : 2.0;
+                    intersects = dx * dx + dy * dy <= 1.0;
+                } else {
+                    intersects = area.intersects(Layout::polygon(it.value()));
+                }
+                if (intersects) {
                     for (const auto &member : members(it.key())) {
                         if (!selection.contains(member)) {
                             selection.append(member);

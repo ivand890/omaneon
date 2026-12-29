@@ -225,14 +225,28 @@ LayoutEditor QQuickPaintedItem. QML owns shortcuts and numeric controls; C++
 owns geometry and edits. Canvas targets pair a device ID with an optional zone ID.
 A split device contributes only its non-empty zones to paint, hit testing and Tab
 order. The editor caches LED centers from full device details and the layout,
-using the sampler's whole-grid path for an unchanged zone. Drag edits update
+calling `Shape::samples` for shaped items and keeping the sampler's exact
+whole-grid and plugin-position paths for default `line` items. While an item is
+selected, LED 0 is drawn last on top with a larger ringed halo and a
+high-contrast triangular arrow pointing toward LED 1 so position and direction
+stay legible without relying on color. A `ring` item paints and hit-tests as an
+ellipse inscribed in its unrotated placement box (with an unrotated dashed guide
+and unrotated resize handles when selected alone), places its rotation handle
+outside the box along the ray from center through LED 0 (connected by a radial
+stem) so dragging it moves LED 0 without colliding with corner handles, and
+keeps group bounds, overlap checks and group rotation consistent by zeroing ring
+box rotation during bounds/orbit transforms while still orbiting each ring's
+center and advancing its LED 0 angle. Drag edits update
 locally and coalesce until release. Losing the grab or changing selection
 discards the pending drag. Layout polls carry a revision and are ignored
 during a drag, while edits are queued/in flight, or after a newer local edit.
 The next successful poll reflects changes from other clients. Each undo step
 keeps the before and after entries for changed devices, including hidden zone
 placements on rejoined controllers. Restoring the stored values together keeps
-automatic placements automatic across reset, undo and redo.
+automatic placements automatic across reset, undo and redo. Shape edits record
+one atomic undo step in `DaemonClient` (bundling the `ring` placement rounding
+with the shape patch in a single `layout.restore` request), while unrelated
+geometry undo steps preserve current shapes untouched.
 
 Groups are named sets of whole devices and split zones. Each target keeps its
 own placement, including automatic placement, and belongs to at most one group.
@@ -316,8 +330,12 @@ grouping hides the focused row, focus follows it to the group header. Dissolving
 a focused group moves focus to a visible former member. A hidden compact list
 resolves a pending scroll against the current view and selection when it opens.
 Clearing the selection cancels that scroll. The parent row keeps device
-settings available. Selecting a zone exposes its placement and a Zone name
-field (F2 from the canvas). The label includes the plugin name. Enter or
+settings available. Selecting a zone exposes its placement, LED **Shape**
+controls (`Line`, `Ring`, `Frame`, `Matrix` with only the chosen shape's
+options: `Reversed`, `Columns`, `Zigzag`), and a Zone name field (F2 from the
+canvas). Devices without zones expose the same shape controls directly; an
+unsplit zoned device explains that shapes are set per zone after splitting. The
+label includes the plugin name. Enter or
 focus loss commits the edit, Escape cancels it and clearing restores the
 plugin name. Undo and redo send only that zone's name change. Brightness
 and setup stay tied to the parent. Clicking empty canvas or

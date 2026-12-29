@@ -143,7 +143,16 @@ arrow on a split device row or press `Right` / `Left` while focused to unfold
 or fold its zones (mirrored in right-to-left layouts); a folded row shows its
 zone count and whether any zone inside is selected. Select a zone under the
 device name or drag its box
-to the fan or strip's position. Click **Zone name** in the inspector or press
+to the fan or strip's position. In the inspector next to **Placement**, choose
+the zone's LED **Shape** (**Line**, **Ring**, **Frame** or **Matrix**) and the
+options for that shape (**Reversed**, **Columns**, **Zigzag**); devices without
+zones can choose a shape directly, while an unsplit zoned device notes that
+shapes are set per zone after splitting. While an item is selected on the
+canvas, LED 1 is marked with a larger ringed dot and an arrow pointing toward
+LED 2 so you can match position and direction to the physical part without
+relying on color. Choosing **Ring** rounds the placement into a circle and
+rotating a ring moves LED 1 around it without distorting the outline; each
+shape change, including that rounding, is a single undo step. Click **Zone name** in the inspector or press
 `F2` on the canvas. Enter up to 64 characters and press Enter to save, or clear
 the field and press Enter to restore the plugin name. Placement resets and
 profile changes keep these names. Empty zones appear only in the list. Select

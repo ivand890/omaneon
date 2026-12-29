@@ -57,6 +57,8 @@ Rectangle {
     }
     readonly property bool zoneSelected: !!editor && editor.selectedZone.length > 0
     readonly property bool showPlacement: !multiple && hasSelection && (zoneSelected || !editor.split)
+    readonly property bool showShape: !multiple && hasSelection && (!!editor?.canShape || !!editor?.unsplitZoned)
+    readonly property string shapeType: editor?.shape.type ?? "line"
     readonly property bool showOrder: multiple || showPlacement
     readonly property bool selectedHasError: hasSelection && selectedDevice !== null
         && (selectedDevice.error || "").length > 0
@@ -373,7 +375,8 @@ Rectangle {
                                     enabled: root.hasSelection
                                     objectName: "placement-" + modelData.field
                                     readonly property real number: root.editor?.placement[modelData.field] ?? 0
-                                    modelText: root.zoneSelected ? String(number) : number.toFixed(4)
+                                    // Zones can be tiny, so keep significant digits instead of fixed decimals.
+                                    modelText: root.zoneSelected ? String(Number(number.toPrecision(5))) : number.toFixed(4)
                                     Connections {
                                         target: root.editor
                                         function onSelectedChanged() { field.synchronize() }
@@ -395,6 +398,160 @@ Rectangle {
                             : root.editor && root.editor.split ? qsTr("Reset device") : qsTr("Reset placement")
                         enabled: root.hasSelection
                         onClicked: root.editor.resetSelection()
+                    }
+
+                    ColumnLayout {
+                        objectName: "inspectorShapeSection"
+                        visible: root.showShape
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            text: qsTr("Shape")
+                            color: theme.secondaryText
+                            font.pixelSize: 11
+                            font.bold: true
+                            font.capitalization: Font.AllUppercase
+                            Layout.fillWidth: true
+                        }
+
+                        Label {
+                            objectName: "shapeUnsplitNote"
+                            visible: !!root.editor?.unsplitZoned
+                            text: qsTr("Shapes are set per zone after splitting.")
+                            color: theme.secondaryText
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+
+                        GridLayout {
+                            objectName: "shapeKindGrid"
+                            visible: !!root.editor?.canShape
+                            columns: root.compact ? 4 : 2
+                            columnSpacing: 8
+                            rowSpacing: 8
+                            Layout.fillWidth: true
+
+                            Repeater {
+                                model: [
+                                    {id: "line", label: qsTr("Line")},
+                                    {id: "ring", label: qsTr("Ring")},
+                                    {id: "frame", label: qsTr("Frame")},
+                                    {id: "matrix", label: qsTr("Matrix")}
+                                ]
+                                PlacementButton {
+                                    id: shapeButton
+                                    required property var modelData
+                                    readonly property bool active: root.shapeType === modelData.id
+                                    objectName: "shapeKind-" + modelData.id
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 1
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    checkable: true
+                                    checked: active
+                                    text: modelData.label
+                                    Accessible.role: Accessible.RadioButton
+                                    Accessible.name: modelData.label
+                                    background: Rectangle {
+                                        radius: Math.max(4, theme.radius)
+                                        color: parent.checked ? theme.accent
+                                            : (parent.enabled && (parent.visualFocus || parent.hovered)
+                                               ? theme.selection : "transparent")
+                                        border.width: parent.visualFocus ? 2 : 1
+                                        border.color: parent.visualFocus
+                                            ? (parent.checked ? theme.foreground : theme.accent)
+                                            : (parent.checked ? theme.accent : theme.border)
+                                    }
+                                    contentItem: Label {
+                                        text: parent.text
+                                        color: parent.checked ? theme.accentForeground
+                                            : (parent.enabled ? theme.foreground : theme.secondaryText)
+                                        font.bold: parent.checked
+                                        font.pixelSize: 13
+                                        elide: Text.ElideRight
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                    onClicked: {
+                                        shapeButton.checked = Qt.binding(() => shapeButton.active)
+                                        root.editor.setShapeKind(modelData.id)
+                                    }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            visible: !!root.editor?.canShape && root.shapeType === "matrix"
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label {
+                                text: qsTr("Columns")
+                                color: theme.secondaryText
+                                font.pixelSize: 12
+                                Layout.fillWidth: true
+                            }
+                            ModelTextField {
+                                id: shapeColumnsField
+                                objectName: "shapeColumns"
+                                Layout.fillWidth: true
+                                implicitHeight: 36
+                                modelText: String(root.editor?.shape.columns ?? 1)
+                                validator: IntValidator { bottom: 1; top: 8192 }
+                                Accessible.name: qsTr("Columns")
+                                onCommitted: value => {
+                                    if (root.editor)
+                                        root.editor.setShapeOption("columns", Number(value))
+                                }
+                                onVisibleChanged: {
+                                    if (!visible)
+                                        synchronize()
+                                }
+                                Connections {
+                                    target: root.editor
+                                    function onSelectedChanged() { shapeColumnsField.synchronize() }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            visible: !!root.editor?.canShape && root.shapeType === "matrix"
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Label {
+                                text: qsTr("Zigzag")
+                                color: theme.foreground
+                                font.pixelSize: 13
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            Switch {
+                                objectName: "shapeZigzag"
+                                checked: !!root.editor?.shape.zigzag
+                                Accessible.name: qsTr("Zigzag")
+                                onToggled: root.editor.setShapeOption("zigzag", checked)
+                            }
+                        }
+
+                        RowLayout {
+                            visible: !!root.editor?.canShape && root.shapeType !== "line"
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Label {
+                                text: qsTr("Reversed")
+                                color: theme.foreground
+                                font.pixelSize: 13
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                            }
+                            Switch {
+                                objectName: "shapeReverse"
+                                checked: !!root.editor?.shape.reverse
+                                Accessible.name: qsTr("Reversed")
+                                onToggled: root.editor.setShapeOption("reverse", checked)
+                            }
+                        }
                     }
                 }
 
