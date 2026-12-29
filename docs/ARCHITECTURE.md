@@ -146,7 +146,7 @@ equally to the RGB average (integer division).
 Footprints clip to the canvas, with the nearest pixel as a fallback when no pixel
 center is covered. The window uses the same Layout geometry for polygons, hit tests, LED points,
 movement, anchored resizing and rotation. Polygons rotate in normalized canvas
-coordinates; LED points clamp to the canvas before footprint sampling.
+coordinates. Grid LED points clamp to the canvas before footprint sampling.
 Hits cycle in descending ID order on repeated clicks. The selection is painted
 last so its handles remain accessible. Cycling waits for release so a drag
 can move a device under another one. A window-local zoom and offset map
@@ -194,11 +194,20 @@ The placement's `rotation` sets the position of the first LED. A ring keeps its
 outline when rotated: only the LEDs move around it, because rotating its box in
 normalized coordinates would squash it on the non-square canvas. All shapes adapt
 automatically when the LED count changes, including 0 LEDs (no samples) and
-1 LED (centered with the full placement footprint). One pure helper,
-`Shape::samples`, computes both clamped normalized centers and rotated
-footprint half-axes for the sampler and the window's LED dots so they cannot
-diverge. `Sampler` caches prepared pixel footprints per `(shape, ledCount,
-placement, canvasSize)` in a bounded LRU cache so steady frames avoid repeated
+1 LED (centered with the full placement footprint).
+
+A frame normally sits half a footprint inside its placement. The inset leaves
+at least one pixel between opposite edges, or half the short side when the
+placement is thinner than two pixels. Each
+footprint spans one LED interval along the resulting perimeter. Multi-LED
+frames keep distinct centers even beyond the canvas edge. The sampler clips
+their footprints to the canvas and falls back to the nearest pixel for an
+empty footprint.
+
+`Shape::samples` computes normalized centers and rotated footprint half-axes
+for the sampler and the window's LED dots. `Sampler` caches prepared pixel
+footprints per `(shape, ledCount, placement, canvasSize)` in a bounded LRU
+cache so steady frames avoid repeated
 trigonometry. A shaped zone is always sampled through its shape while its
 device is split, including when its placement has not moved from the seeded
 whole-grid rectangle. Choosing `ring` adjusts the placement around its center
@@ -727,12 +736,17 @@ set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
 fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
 `{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, shapes?: {deviceId: shape}, zoneShapes?: {deviceId: {zoneId: shape}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
-`zoneNames` remembers plugin labels. `customZoneNames` stores only user
+`zoneNames` remembers plugin labels, including those for temporarily missing
+zones with a saved placement, shape or custom name. A connected device only
+accepts edits to zones it currently reports. `customZoneNames` stores only user
 overrides, up to 256 per device and 1024 total. `shapes` stores non-default
 shapes for devices without zones (up to 1024), and `zoneShapes` stores
-non-default zone shapes (up to 256 per device and 1024 total). Placement
-resets, changes to LED counts and rejoining a device leave the overrides and
-shapes intact.
+non-default zone shapes (up to 256 per device and 1024 total). Both records
+can coexist for one ID. The CLI shows the zone shapes when the connected
+device reports zones and the whole-device shape otherwise. A saved whole-device
+shape retains a device name, falling back to the ID for an unnamed unplugged
+device. Placement resets, changes to LED counts and rejoining a device leave
+the overrides and shapes intact.
 Existing `layout.json` files without `zones`, `shapes` or `zoneShapes` load
 without loss. Disconnected
 device and zone placements are retained. Invalid layout files are renamed

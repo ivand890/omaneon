@@ -207,6 +207,11 @@ private slots:
         QVERIFY(QDir().mkpath(root.filePath("zoned")));
         QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"),
                             root.filePath("zoned/virtual.js")));
+        // Some plugins omit a zone altogether when its LED count reaches zero.
+        QVERIFY(QDir().mkpath(root.filePath("changing")));
+        auto changing = read(root.filePath("zoned/virtual.js"));
+        changing.replace("return zones;", "return zones.filter(zone => zone.leds.length > 0);");
+        write(root.filePath("changing/virtual.js"), changing);
         QVERIFY(QDir().mkpath(root.filePath("unzoned")));
         write(root.filePath("unzoned/single.js"), SingleZonePlugin);
     }
@@ -602,6 +607,143 @@ private slots:
         QCOMPARE(Sampler::sample(checkerboard, strip, roundBox, ring), avgRing);
     }
 
+    void frameKeepsDistinctSides()
+    {
+        Shape frame;
+        frame.kind = Shape::Kind::Frame;
+        const auto normal = Shape::samples(frame, 4, {0, 0, 1, 1, 0});
+        QCOMPARE(normal.first().center, QPointF(65.0 / 320, 65.0 / 200));
+        for (const Placement &box : {Placement{0, 0, 1, 0.1, 0}, Placement{0, 0, 0.05, 1, 0},
+                                     Placement{0.1, 0.2, 0.8, 1e-7, 0},
+                                     Placement{0, 0, 1, std::nextafter(320.0 / 600, 1.0), 0},
+                                     Placement{-0.25, 0.2, 1, 0.1, 0}}) {
+            for (int count : {4, 8, 13, 32}) {
+                const auto points = Shape::samples(frame, count, box);
+                QCOMPARE(points.size(), count);
+                const auto first = points.first();
+                const double w = (box.width - 2 * (first.center.x() - box.x)) * 320;
+                const double h = (box.height - 2 * (first.center.y() - box.y)) * 200;
+                QVERIFY(w > 0 && h > 0);
+                const double spacing = 2 * (w + h) / count;
+                for (int i = 0; i < count; ++i) {
+                    for (int j = 0; j < i; ++j) {
+                        QVERIFY(points[i].center != points[j].center);
+                    }
+                    QCOMPARE(2 * points[i].u.x() * 320, spacing);
+                    QCOMPARE(2 * points[i].v.y() * 200, spacing);
+                }
+            }
+        }
+    }
+
+    void unshapedPixelBoundaries()
+    {
+        const auto device = makeStripDevice("strip", 1);
+        QImage image(320, 200, QImage::Format_RGB32);
+        image.fill(Qt::black);
+        for (int x = 0; x < image.width(); ++x) {
+            image.setPixel(x, 11, qRgb(255, 255, 255));
+        }
+        const Placement repro{0, 0.017500000000000002, 1, 0.04, 0};
+        QCOMPARE(Sampler::sample(image, device, repro).first(), qRgb(0, 0, 0));
+
+        // A full-width grid cell on a row gradient isolates vertical rounding. The
+        // pre-shape sampler used both the polygon bounds and the actual edge crossings.
+        for (int y = 0; y < image.height(); ++y) {
+            for (int x = 0; x < image.width(); ++x) {
+                image.setPixel(x, y, qRgb(y, y, y));
+            }
+        }
+        for (int row = 0; row < 160; ++row) {
+            for (int rows : {4, 7, 8, 11, 19, 32}) {
+                const Placement p{0, (row + 0.5) / 200, 1, rows / 200.0, 0};
+                const double center = p.y + p.height / 2;
+                const double top = (center - p.height / 2) * 200;
+                const double bottom = (center + p.height / 2) * 200;
+                const QPolygonF corners{{0, top}, {320, top}, {320, bottom}, {0, bottom}};
+                const auto bounds = corners.boundingRect();
+                int sum = 0, count = 0;
+                for (int y = 0; y < 200; ++y) {
+                    if (y + 0.5 >= bounds.top() && y + 0.5 < bounds.bottom() && y + 0.5 < bottom) {
+                        sum += y;
+                        ++count;
+                    }
+                }
+                const int mean = sum / count;
+                QCOMPARE(Sampler::sample(image, device, p).first(), qRgb(mean, mean, mean));
+            }
+        }
+    }
+
+    void unshapedFallbackPixel()
+    {
+        QImage image(1, 1, QImage::Format_ARGB32_Premultiplied);
+        image.fill(qRgba(60, 30, 10, 128));
+        const Placement tiny{0, 0, 0.02, 0.02, 0};
+        QCOMPARE(Sampler::sample(image, makeStripDevice("strip", 1), tiny).first(), image.pixel(0, 0));
+    }
+
+    void temporarilyMissingZone_data()
+    {
+        QTest::addColumn<bool>("restore");
+        QTest::newRow("setShape") << false;
+        QTest::newRow("restore") << true;
+    }
+
+    void temporarilyMissingZone()
+    {
+        QFETCH(bool, restore);
+        const QString id = "virtual:0";
+        const QStringList paths{root.filePath("changing")};
+        addVirtual(0);
+        start(paths);
+        const QJsonObject ring{{"type", "ring"}}, frame{{"type", "frame"}};
+        call("layout.setShape", {{"id", id}, {"zone", "left"}, {"shape", ring}});
+        call("layout.restore", {{"devices", QJsonObject{{id, QJsonObject{
+            {"customZoneNames", QJsonObject{{"left", "Fan"}}}}}}}});
+        call("devices.setProperty", {{"id", id}, {"property", "ledCount"}, {"value", 1}});
+        const auto zones = [&] { return call("layout.zones", {{"id", id}})[id].toObject()["zones"].toArray(); };
+        QTRY_COMPARE(zones().size(), 1);
+        const auto edit = [&](const QString &zone, const QString &error = {}) {
+            if (restore) {
+                const QJsonObject patch{{"zoneShapes", QJsonObject{{zone, frame}}}};
+                call("layout.restore", {{"devices", QJsonObject{{id, patch}}}}, error);
+            } else {
+                call("layout.setShape", {{"id", id}, {"zone", zone}, {"shape", frame}}, error);
+            }
+        };
+        edit("right");
+        edit("left", "invalid_params");
+        stop();
+        start(paths);
+        call("devices.setProperty", {{"id", id}, {"property", "ledCount"}, {"value", 8}});
+        QTRY_COMPARE(zones().size(), 2);
+        const auto returned = zones();
+        QCOMPARE(returned[0].toObject()["shape"].toObject()["type"], "ring");
+        QCOMPARE(returned[0].toObject()["customName"], "Fan");
+        QCOMPARE(returned[1].toObject()["shape"].toObject()["type"], "frame");
+        QVERIFY(!QFileInfo::exists(config + "/layout.json.bad"));
+    }
+
+    void restoreUnpluggedShapeWithoutName()
+    {
+        const QString id = "virtual:0";
+        const QJsonObject saved{{"version", 1}, {"placements", QJsonObject{
+            {id, Layout::json({0.1, 0.2, 0.4, 0.2, 0})}}}};
+        write(config + "/layout.json", QJsonDocument(saved).toJson());
+        start({root.filePath("unzoned")});
+        const QJsonObject patch{{"placement", QJsonValue::Null}, {"zones", QJsonValue::Null},
+                                {"shape", QJsonObject{{"type", "frame"}}}};
+        call("layout.restore", {{"devices", QJsonObject{{id, patch}}}});
+        stop();
+        start({root.filePath("unzoned")});
+        const auto entry = call("layout.get")[id].toObject();
+        QCOMPARE(entry["shape"].toObject()["type"], "frame");
+        QCOMPARE(entry["name"], id);
+        QCOMPARE(entry["automatic"], true);
+        QVERIFY(!QFileInfo::exists(config + "/layout.json.bad"));
+    }
+
     void daemonZonedShapesLifecycle()
     {
         addVirtual(0);
@@ -690,7 +832,10 @@ private slots:
         daemon->m_deviceShapes.insert(id, stale);
         call("layout.restore", {{"devices", QJsonObject{{id, QJsonObject{
             {"zoneShapes", QJsonObject{{"right", QJsonObject{{"type", "ring"}}}}}}}}}});
-        QVERIFY(!daemon->m_deviceShapes.contains(id));
+        QCOMPARE(daemon->m_deviceShapes.value(id), stale);
+        QVERIFY(!call("layout.get")[id].toObject().contains("shape"));
+        QCOMPARE(call("layout.zones", {{"id", id}})[id].toObject()["zones"].toArray()[1]
+                     .toObject()["shape"].toObject()["type"], "ring");
 
         // Atomic write rollback: block layout.json and switch "left" to frame -> neither changes.
         const auto beforeFail = call("layout.get", {{"includeZones", true}});
@@ -945,6 +1090,30 @@ private slots:
         QCOMPARE(run({"layout", "shape", "virtual:0", "--zone", "left", "--clear", "--json"}), 0);
         QCOMPARE(QJsonDocument::fromJson(output).object()["virtual:0"].toObject()["zones"]
                      .toObject()["left"].toObject()["type"], "line");
+        stop();
+
+        // The same ID can alternate between whole-device and zone shapes.
+        start({root.filePath("unzoned")});
+        QCOMPARE(run({"layout", "shape", "virtual:0", "frame", "--json"}), 0);
+        const auto frame = QJsonDocument::fromJson(output).object();
+        QCOMPARE(frame["virtual:0"].toObject()["shape"].toObject()["type"], "frame");
+        QCOMPARE(run({"layout", "shape", "virtual:0", "--json"}), 0);
+        QCOMPARE(QJsonDocument::fromJson(output).object(), frame);
+        stop();
+        start({root.filePath("unzoned")});
+        QCOMPARE(run({"layout", "shape", "--json"}), 0);
+        QCOMPARE(QJsonDocument::fromJson(output).object(), frame);
+        stop();
+        start({root.filePath("zoned")});
+        QCOMPARE(run({"layout", "shape", "virtual:0", "--json"}), 0);
+        QCOMPARE(QJsonDocument::fromJson(output).object()["virtual:0"].toObject()["zones"]
+                     .toObject()["right"].toObject()["type"], "matrix");
+        QCOMPARE(run({"layout", "shape", "virtual:0", "--zone", "left", "ring"}), 0);
+        stop();
+        start({root.filePath("unzoned")});
+        QCOMPARE(run({"layout", "shape", "--json"}), 0);
+        QCOMPARE(QJsonDocument::fromJson(output).object(), frame);
+        QVERIFY(!QFileInfo::exists(config + "/layout.json.bad"));
         stop();
 
         // Unzoned device CLI flow (show, set, edit placement, clear) in a fresh config dir.

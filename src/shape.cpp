@@ -146,9 +146,14 @@ QList<ShapeSample> Shape::samples(const Shape &shape, int ledCount,
     const auto makeSample = [&](double lx, double ly, double hw, double hh) -> ShapeSample {
         const double x = (lx - 0.5) * placement.width;
         const double y = (ly - 0.5) * placement.height;
+        QPointF center(cx + x * cosA - y * sinA, cy + x * sinA + y * cosA);
+        // Clamping individual frame LEDs can fold a whole edge onto one point.
+        // Let the sampler clip their footprints instead.
+        if (shape.kind != Kind::Frame || ledCount == 1) {
+            center = {qBound(0.0, center.x(), 1.0), qBound(0.0, center.y(), 1.0)};
+        }
         return {
-            {qBound(0.0, cx + x * cosA - y * sinA, 1.0),
-             qBound(0.0, cy + x * sinA + y * cosA, 1.0)},
+            center,
             {cosA * placement.width * hw, sinA * placement.width * hw},
             {-sinA * placement.height * hh, cosA * placement.height * hh}
         };
@@ -198,17 +203,23 @@ QList<ShapeSample> Shape::samples(const Shape &shape, int ledCount,
                                        cosA * placement.height * canvasH);
         const double widthPx = lenX > 1e-9 ? lenX : 1.0;
         const double heightPx = lenY > 1e-9 ? lenY : 1.0;
-        const double side = qMin(qMin(widthPx, heightPx),
-                                 2.0 * (widthPx + heightPx) / (ledCount + 4));
-        const double hw = (side * 0.5) / widthPx;
-        const double hh = (side * 0.5) / heightPx;
-        const double iw = qMax(0.0, widthPx - side);
-        const double ih = qMax(0.0, heightPx - side);
+        // A square footprint touching the box spans one interval on the inset
+        // perimeter. Leave at least one pixel between opposite edges (half the
+        // short side for sub-two-pixel boxes), even at the rounding boundary.
+        const double side = 2.0 * (widthPx + heightPx) / (ledCount + 4);
+        const double shortSide = qMin(widthPx, heightPx);
+        const double minGap = qMin(1.0, shortSide / 2);
+        const double inset = qMin(side, shortSide - minGap) / 2;
+        const double iw = widthPx - 2 * inset;
+        const double ih = heightPx - 2 * inset;
         const double perimeter = 2.0 * (iw + ih);
-        const double x0 = hw;
-        const double x1 = 1.0 - hw;
-        const double y0 = hh;
-        const double y1 = 1.0 - hh;
+        const double halfSpacing = perimeter / (2.0 * ledCount);
+        const double hw = halfSpacing / widthPx;
+        const double hh = halfSpacing / heightPx;
+        const double x0 = inset / widthPx;
+        const double x1 = 1.0 - x0;
+        const double y0 = inset / heightPx;
+        const double y1 = 1.0 - y0;
         for (int i = 0; i < ledCount; ++i) {
             const double dist = shape.reverse
                 ? (i == 0 ? 0.0 : perimeter - perimeter * i / ledCount)

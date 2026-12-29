@@ -52,13 +52,16 @@ PreparedFootprint prepareFootprint(const QPointF &center, const QPointF &u, cons
         maxY = qMax(maxY, py);
     }
     prepared.top = qBound(0, int(std::ceil(minY - 0.5)), height);
-    prepared.bottom = qBound(0, int(std::ceil(maxY - 0.5)), height);
+    // Match QPolygonF::boundingRect().bottom() from the original grid sampler.
+    // Using maxY directly can round to the other side of a pixel center.
+    const double bottom = minY + (maxY - minY);
+    prepared.bottom = qBound(0, int(std::ceil(bottom - 0.5)), height);
     prepared.fallbackX = qBound(0, int(center.x() * width), width - 1);
     prepared.fallbackY = qBound(0, int(center.y() * height), height - 1);
     return prepared;
 }
 
-QRgb averageFootprint(const QImage &rgb, const PreparedFootprint &footprint)
+QRgb averageFootprint(const QImage &rgb, const PreparedFootprint &footprint, const QImage &fallback)
 {
     quint64 sumR = 0, sumG = 0, sumB = 0;
     quint64 count = 0;
@@ -93,8 +96,8 @@ QRgb averageFootprint(const QImage &rgb, const PreparedFootprint &footprint)
     if (count) {
         return qRgb(int(sumR / count), int(sumG / count), int(sumB / count));
     }
-    const auto *row = reinterpret_cast<const QRgb *>(rgb.constScanLine(footprint.fallbackY));
-    return row[footprint.fallbackX];
+    // Grid sampling historically returned the source pixel before format conversion.
+    return fallback.pixel(footprint.fallbackX, footprint.fallbackY);
 }
 
 const QList<PreparedFootprint> &cachedShapeFootprints(const Shape &shape, int ledCount,
@@ -141,7 +144,7 @@ QList<QRgb> sampleShape(const QImage &rgb, const Shape &shape, int ledCount,
     QList<QRgb> colors;
     colors.reserve(footprints.size());
     for (const auto &footprint : footprints) {
-        colors.append(averageFootprint(rgb, footprint));
+        colors.append(averageFootprint(rgb, footprint, rgb));
     }
     return colors;
 }
@@ -180,7 +183,7 @@ QList<QRgb> Sampler::sample(const QImage &image, const QJsonObject &device,
         }
         const auto center = point(device, led.toObject(), placement);
         colors.append(averageFootprint(rgb, prepareFootprint(center, u, v,
-                                                             rgb.width(), rgb.height())));
+                                                             rgb.width(), rgb.height()), image));
     }
     return colors;
 }

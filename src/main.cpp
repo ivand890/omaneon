@@ -416,14 +416,18 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
                                 }
                                 return map;
                             };
+                            const auto deviceShapes = [&](const QString &deviceId) -> QJsonObject {
+                                const auto map = deviceZoneShapes(deviceId);
+                                // A remembered zone layout can outlive the plugin's last zone.
+                                if (map.isEmpty()) {
+                                    return {{"shape", shapeOrLine(layout.value(deviceId).toObject())}};
+                                }
+                                return {{"zones", map}};
+                            };
                             if (!options.shapeSet && options.device.isEmpty()) {
                                 QJsonObject all;
                                 for (const auto &deviceId : ids) {
-                                    if (zones.contains(deviceId)) {
-                                        all.insert(deviceId, QJsonObject{{"zones", deviceZoneShapes(deviceId)}});
-                                    } else {
-                                        all.insert(deviceId, QJsonObject{{"shape", shapeOrLine(layout.value(deviceId).toObject())}});
-                                    }
+                                    all.insert(deviceId, deviceShapes(deviceId));
                                 }
                                 printShapes(all);
                                 app.exit(0);
@@ -437,11 +441,11 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
                             }
                             if (!options.shapeSet) {
                                 if (!options.zone.isEmpty()) {
-                                    if (!zones.contains(id)) {
+                                    const auto zoneMap = deviceZoneShapes(id);
+                                    if (zoneMap.isEmpty()) {
                                         fail(QObject::tr("Device does not declare zones."));
                                         return;
                                     }
-                                    const auto zoneMap = deviceZoneShapes(id);
                                     if (!zoneMap.contains(options.zone)) {
                                         fail(QObject::tr("Unknown zone: %1").arg(options.zone));
                                         return;
@@ -450,11 +454,7 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
                                     app.exit(0);
                                     return;
                                 }
-                                if (zones.contains(id)) {
-                                    printShapes({{id, QJsonObject{{"zones", deviceZoneShapes(id)}}}});
-                                } else {
-                                    printShapes({{id, QJsonObject{{"shape", shapeOrLine(layout.value(id).toObject())}}}});
-                                }
+                                printShapes({{id, deviceShapes(id)}});
                                 app.exit(0);
                                 return;
                             }

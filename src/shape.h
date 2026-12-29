@@ -42,7 +42,7 @@ struct Shape
     static QString describe(const Shape &shape);
 
     // Pure geometry shared by the sampler and the window's LED dots so they cannot diverge.
-    // Returns clamped normalized canvas centers and normalized footprint half-axes.
+    // Normalized centers and footprint half-axes. Frames can extend past the canvas.
     static QList<ShapeSample> samples(const Shape &shape, int ledCount,
                                       const Placement &placement,
                                       QSizeF canvasSize = {CanvasWidth, CanvasHeight});
