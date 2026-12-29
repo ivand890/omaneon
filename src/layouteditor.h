@@ -168,7 +168,8 @@ private:
     QList<Target> visibilityTargetsForSelection() const;
     void applyVisibility(const QList<Target> &targets, std::optional<bool> hide = {});
     Layout::Items selectedItems() const;
-    void rotateSelection(const Layout::Items &items, const Placement &box, double degrees, bool snap, bool commit);
+    enum class Rotation { Drag, Step, Absolute };
+    void rotateSelection(const Layout::Items &items, const Placement &box, double degrees, bool snap, Rotation mode);
     Shape shapeFor(const Target &target) const;
     bool isRing(const Target &target) const;
     bool isSingleRing() const;

@@ -56,8 +56,8 @@ Rectangle {
         return editor ? editor.selectedName : selectedDeviceId
     }
     readonly property bool zoneSelected: !!editor && editor.selectedZone.length > 0
-    readonly property bool showPlacement: hasSelection && (multiple
-        ? !!editor.groupName && editor.placement.width !== undefined : zoneSelected || !editor.split)
+    readonly property bool showPlacement: hasSelection && editor.placement.width !== undefined
+        && (multiple ? !!editor.groupName : zoneSelected || !editor.split)
     readonly property bool showShape: !multiple && hasSelection && (!!editor?.canShape || !!editor?.unsplitZoned)
     readonly property string shapeType: editor?.shape.type ?? "line"
     readonly property bool showOrder: multiple || showPlacement
@@ -370,7 +370,7 @@ Rectangle {
                     }
 
                     ColumnLayout {
-                        visible: root.zoneSelected
+                        visible: root.zoneSelected && root.showPlacement
                         Layout.fillWidth: true
                         spacing: 3
                         Label {
@@ -481,7 +481,7 @@ Rectangle {
                         objectName: "resetPlacementButton"
                         text: root.zoneSelected ? qsTr("Reset zone")
                             : root.editor && root.editor.split ? qsTr("Reset device") : qsTr("Reset placement")
-                        enabled: root.hasSelection
+                        visible: !root.zoneSelected || root.showPlacement
                         onClicked: root.editor.resetSelection()
                     }
 

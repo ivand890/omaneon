@@ -132,6 +132,7 @@ private:
     QHash<QString, OutputCorrection> m_corrections;
     Profiles m_profiles;
     QString m_activeProfile;
+    qint64 m_profileApplyCount = 0;
     QJsonObject m_activeParameters;
     QJsonObject m_effectValues;
     QJsonObject m_deviceValues;

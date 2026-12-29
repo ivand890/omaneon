@@ -1493,8 +1493,10 @@ private slots:
                           button->mapToScene(button->boundingRect().center()).toPoint());
         // One optimistic update and one write, regardless of the number of targets.
         QCOMPARE(client.m_layoutRevision, revision + 2);
-        QCOMPARE(client.m_undo.size(), 1);
+        QCOMPARE(client.m_layoutPending, 1);
+        QVERIFY(!client.canUndoLayout());
         QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.m_undo.size(), 1);
         QVERIFY(!button->isEnabled());
         QCOMPARE(editor->canvasRect(), view);
         QCOMPARE(editor->selectionCount(), 2);

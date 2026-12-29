@@ -990,8 +990,14 @@ void Daemon::registerMethods()
     });
     m_methods.insert("layout.restore", [this](const QJsonObject &params, Reply reply) {
         const auto entries = params.value("devices").toObject();
-        if (!params.value("devices").isObject()
-            || (entries.isEmpty() && !params.contains("groups") && !params.contains("order")
+        const auto placements = params.value("placements").toArray();
+        const auto rotations = params.value("groupRotations").toObject();
+        const bool patchGeometry = !placements.isEmpty() || !rotations.isEmpty();
+        if ((params.contains("placements") && (placements.isEmpty() || placements.size() > Layout::MaxMembers))
+            || (params.contains("groupRotations") && (rotations.isEmpty() || rotations.size() > Layout::MaxGroups
+                                                     || params.contains("groups")))
+            || (!params.value("devices").isObject() && (!patchGeometry || params.contains("devices")))
+            || (!patchGeometry && entries.isEmpty() && !params.contains("groups") && !params.contains("order")
                 && !params.contains("hidden"))) {
             reply({{}, "invalid_params", tr("Expected device layouts.")});
             return;
@@ -1183,7 +1189,7 @@ void Daemon::registerMethods()
                 return;
             }
         }
-        if (params.contains("groups") || params.contains("order") || params.contains("hidden")) {
+        if (patchGeometry || params.contains("groups") || params.contains("order") || params.contains("hidden")) {
             const auto remembered = [&](const Layout::Target &target) {
                 const auto &id = target.device;
                 const auto saved = candidate.zones.value(id);
@@ -1220,6 +1226,54 @@ void Daemon::registerMethods()
                 }
                 return remembered(target);
             };
+            // Resolve individual edits against the live layout. A connected plugin
+            // must still report a zone before a client can change its placement.
+            std::set<Layout::Target> seen;
+            for (const auto &value : placements) {
+                auto entry = value.toObject();
+                const auto placement = entry.take("placement");
+                Layout::Target target;
+                Placement parsed;
+                if (!Layout::targetFromJson(entry, &target) || !seen.insert(target).second
+                    || entries.value(target.device).toObject().contains("placement") || !known(target)
+                    || (!placement.isNull() && !Layout::placementFromJson(placement.toObject(), &parsed,
+                                                                          nullptr, !target.zone.isEmpty()))) {
+                    reply({{}, "invalid_params", tr("Invalid placement patch.")});
+                    return;
+                }
+                auto &map = target.zone.isEmpty() ? candidate.placements : candidate.zones[target.device].placements;
+                const auto &key = target.zone.isEmpty() ? target.device : target.zone;
+                if (placement.isNull()) {
+                    // The placement may be all that identifies an unplugged target. Groups,
+                    // stacking and hidden items need another record to survive a restart.
+                    if (target.zone.isEmpty()) {
+                        if (!names.contains(key)) {
+                            names.insert(key, key);
+                        }
+                    } else {
+                        auto labels = zoneNames.value(target.device).toObject();
+                        if (!labels.contains(key)) {
+                            labels.insert(key, key);
+                            zoneNames.insert(target.device, labels);
+                        }
+                    }
+                    map.remove(key);
+                } else {
+                    map.insert(key, parsed);
+                }
+            }
+            // Splitting or rejoining in the same request can dissolve a group.
+            Layout::removeMembers(candidate.groups, [&candidate](const Layout::Target &target) {
+                return candidate.zones.value(target.device).split == target.zone.isEmpty();
+            });
+            for (auto it = rotations.begin(); it != rotations.end(); ++it) {
+                auto group = candidate.groups.find(it.key());
+                if (group == candidate.groups.end() || !it.value().isDouble() || !std::isfinite(it.value().toDouble())) {
+                    reply({{}, "invalid_params", tr("Invalid layout groups.")});
+                    return;
+                }
+                group->rotation = Layout::rotate({}, it.value().toDouble(), false).rotation;
+            }
             // These updates send the whole set. A zone its plugin no longer reports
             // must not reject the rest.
             const auto knownOrRemembered = [&](const Layout::Target &target) {
@@ -1241,7 +1295,7 @@ void Daemon::registerMethods()
                 return;
             }
         }
-        if (hasShapeChanges) {
+        if (hasShapeChanges || patchGeometry) {
             if (!commitLayout(std::move(candidate), names, zoneNames, custom,
                               candidateDeviceShapes, candidateZoneShapes)) {
                 reply({{}, "layout_io_error", tr("Cannot save layout changes.")});
@@ -1738,6 +1792,7 @@ void Daemon::registerMethods()
         const auto profiles = profileStatus();
         reply({QJsonObject{{"activeProfile", profiles.value("activeProfile")},
                            {"unsavedChanges", profiles.value("unsavedChanges")},
+                           {"profileApplyCount", m_profileApplyCount},
                            {"conflicts", m_conflicts.conflicts()}, {"version", Cli::Version}, {"protocol", 1},
                            {"pid", QCoreApplication::applicationPid()},
                            {"uptimeSeconds", m_uptime.elapsed() / 1000},
@@ -2601,6 +2656,7 @@ Daemon::Result Daemon::applyProfile(const QString &id)
         }
         return {{}, "profile_io_error", tr("Cannot save the applied setup.")};
     }
+    ++m_profileApplyCount;
     m_activeProfile = id;
     m_output = output;
     m_corrections.clear();

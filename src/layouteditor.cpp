@@ -237,6 +237,9 @@ QVariantMap LayoutEditor::placement() const
     if (selectedZone().isEmpty()) {
         return entry;
     }
+    if (!m_placements.contains(m_selected)) {
+        return {};
+    }
     auto result = Layout::json(current()).toVariantMap();
     result.insert("connected", entry.value("connected"));
     result.insert("automatic", !entry.value("zoneLayout").toMap().value("placements")
@@ -482,7 +485,7 @@ void LayoutEditor::resetSelection()
             if (!targets.isEmpty() || !groups.isEmpty()) {
                 m_client->resetItems(targets, groups);
             }
-        } else {
+        } else if (selectedZone().isEmpty() || m_placements.contains(m_selected)) {
             m_client->resetPlacement(selected(), selectedZone());
         }
     }
@@ -500,7 +503,7 @@ void LayoutEditor::setSelected(const QString &id)
 
 void LayoutEditor::select(const QString &id, const QString &zone)
 {
-    if (zone.isEmpty() || m_placements.contains({id, zone})) {
+    if (zone.isEmpty() || m_placements.contains({id, zone}) || m_membership.contains({id, zone})) {
         const auto mods = QGuiApplication::keyboardModifiers();
         selectTarget({id, zone}, mods & Qt::ShiftModifier, mods & Qt::ControlModifier);
     }
@@ -508,7 +511,7 @@ void LayoutEditor::select(const QString &id, const QString &zone)
 
 void LayoutEditor::selectMember(const QString &id, const QString &zone)
 {
-    if (zone.isEmpty() || m_placements.contains({id, zone})) {
+    if (zone.isEmpty() || m_placements.contains({id, zone}) || m_membership.contains({id, zone})) {
         const auto mods = QGuiApplication::keyboardModifiers();
         selectTarget({id, zone}, mods & Qt::ShiftModifier, true);
     }
@@ -903,7 +906,7 @@ QString LayoutEditor::customZoneName() const
 
 void LayoutEditor::renameZone(const QString &name)
 {
-    if (m_client && selectionCount() == 1 && !selectedZone().isEmpty()) {
+    if (m_client && selectionCount() == 1 && !selectedZone().isEmpty() && m_placements.contains(m_selected)) {
         m_client->renameZone(m_selected, name);
     }
 }
@@ -948,7 +951,9 @@ LayoutEditor::Target LayoutEditor::nextTarget(int direction, bool unselected) co
     }
     for (qsizetype i = 0; i < stops.size(); ++i, index += direction) {
         const auto target = stops.at((index + stops.size()) % stops.size());
-        if (!unselected || (!(target == current) && !m_selection.contains(target))) {
+        const auto group = m_membership.value(target);
+        if (!unselected || (group.isEmpty() ? !m_selection.contains(target)
+                                           : !isWholeGroupSelected(group, m_selection))) {
             return target;
         }
     }
@@ -1005,9 +1010,6 @@ bool LayoutEditor::setSelection(QList<Target> targets, Target primary)
             [this](const Target &t) { return m_placements.contains(t); });
         if (active != targets.cend()) {
             primary = *active;
-        } else if (!isWholeGroupSelected(m_membership.value(primary), targets)) {
-            primary = {primary.device, {}};
-            targets = {primary};
         }
     }
     if (m_selected == primary && m_selection == targets) {
@@ -1112,9 +1114,9 @@ void LayoutEditor::updateRows()
         row.insert("folded", foldable && !m_expanded.contains(foldKey));
         row.insert("selectedChildCount", selectedCount);
         row.insert("hasSelectedChild", selectedCount > 0 && !selected);
-        // An empty member still counts towards its group, but its own row
-        // only needs a visibility control to undo an earlier hide.
-        row.insert("canHide", !targets.isEmpty() && (!row.value("empty").toBool() || hiddenCount > 0));
+        const bool selectable = !row.value("empty").toBool() || kind == QStringLiteral("member") || !group.isEmpty();
+        row.insert("selectable", selectable);
+        row.insert("canHide", !targets.isEmpty() && (selectable || hiddenCount > 0));
         row.insert("hidden", hiddenCount > 0 && hiddenCount == targets.size());
         row.insert("hiddenChildCount", hiddenCount);
         rows.append(row);
@@ -1325,9 +1327,10 @@ void LayoutEditor::clientChanged()
         const auto reportedCount = zones.size();
         if (detailed) {
             const auto names = entry.value("zoneNames").toMap();
-            for (const auto &target : std::as_const(m_hidden)) {
+            // Stored members remain reachable for removal even after a plugin drops a zone.
+            const auto appendMissing = [&](const Target &target) {
                 if (target.device != id || target.zone.isEmpty()) {
-                    continue;
+                    return;
                 }
                 const auto reported = [&](const QJsonValue &zone) {
                     return zone.toObject().value("id") == target.zone;
@@ -1336,6 +1339,12 @@ void LayoutEditor::clientChanged()
                     zones.append(QJsonObject{{"id", target.zone},
                         {"name", names.value(target.zone, target.zone).toString()}});
                 }
+            };
+            for (const auto &target : std::as_const(m_hidden)) {
+                appendMissing(target);
+            }
+            for (auto it = m_membership.cbegin(); it != m_membership.cend(); ++it) {
+                appendMissing(it.key());
             }
         }
         QString foldKey;
@@ -1353,6 +1362,7 @@ void LayoutEditor::clientChanged()
             const auto zone = zones.at(i).toObject();
             const Target key{id, zone.value("id").toString()};
             const auto name = zone.value("name").toString();
+            m_zoneNames.insert(key, name);
             const auto indices = zone.value("leds").toArray();
             // Without the device its LEDs are unknown, but a saved placement still shows.
             const bool empty = indices.isEmpty() && (detailed || !stored.contains(key.zone));
@@ -1383,7 +1393,6 @@ void LayoutEditor::clientChanged()
                 m_inactive.insert(key, p);
                 continue;
             }
-            m_zoneNames.insert(key, name);
             m_placements.insert(key, p);
             // Mirror sampleZones: shaped zones always use Shape::samples, while default Line
             // keeps the exact whole-grid path for unmoved zones.
@@ -1502,8 +1511,7 @@ void LayoutEditor::clientChanged()
     }
     auto remaining = m_selection;
     remaining.removeIf([&](const Target &t) {
-        return !m_placements.contains(t) && !m_inactive.contains(t)
-            && !isWholeGroupSelected(m_membership.value(t), m_selection)
+        return !m_placements.contains(t) && !m_membership.contains(t)
             && (selectionCount() > 1 || !t.zone.isEmpty()
             || (m_selectedPlaced && !entries.contains(t.device)));
     });
@@ -1781,7 +1789,7 @@ void LayoutEditor::apply(const Placement &p, bool commit)
 
 void LayoutEditor::edit(const QString &field, double value)
 {
-    if (!std::isfinite(value) || !m_client || !m_placements.contains(m_selected)) {
+    if (m_gesture == Gesture::Drag || !std::isfinite(value) || !m_client || !m_placements.contains(m_selected)) {
         return;
     }
     if (selectionCount() > 1) {
@@ -1791,7 +1799,7 @@ void LayoutEditor::edit(const QString &field, double value)
         const auto box = selectionBox();
         const auto items = selectedItems();
         if (field == "rotation") {
-            rotateSelection(items, box, std::remainder(value - box.rotation, 360.), false, true);
+            rotateSelection(items, box, std::remainder(value - box.rotation, 360.), false, Rotation::Absolute);
             return;
         }
         // Like a device field, reject a value that would have to be clamped.
@@ -1827,21 +1835,32 @@ void LayoutEditor::edit(const QString &field, double value)
 }
 
 void LayoutEditor::rotateSelection(const Layout::Items &items, const Placement &box, double degrees,
-                                   bool snap, bool commit)
+                                   bool snap, Rotation mode)
 {
     const auto pivot = Layout::map(box, {.5, .5});
     double applied;
-    const auto next = Layout::rotateItems(items, degrees, snap, &pivot, &applied);
+    auto next = Layout::rotateItems(items, degrees, snap, &pivot, &applied);
+    // An absolute angle can be reachable in just one direction.
+    if (mode == Rotation::Absolute && !qFuzzyCompare(applied, degrees)) {
+        const double other = degrees - std::copysign(360., degrees);
+        double turned;
+        const auto alternative = Layout::rotateItems(items, other, false, &pivot, &turned);
+        if (qFuzzyCompare(turned, other)) {
+            next = alternative;
+            applied = turned;
+        }
+    }
     if (applied != 0) {
-        m_client->setItems(next, commit, wholeGroups(), applied);
-    } else if (!commit) {
+        m_client->setItems(next, mode != Rotation::Drag, wholeGroups(), applied);
+    } else if (mode == Rotation::Drag) {
         m_client->setItems({}, false);
     }
 }
 
 void LayoutEditor::manipulate(const QString &operation, double x, double y, bool snap)
 {
-    if (!m_placements.contains(m_selected) || !std::isfinite(x) || !std::isfinite(y)) {
+    if (m_gesture == Gesture::Drag || !m_placements.contains(m_selected)
+        || !std::isfinite(x) || !std::isfinite(y)) {
         return;
     }
     if (selectionCount() > 1 && m_client) {
@@ -1850,7 +1869,7 @@ void LayoutEditor::manipulate(const QString &operation, double x, double y, bool
         if (operation == "move") {
             m_client->setItems(Layout::moveItems(items, {x, y}, snap, &box), true);
         } else if (operation == "rotate") {
-            rotateSelection(items, box, x, snap, true);
+            rotateSelection(items, box, x, snap, Rotation::Step);
         } else if (operation == "scale" || operation == "resize") {
             const double factor = operation == "scale" ? x : 1 + (x ? x / box.width : y / box.height);
             m_client->setItems(Layout::scaleItems(items, factor, Layout::map(box, {.5, .5})), true);
@@ -2290,7 +2309,7 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         if (selectionCount() > 1) {
             const double angle = std::remainder(qRadiansToDegrees(std::atan2(b.y(), b.x())
                                                 - std::atan2(a.y(), a.x())), 360.);
-            rotateSelection(m_origins, m_origin, angle, snap, false);
+            rotateSelection(m_origins, m_origin, angle, snap, Rotation::Drag);
             return;
         }
         double angle = 0;

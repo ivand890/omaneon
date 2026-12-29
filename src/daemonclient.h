@@ -128,13 +128,14 @@ private:
         QString name = {};
         Layout::Target shaped = {};
         Shape shape = {};
-        // No adjustment, an automatic placement, or the target's own geometry.
-        std::optional<QVariantMap> shapePlacement = {};
+        // Automatic devices retain effective geometry for preview. Automatic zones have an empty map.
+        QMap<Layout::Target, QVariantMap> placements = {};
+        QMap<QString, double> rotations = {};
     };
     struct LayoutEdit {
         LayoutState before;
         LayoutState after;
-        bool transform = false;
+        bool waitForReply = false;
     };
     enum class HistoryAction { Add, Undo, Redo };
     struct PendingRestore {
@@ -145,17 +146,17 @@ private:
     };
     QList<std::shared_ptr<PendingRestore>> m_pendingRestores;
     static void applyShape(QVariantMap &layout, const LayoutState &state);
-    void submitShape(const LayoutEdit &edit, HistoryAction action);
     void submitRestore(const LayoutEdit &edit, HistoryAction action, const LayoutState &state);
     void finishRestores();
-    void rejectTransform(PendingRestore &step);
-    void rejectShape(PendingRestore &step);
+    void rejectRestore(PendingRestore &step);
     void pushLayoutEdit(const LayoutEdit &edit);
     void commitLayoutEdit(const LayoutEdit &edit);
     void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {},
                         std::optional<Layout::Order> order = {},
-                        std::optional<Layout::Hidden> hidden = {}, bool transform = false);
-    void restoreLayout(const LayoutEdit &edit, HistoryAction action);
+                        std::optional<Layout::Hidden> hidden = {});
+    void rememberTransform(const QVariantMap &before, const Layout::Groups &groups,
+                           const QList<Layout::Target> &targets, bool acknowledged);
+    void restoreLayout(LayoutEdit edit, HistoryAction action);
     void sendRestore(const LayoutState &state, std::function<void(bool)> done = {});
     void updateZones(const QString &id, const QString &resetZone);
     void resetDevice(const QString &id);
@@ -172,7 +173,7 @@ private:
     QTimer m_outputTimer;
     QMap<QString, QJsonObject> m_outputEdits;
     QTimer m_layoutTimer;
-    QMap<QPair<QString, QString>, QJsonObject> m_layoutEdits;
+    QMap<Layout::Target, QVariantMap> m_layoutEdits;
     quint64 m_layoutRevision = 0;
     int m_layoutPending = 0;
     bool m_dragging = false;

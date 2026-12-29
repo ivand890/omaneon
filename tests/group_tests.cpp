@@ -430,6 +430,363 @@ private slots:
         QCOMPARE(two.m_placements[right], turned);
     }
 
+    void concurrentTransforms()
+    {
+        prepare();
+        call("layout.split", {{"id", a.device}});
+        const Layout::Target left{a.device, "left"}, right{a.device, "right"};
+        restore({{first, {"One", {left, b}}}, {second, {"Two", {right, c}}}});
+        DaemonClient local(path()), remote(path());
+        local.startMonitoring(60000);
+        remote.startMonitoring(60000);
+        LayoutEditor one, two;
+        one.setClient(&local);
+        two.setClient(&remote);
+        QTRY_COMPARE(local.devices().size(), 3);
+        QTRY_COMPARE(remote.devices().size(), 3);
+        one.selectGroup(first);
+        two.selectGroup(second);
+        local.beginLayoutDrag();
+        one.rotateSelection(one.selectedItems(), one.selectionBox(), 15, false, LayoutEditor::Rotation::Drag);
+        two.edit("rotation", 30);
+        settle(remote);
+        const auto turned = daemon->m_layout.zones[a.device].placements[right.zone];
+        QCOMPARE(turned.rotation, 30.);
+        local.endLayoutDrag();
+        settle(local);
+        const auto check = [&] {
+            QCOMPARE(daemon->m_layout.groups[second].rotation, 30.);
+            QCOMPARE(daemon->m_layout.zones[a.device].placements[right.zone], turned);
+        };
+        check();
+        local.undoLayout();
+        settle(local);
+        check();
+        local.redoLayout();
+        settle(local);
+        check();
+        one.resetSelection();
+        settle(local);
+        check();
+    }
+
+    void queuedRotations()
+    {
+        prepare();
+        call("layout.split", {{"id", a.device}});
+        const Layout::Target left{a.device, "left"}, right{a.device, "right"};
+        restore({{first, {"One", {left, b}}}, {second, {"Two", {right, c}}}});
+        DaemonClient client(path());
+        client.startMonitoring(60000);
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QTRY_COMPARE(client.devices().size(), 3);
+        const auto before = snapshot();
+        int writes = 0;
+        auto &restoreMethod = daemon->m_methods["layout.restore"];
+        restoreMethod = [&, original = restoreMethod](const QJsonObject &params, Daemon::Reply reply) {
+            if (++writes == 1) {
+                reply({{}, "layout_io_error", "Rejected"});
+            } else {
+                original(params, reply);
+            }
+        };
+        editor.selectGroup(first);
+        editor.edit("rotation", 15);
+        editor.selectGroup(second);
+        editor.edit("rotation", 30);
+        settle(client);
+        QCOMPARE(writes, 2);
+        QCOMPARE(daemon->m_layout.groups[first].rotation, 0.);
+        QCOMPARE(daemon->m_layout.groups[second].rotation, 30.);
+        QCOMPARE(editor.m_placements[left].rotation, 0.);
+        QCOMPARE(editor.m_placements[right].rotation, 30.);
+        QCOMPARE(client.m_undo.size(), 1);
+        client.undoLayout();
+        settle(client);
+        QCOMPARE(snapshot(), before);
+    }
+
+    void restorePatches()
+    {
+        prepare();
+        call("layout.split", {{"id", a.device}});
+        const Layout::Target left{a.device, "left"};
+        restore({{first, {"One", {left, b}}}});
+        const QJsonObject zone{{"id", a.device}, {"zone", left.zone}, {"placement", QJsonValue::Null}};
+        const QJsonObject whole{{"id", b.device}, {"placement", QJsonValue::Null}};
+        const QJsonObject angles{{first, -330}};
+        const QJsonObject patch{{"placements", QJsonArray{zone, whole}}, {"groupRotations", angles}};
+        call("layout.restore", patch);
+        QCOMPARE(daemon->m_layout.groups[first].rotation, 30.);
+        QVERIFY(!daemon->m_layout.placements.contains(b.device));
+        QVERIFY(!daemon->m_layout.zones[a.device].placements.contains(left.zone));
+        QVERIFY(daemon->m_layout.zones[a.device].placements.contains("right"));
+        const auto before = snapshot();
+        const auto reject = [&](const QJsonObject &bad) {
+            auto params = patch;
+            params["groupRotations"] = QJsonObject{{first, 60}};
+            for (auto it = bad.begin(); it != bad.end(); ++it) {
+                params[it.key()] = it.value();
+            }
+            call("layout.restore", params, "invalid_params");
+            QCOMPARE(snapshot(), before);
+        };
+        for (const auto &bad : QList<QJsonValue>{false, QJsonValue::Null, QJsonObject{}, QJsonArray{},
+                 QJsonArray{zone, zone}, QJsonArray{QJsonObject{{"id", b.device}}},
+                 QJsonArray{QJsonObject{{"id", "unknown"}, {"placement", QJsonValue::Null}}},
+                 QJsonArray{QJsonObject{{"id", a.device}, {"zone", "unknown"}, {"placement", QJsonValue::Null}}},
+                 QJsonArray{QJsonObject{{"id", b.device}, {"placement", Layout::json({2, 2, .2, .2})}}}}) {
+            reject({{"placements", bad}});
+        }
+        for (const auto &bad : QList<QJsonValue>{false, QJsonArray{}, QJsonObject{},
+                 QJsonObject{{first, "30"}}, QJsonObject{{second, 42}}}) {
+            reject({{"groupRotations", bad}});
+        }
+        reject({{"groups", before["groups"]}});
+        reject({{"devices", QJsonObject{{b.device, QJsonObject{{"placement", Layout::json({})},
+                                                               {"zones", QJsonValue::Null}}}}}});
+        QJsonArray tooMany;
+        for (int i = 0; i <= Layout::MaxMembers; ++i) {
+            tooMany.append(whole);
+        }
+        reject({{"placements", tooMany}});
+        const auto file = config + "/layout.json";
+        QVERIFY(QFile::rename(file, file + ".saved"));
+        QVERIFY(QDir().mkdir(file));
+        call("layout.restore", {{"groupRotations", QJsonObject{{first, 20}}}}, "layout_io_error");
+        QCOMPARE(snapshot(), before);
+        QVERIFY(QDir().rmdir(file));
+        QVERIFY(QFile::rename(file + ".saved", file));
+    }
+
+    void reapplyDuringDrag()
+    {
+        prepare();
+        call("profile.save", {{"name", "Work"}});
+        const auto before = snapshot();
+        DaemonClient client(path());
+        client.startMonitoring(25);
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QTRY_COMPARE(client.devices().size(), 3);
+        for (const bool group : {true, false}) {
+            editor.setSelected(group ? a.device : b.device);
+            editor.manipulate("move", .03, 0, false);
+            settle(client);
+            QVERIFY(client.canUndoLayout());
+            client.beginLayoutDrag();
+            client.setItems(Layout::moveItems(editor.selectedItems(), {.1, 0}, false), false);
+            call("profile.apply", {{"name", "Work"}});
+            bool polled = false;
+            client.request("status", {}, [&](const QJsonObject &, const QString &) { polled = true; });
+            QTRY_VERIFY(polled);
+            client.endLayoutDrag();
+            settle(client);
+            QCOMPARE(snapshot(), before);
+            QVERIFY(!client.canUndoLayout());
+            QTRY_COMPARE(editor.m_placements, initial);
+        }
+    }
+
+    void dragAfterOwnApply()
+    {
+        prepare();
+        call("profile.save", {{"name", "Work"}});
+        DaemonClient client(path());
+        client.startMonitoring(60000);
+        QTRY_VERIFY(client.m_status.contains("profileApplyCount"));
+        QTRY_COMPARE(client.devices().size(), 3);
+        // Another client applies between two polls, so the client's last count is stale.
+        call("profile.apply", {{"name", "Work"}});
+        bool polled = false;
+        connect(&client, &DaemonClient::profileFinished, &client, [&] {
+            client.beginLayoutDrag();
+            client.request("status", {}, [&](const QJsonObject &, const QString &) { polled = true; });
+        });
+        client.profile("apply", "Work");
+        QTRY_VERIFY(polled);
+        QVERIFY(client.layoutDragging());
+        client.cancelLayoutDrag();
+    }
+
+    void automaticPatchKeepsReferences()
+    {
+        // Older files may know an unplugged zone only by its saved placement.
+        const Layout::Target left{"gone", "left"}, right{"gone", "right"};
+        const auto box = Layout::json({.1, .1, .2, .2});
+        write(config + "/layout.json", QJsonDocument(QJsonObject{{"version", 1},
+            {"placements", QJsonObject{}}, {"names", QJsonObject{}},
+            {"zones", QJsonObject{{"gone", QJsonObject{{"split", true},
+                {"placements", QJsonObject{{"left", box}, {"right", box}}}}}}},
+            {"groups", Layout::groupsToJson({{first, {"Gone", {left, right}}}})},
+            {"order", Layout::orderToJson({left, right})},
+            {"hidden", Layout::hiddenToJson({left})}}).toJson());
+        start();
+        QCOMPARE(daemon->m_layout.groups.size(), 1);
+        call("layout.restore", {{"placements", QJsonArray{
+            QJsonObject{{"id", "gone"}, {"zone", "left"}, {"placement", QJsonValue::Null}}}}});
+        const auto live = daemon->m_layout;
+        stop();
+        start();
+        QCOMPARE(daemon->m_layout.groups, live.groups);
+        QCOMPARE(daemon->m_layout.order, live.order);
+        QVERIFY(daemon->m_layout.hidden == live.hidden);
+        QCOMPARE(live.groups.size(), 1);
+    }
+
+    void rotationOfDissolvedGroup()
+    {
+        prepare();
+        restore({{first, {"Pair", {a, b}}}});
+        const auto before = snapshot();
+        const QJsonObject split{{"placement", QJsonValue::Null},
+                                {"zones", QJsonObject{{"split", true}, {"placements", QJsonObject{}}}}};
+        call("layout.restore", {{"devices", QJsonObject{{a.device, split}}},
+                                {"groupRotations", QJsonObject{{first, 30}}}}, "invalid_params");
+        QCOMPARE(snapshot(), before);
+    }
+
+    void redoAfterRejectedRing()
+    {
+        prepare();
+        call("layout.split", {{"id", a.device}});
+        const Layout::Target left{a.device, "left"};
+        DaemonClient client(path());
+        client.startMonitoring(60000);
+        QTRY_COMPARE(client.devices().size(), 3);
+        QTRY_VERIFY(client.layout().contains(a.device));
+        const auto stored = [&] {
+            return client.layout().value(a.device).toMap().value("zoneLayout").toMap()
+                .value("placements").toMap().value(left.zone).toMap();
+        };
+        const auto rectangle = stored();
+        QVERIFY(!rectangle.isEmpty());
+        const auto accept = daemon->m_methods["layout.restore"];
+        daemon->m_methods["layout.restore"] = [](const QJsonObject &, Daemon::Reply reply) {
+            reply({{}, "layout_io_error", "Rejected"});
+        };
+        Shape ring;
+        ring.kind = Shape::Kind::Ring;
+        client.setShape(left, ring);
+        QVERIFY(stored() != rectangle);
+        client.toggleSplit(a.device);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        daemon->m_methods["layout.restore"] = accept;
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(stored(), rectangle);
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(stored(), rectangle);
+    }
+
+    void transformDuringDrag()
+    {
+        prepare();
+        DaemonClient client(path());
+        client.startMonitoring(25);
+        QQuickWindow window;
+        window.resize(800, 500);
+        LayoutEditor editor(window.contentItem());
+        editor.setSize(window.size());
+        editor.setClient(&client);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTRY_COMPARE(client.groups().size(), 1);
+        editor.selectGroup(first);
+        const auto box = editor.selectionBox();
+        const auto start = editor.handlePixel(box, editor.rotationHandle(box)).toPoint();
+        const auto end = editor.pixel(Layout::map(box, {1, .5})).toPoint();
+        QTest::mousePress(&window, Qt::LeftButton, {}, start);
+        QTest::mouseMove(&window, end);
+        QVERIFY(client.layoutDragging());
+        QCOMPARE(editor.selectionBox().rotation, 90.);
+        const auto preview = client.layout();
+        editor.manipulate("rotate", 15, 0);
+        const auto angleAfterKey = editor.selectionBox().rotation;
+        editor.manipulate("move", .02, 0);
+        editor.manipulate("scale", 1.1, 0);
+        editor.edit("rotation", 60);
+        editor.arrange();
+        QWheelEvent wheel(end, window.mapToGlobal(end), {}, {0, 120}, Qt::LeftButton,
+                          Qt::ShiftModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(&window, &wheel);
+        QTest::mouseRelease(&window, Qt::LeftButton, {}, end);
+        settle(client);
+        QCOMPARE(angleAfterKey, 90.);
+        QCOMPARE(daemon->m_layout.groups[first].rotation, 90.);
+        QCOMPARE(daemon->m_layout.placements[a.device].rotation, 90.);
+        QCOMPARE(client.layout(), preview);
+        QCOMPARE(client.m_undo.size(), 1);
+    }
+
+    void reverseLimitedArc()
+    {
+        prepare();
+        DaemonClient client(path());
+        client.startMonitoring(25);
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QTRY_COMPARE(client.groups().size(), 1);
+        const Layout::Items items{{a, {.15, .75, .10, .10}}, {c, {.15, .15, .10, .50}}};
+        client.setItems(items, true);
+        settle(client);
+        editor.selectGroup(first);
+        action(client, [&] { editor.edit("rotation", -180); });
+        QCOMPARE(editor.selectionBox().rotation, 180.);
+        action(client, [&] { editor.edit("rotation", 0); });
+        QCOMPARE(editor.selectionBox().rotation, 0.);
+        for (const auto &member : pair.members) {
+            compareBox(editor.m_placements[member], items[member]);
+        }
+    }
+
+    void rejectedTransforms()
+    {
+        prepare();
+        DaemonClient client(path());
+        client.startMonitoring(60000);
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QTRY_COMPARE(client.devices().size(), 3);
+        editor.selectGroup(first);
+        const auto before = client.layout();
+        daemon->m_methods["layout.restore"] = [](const QJsonObject &, Daemon::Reply reply) {
+            reply({{}, "layout_io_error", "Rejected"});
+        };
+        const auto reject = [&](const std::function<void()> &edit) {
+            edit();
+            QVERIFY(client.m_layoutPending);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(client.error(), "Rejected");
+            QVERIFY(!client.canUndoLayout());
+            QCOMPARE(client.layout(), before);
+        };
+        reject([&] { editor.edit("x", .2); });
+        reject([&] { editor.edit("height", .22); });
+        reject([&] { editor.manipulate("move", .01, 0, false); });
+        reject([&] { editor.manipulate("scale", 1.1, 0); });
+        reject([&] { editor.arrange(); });
+        reject([&] { editor.resetSelection(); });
+    }
+
+    void extendPartialGroup()
+    {
+        prepare();
+        DaemonClient client(path());
+        client.startMonitoring(25);
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QTRY_COMPARE(client.groups().size(), 1);
+        editor.selectMember(a.device, {});
+        editor.selectTarget(b, true, false);
+        QCOMPARE(editor.selectionCount(), 2);
+        editor.extend(false);
+        QCOMPARE(editor.selectionCount(), 3);
+        QVERIFY(editor.m_selection.contains(c));
+    }
+
     void handlesAndRejection()
     {
         prepare();
@@ -588,6 +945,15 @@ private slots:
         call("layout.restore", {{"devices", QJsonObject{{a.device, QJsonObject{
             {"placement", Layout::json(initial[a])}, {"zones", QJsonObject::fromVariantMap(zones)}}}}}},
             "invalid_params");
+        editor.selectMember(left.device, left.zone);
+        QCOMPARE(editor.selectionCount(), 1);
+        QCOMPARE(editor.selectedZone(), left.zone);
+        QVERIFY(editor.selectedName().endsWith("Left"));
+        QVERIFY(!editor.placement().contains("width") && !editor.canShape());
+        action(client, [&] { editor.toggleSelectionVisibility(); });
+        QCOMPARE(editor.selectedZone(), left.zone);
+        action(client, [&] { editor.ungroup(); });
+        QCOMPARE(client.groups()[first].members, (QList<Layout::Target>{right, c}));
     }
 
     void ringsEmptyZonesAndLimits()
@@ -790,6 +1156,28 @@ private slots:
         action(client, [&] { key(Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier); });
         QVERIFY(client.groups().isEmpty());
         QCOMPARE(snapshot()["devices"], placements);
+
+        call("layout.split", {{"id", a.device}});
+        const Layout::Target left{a.device, "left"}, right{a.device, "right"};
+        restore({{first, {"Cooler", {left, right, c}}}});
+        call("devices.setProperty", {{"id", a.device}, {"property", "ledCount"}, {"value", 1}});
+        QTRY_VERIFY(editor->m_inactive.contains(left));
+        editor->setListView("devices");
+        editor->setFolded("device:virtual:0", false);
+        const auto row = item("lightsZone-virtual:0-left");
+        QTRY_VERIFY(row && row->isEnabled() && row->width() > 0 && row->height() > 0);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::ControlModifier,
+                          row->mapToScene(row->boundingRect().center()).toPoint());
+        QCOMPARE(editor->selectionCount(), 1);
+        QCOMPARE(editor->selectedZone(), left.zone);
+        QCOMPARE(editor->selectedName(), "Omaneon Virtual Strip · Left");
+        call("layout.set", {{"id", b.device}, {"placement", Layout::json({})}});
+        QTRY_COMPARE(editor->m_placements[b], Placement{});
+        QCOMPARE(editor->selectedZone(), left.zone);
+        action(client, [&] { click("removeFromGroupButton"); });
+        QCOMPARE(client.groups()[first].members, (QList<Layout::Target>{right, c}));
+        editor->selectMember(left.device, left.zone);
+        QVERIFY(editor->selectedZone().isEmpty());
         QVERIFY(warnings.isEmpty());
     }
 };
