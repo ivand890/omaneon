@@ -373,6 +373,7 @@ int runScreenTests(int argc, char **argv);
 
 int runProfileTests(int argc, char **argv);
 int runShapeTests(int argc, char **argv);
+int runOrderTests(int argc, char **argv);
 int runProductTests(int argc, char **argv);
 
 int runInstallationTests(int argc, char **argv);
@@ -403,7 +404,7 @@ int main(int argc, char **argv)
         {"LogitechTests", runLogitechTests}, {"NollieTests", runNollieTests}, {"MsiTests", runMsiTests}, {"AulaTests", runAulaTests}, {"AsusTests", runAsusTests},
         {"LogitechG733Tests", runLogitechG733Tests},
         {"AudioTests", runAudioTests}, {"ScreenTests", runScreenTests}, {"EffectTests", runEffectTests},
-        {"ProfileTests", runProfileTests}, {"ShapeTests", runShapeTests},
+        {"ProfileTests", runProfileTests}, {"ShapeTests", runShapeTests}, {"OrderTests", runOrderTests},
         {"InstallationTests", runInstallationTests}, {"ProductTests", runProductTests}
     };
     if (!testClass.isEmpty()) {
@@ -430,6 +431,7 @@ int main(int argc, char **argv)
     result |= runInstallationTests(argc, argv);
     result |= runProfileTests(argc, argv);
     result |= runShapeTests(argc, argv);
+    result |= runOrderTests(argc, argv);
     return result | runProductTests(argc, argv);
 }
 #include "omaneon_tests.moc"

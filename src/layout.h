@@ -51,16 +51,31 @@ public:
         }
     };
     using Groups = QMap<QString, Group>;
+    using Order = QList<Target>;
+    enum class OrderAction { Front, Forward, Backward, Back };
     using Items = QMap<Target, Placement>;
     using Filter = std::function<bool(const Target &)>;
     static constexpr int MaxGroups = 128;
     static constexpr int MaxGroupSize = 256;
     static constexpr int MaxMembers = 1024;
+    static constexpr int MaxOrder = 1024;
     Groups groups;
+    Order order;
+    static QJsonObject targetToJson(const Target &target);
+    static bool targetFromJson(const QJsonValue &value, Target *out);
     static QJsonObject groupsToJson(const Groups &groups);
     static bool groupsFromJson(const QJsonValue &value, Groups *out, const Filter &known);
     static void removeMembers(Groups &groups, const Filter &remove);
     bool loadGroups(const QJsonObject &state);
+    static QJsonArray orderToJson(const Order &order);
+    static bool orderFromJson(const QJsonValue &value, Order *out, const Filter &known);
+    static void removeTargets(Order &order, const Filter &remove);
+    bool loadOrder(const QJsonObject &state);
+    static bool overlaps(const Placement &a, const Placement &b);
+    static Order stackingOrder(const Items &items, const Order &order, bool includeUnavailable = false);
+    static Order mergeOrder(const Items &items, Order stack, const Order &next);
+    static Order reorder(const Items &items, const Order &order, const QList<Target> &selection,
+                         OrderAction action);
     static Placement bounds(const Items &items);
     static Items moveItems(Items items, QPointF delta, bool snap);
     static Items resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap);

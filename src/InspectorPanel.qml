@@ -57,6 +57,7 @@ Rectangle {
     }
     readonly property bool zoneSelected: !!editor && editor.selectedZone.length > 0
     readonly property bool showPlacement: !multiple && hasSelection && (zoneSelected || !editor.split)
+    readonly property bool showOrder: multiple || showPlacement
     readonly property bool selectedHasError: hasSelection && selectedDevice !== null
         && (selectedDevice.error || "").length > 0
     readonly property string subtitleText: {
@@ -213,14 +214,15 @@ Rectangle {
                     rightPadding: 12
                     background: Rectangle {
                         radius: Math.max(4, theme.radius)
-                        color: parent.visualFocus || parent.hovered ? theme.selection : "transparent"
+                        color: parent.enabled && (parent.visualFocus || parent.hovered) ? theme.selection : "transparent"
                         border.width: parent.visualFocus ? 2 : 1
                         border.color: parent.visualFocus ? theme.accent : theme.border
                     }
                     contentItem: Label {
                         text: parent.text
-                        color: theme.foreground
+                        color: parent.enabled ? theme.foreground : theme.secondaryText
                         font.pixelSize: 13
+                        elide: Text.ElideRight
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -394,9 +396,90 @@ Rectangle {
                         enabled: root.hasSelection
                         onClicked: root.editor.resetSelection()
                     }
+                }
+
+                ColumnLayout {
+                    objectName: "inspectorOrderSection"
+                    visible: root.showOrder
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        text: qsTr("Order")
+                        color: theme.secondaryText
+                        font.pixelSize: 11
+                        font.bold: true
+                        font.capitalization: Font.AllUppercase
+                        Layout.fillWidth: true
+                    }
+
+                    GridLayout {
+                        columns: root.compact ? 4 : 2
+                        columnSpacing: 8
+                        rowSpacing: 8
+                        Layout.fillWidth: true
+
+                        PlacementButton {
+                            objectName: "bringToFrontButton"
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftPadding: 8
+                            rightPadding: 8
+                            text: qsTr("Bring to front")
+                            enabled: !!root.editor?.canBringToFront
+                            onClicked: {
+                                root.editor.bringToFront()
+                                root.editor.forceActiveFocus()
+                            }
+                        }
+                        PlacementButton {
+                            objectName: "bringForwardButton"
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftPadding: 8
+                            rightPadding: 8
+                            text: qsTr("Bring forward")
+                            enabled: !!root.editor?.canBringForward
+                            onClicked: {
+                                root.editor.bringForward()
+                                root.editor.forceActiveFocus()
+                            }
+                        }
+                        PlacementButton {
+                            objectName: "sendBackwardButton"
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftPadding: 8
+                            rightPadding: 8
+                            text: qsTr("Send backward")
+                            enabled: !!root.editor?.canSendBackward
+                            onClicked: {
+                                root.editor.sendBackward()
+                                root.editor.forceActiveFocus()
+                            }
+                        }
+                        PlacementButton {
+                            objectName: "sendToBackButton"
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            leftPadding: 8
+                            rightPadding: 8
+                            text: qsTr("Send to back")
+                            enabled: !!root.editor?.canSendToBack
+                            onClicked: {
+                                root.editor.sendToBack()
+                                root.editor.forceActiveFocus()
+                            }
+                        }
+                    }
+                }
+
+                ColumnLayout {
+                    visible: root.hasSelection && !root.multiple && root.selectedDevice !== null
+                    Layout.fillWidth: true
+                    spacing: 12
 
                     Rectangle {
-                        visible: root.selectedDevice !== null
                         Layout.fillWidth: true
                         height: 1
                         color: theme.border

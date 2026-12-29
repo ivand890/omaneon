@@ -21,6 +21,10 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(QString groupName READ groupName NOTIFY changed)
     Q_PROPERTY(bool canGroup READ canGroup NOTIFY changed)
     Q_PROPERTY(bool canUngroup READ canUngroup NOTIFY changed)
+    Q_PROPERTY(bool canBringToFront READ canBringToFront NOTIFY changed)
+    Q_PROPERTY(bool canBringForward READ canBringForward NOTIFY changed)
+    Q_PROPERTY(bool canSendBackward READ canSendBackward NOTIFY changed)
+    Q_PROPERTY(bool canSendToBack READ canSendToBack NOTIFY changed)
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
@@ -52,6 +56,14 @@ public:
     bool canUngroup() const;
     Q_INVOKABLE void group();
     Q_INVOKABLE void ungroup();
+    bool canBringToFront() const;
+    bool canBringForward() const;
+    bool canSendBackward() const;
+    bool canSendToBack() const;
+    Q_INVOKABLE void bringToFront();
+    Q_INVOKABLE void bringForward();
+    Q_INVOKABLE void sendBackward();
+    Q_INVOKABLE void sendToBack();
     Q_INVOKABLE void renameGroup(const QString &name);
     Q_INVOKABLE void isolate();
     Q_INVOKABLE void extend(bool skip);
@@ -119,12 +131,15 @@ private:
     QPointF rotationHandle(const Placement &p) const;
     QList<QPointF> handlesFor(const Placement &p) const;
     void apply(const Placement &p, bool commit);
+    bool canReorder(Layout::OrderAction action) const;
+    void reorder(Layout::OrderAction action);
     void clientChanged();
     QPointer<Translator> m_translator;
     DaemonClient *m_client = nullptr;
     Target m_selected;
     QList<Target> m_selection;
     Layout::Groups m_groups;
+    Layout::Order m_order;
     QMap<Target, QString> m_membership;
     QVariantList m_baseRows;
     bool m_selectedPlaced = false;

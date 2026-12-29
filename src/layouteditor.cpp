@@ -368,6 +368,32 @@ void LayoutEditor::ungroup()
     }
 }
 
+bool LayoutEditor::canReorder(Layout::OrderAction action) const
+{
+    return Layout::reorder(m_placements, m_order, m_selection, action) != m_order;
+}
+
+void LayoutEditor::reorder(Layout::OrderAction action)
+{
+    if (!m_client) {
+        return;
+    }
+    const auto next = Layout::reorder(m_placements, m_order, m_selection, action);
+    if (next != m_order) {
+        m_client->setOrder(next);
+    }
+}
+
+bool LayoutEditor::canBringToFront() const { return canReorder(Layout::OrderAction::Front); }
+bool LayoutEditor::canBringForward() const { return canReorder(Layout::OrderAction::Forward); }
+bool LayoutEditor::canSendBackward() const { return canReorder(Layout::OrderAction::Backward); }
+bool LayoutEditor::canSendToBack() const { return canReorder(Layout::OrderAction::Back); }
+
+void LayoutEditor::bringToFront() { reorder(Layout::OrderAction::Front); }
+void LayoutEditor::bringForward() { reorder(Layout::OrderAction::Forward); }
+void LayoutEditor::sendBackward() { reorder(Layout::OrderAction::Backward); }
+void LayoutEditor::sendToBack() { reorder(Layout::OrderAction::Back); }
+
 QString LayoutEditor::customZoneName() const
 {
     return m_entries.value(selected()).toMap().value("customZoneNames").toMap().value(selectedZone()).toString();
@@ -554,10 +580,23 @@ void LayoutEditor::clientChanged()
     const auto entries = m_client ? m_client->layout() : QVariantMap{};
     const auto devices = m_client ? m_client->devices() : QVariantList{};
     const auto groups = m_client ? m_client->groups() : Layout::Groups{};
-    if (entries == m_entries && devices == m_devices && groups == m_groups) {
+    const auto order = m_client ? m_client->order() : Layout::Order{};
+    if (entries == m_entries && devices == m_devices && groups == m_groups && order == m_order) {
         return;
     }
     const auto previousHover = hoverName();
+    if (m_order != order) {
+        m_order = order;
+        m_clicked = {};
+    }
+    if (entries == m_entries && devices == m_devices && groups == m_groups) {
+        updateHover(m_pointer);
+        if (previousHover != hoverName()) {
+            emit hoverChanged();
+        }
+        emit changed();
+        return;
+    }
     const auto previousMembership = m_membership;
     const auto previousGroups = m_groups;
     if (m_groups != groups) {
@@ -884,12 +923,12 @@ QList<LayoutEditor::Target> LayoutEditor::hits(QPointF point) const
 {
     QList<Target> result;
     const auto local = normalized(point);
-    for (auto it = m_placements.begin(); it != m_placements.end(); ++it) {
-        const auto &p = it.value();
+    for (const auto &target : Layout::stackingOrder(m_placements, m_order)) {
+        const auto &p = m_placements.value(target);
         // Even a subpixel zone needs a draggable center.
         if (Layout::polygon(p).containsPoint(local, Qt::OddEvenFill)
-            || (!it.key().zone.isEmpty() && QLineF(point, pixel(Layout::map(p, {0.5, 0.5}))).length() <= 4)) {
-            result.prepend(it.key());
+            || (!target.zone.isEmpty() && QLineF(point, pixel(Layout::map(p, {0.5, 0.5}))).length() <= 4)) {
+            result.prepend(target);
         }
     }
     return result;
@@ -1018,13 +1057,17 @@ void LayoutEditor::paint(QPainter *painter)
         painter->setPen(QPen(Qt::white, 1, Qt::DashLine));
         painter->drawRect(rect);
     }
-    auto ids = m_placements.keys();
-    // Keep the selected handles above overlapping boxes, independent of hit order.
-    for (const auto &target : std::as_const(m_selection)) {
-        if (ids.removeOne(target)) {
-            ids.append(target);
+    auto ids = Layout::stackingOrder(m_placements, m_order);
+    // Keep the selection above overlapping boxes while preserving its own stacking order.
+    QList<Target> selectedTargets;
+    ids.removeIf([&](const Target &target) {
+        if (m_selection.contains(target)) {
+            selectedTargets.append(target);
+            return true;
         }
-    }
+        return false;
+    });
+    ids.append(selectedTargets);
     for (const auto &id : ids) {
         const auto p = m_placements.value(id);
         const bool selected = m_selection.contains(id);
