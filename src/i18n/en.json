@@ -642,5 +642,20 @@
   "Wheel": "Wheel",
   "Zoom around pointer": "Zoom around pointer",
   "Zoom in": "Zoom in",
-  "Zoom out": "Zoom out"
+  "Zoom out": "Zoom out",
+  "▸": "▸",
+  "◂": "◂",
+  "Show zones for %1": "Show zones for %1",
+  "Hide zones for %1": "Hide zones for %1",
+  "%n zones": {
+    "one": "%n zone",
+    "other": "%n zones"
+  },
+  "%n selected": {
+    "one": "%n selected",
+    "other": "%n selected"
+  },
+  "%1 · %2 · %3": "%1 · %2 · %3",
+  "Unfold zones in device list": "Unfold zones in device list",
+  "Fold zones in device list": "Fold zones in device list"
 }

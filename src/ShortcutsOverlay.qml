@@ -26,6 +26,8 @@ Item {
         {section: qsTr("Selection"), keys: qsTr("Ctrl+Click"), action: qsTr("Select clicked group member")},
         {section: qsTr("Selection"), keys: qsTr("Ctrl+G"), action: qsTr("Group selected items")},
         {section: qsTr("Selection"), keys: qsTr("Ctrl+Shift+G"), action: qsTr("Ungroup selected groups")},
+        {section: qsTr("Selection"), keys: qsTr("Right"), action: qsTr("Unfold zones in device list")},
+        {section: qsTr("Selection"), keys: qsTr("Left"), action: qsTr("Fold zones in device list")},
         {section: qsTr("Selection"), keys: qsTr("Escape"), action: qsTr("Deselect")},
 
         // View
