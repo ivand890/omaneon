@@ -16,8 +16,8 @@ Item {
     // Add new shortcuts as one-line entries in their section so every string goes through qsTr().
     readonly property var entries: [
         // Selection
-        {section: qsTr("Selection"), keys: qsTr("Tab"), action: qsTr("Cycle to next device or zone")},
-        {section: qsTr("Selection"), keys: qsTr("Shift+Tab"), action: qsTr("Cycle to previous device or zone")},
+        {section: qsTr("Selection"), keys: qsTr("Tab"), action: qsTr("Cycle to next device or zone on canvas")},
+        {section: qsTr("Selection"), keys: qsTr("Shift+Tab"), action: qsTr("Cycle to previous device or zone on canvas")},
         {section: qsTr("Selection"), keys: qsTr("Shift+Click"), action: qsTr("Toggle item or group in selection")},
         {section: qsTr("Selection"), keys: qsTr("Drag empty canvas"), action: qsTr("Select items in area")},
         {section: qsTr("Selection"), keys: qsTr("N"), action: qsTr("Add next item or group")},
@@ -160,6 +160,7 @@ Item {
 
         MouseArea {
             anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
             hoverEnabled: true
             onClicked: root.closeRequested()
             onWheel: wheel => wheel.accepted = true
@@ -179,6 +180,7 @@ Item {
 
         MouseArea {
             anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
             hoverEnabled: true
             onWheel: wheel => wheel.accepted = true
         }

@@ -157,8 +157,8 @@ the active profile. Applying any profile discards those changes.
 
 | Section | Shortcut | Action |
 |---|---|---|
-| Selection | Tab | Cycle to next device or zone |
-| Selection | Shift+Tab | Cycle to previous device or zone |
+| Selection | Tab | Cycle to next device or zone on canvas |
+| Selection | Shift+Tab | Cycle to previous device or zone on canvas |
 | Selection | Shift+Click | Toggle item or group in selection |
 | Selection | Drag empty canvas | Select items in area |
 | Selection | N | Add next item or group |

@@ -5360,6 +5360,19 @@ private slots:
         QTRY_VERIFY(!window->property("helpVisible").toBool());
         QTRY_VERIFY(effects->hasActiveFocus());
 
+        // No mouse button may reach the canvas behind and take the focus from the search field.
+        window->resize(1800, 1000);
+        const auto canvasEdge = editor->mapToScene({editor->width() / 2, 20}).toPoint();
+        window->setProperty("helpVisible", true);
+        QTRY_VERIFY(search->hasActiveFocus());
+        QTest::mouseClick(window, Qt::MiddleButton, Qt::NoModifier,
+                          help->mapToScene({help->width() / 2, 4}).toPoint());
+        QVERIFY(search->hasActiveFocus());
+        QVERIFY(!help->mapRectToScene(help->boundingRect()).contains(canvasEdge));
+        QTest::mouseClick(window, Qt::MiddleButton, Qt::NoModifier, canvasEdge);
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
+        QTRY_VERIFY(effects->hasActiveFocus());
+
         // Compact window (640 x 460): fits inside window with two aligned columns.
         window->resize(640, 460);
         QTest::keyClick(window, Qt::Key_Question);
