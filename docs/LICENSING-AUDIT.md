@@ -73,6 +73,32 @@ Omarchy's plural rules. The repository does not identify which files or
 passages were ported verbatim or record an upstream notice for each such
 file. File-by-file verification of those notices **needs the owner**.
 
+## Update for v0.1.0
+
+Reviewed on **2026-12-28** against `main` at `bfa8cba`. This covers the files
+added since the audited commit.
+
+| File | Recorded sources and licenses | Verdict |
+| --- | --- | --- |
+| [aula-f75.js](../plugins/aula-f75.js) | Omaneon Aula F75 notes (OpenRGB, GPL-2.0-or-later, read only) and observations on the owner's keyboard. | **Conforms.** |
+| [logitech-g502-hero.js](../plugins/logitech-g502-hero.js) | Omaneon G502 HERO notes. | **Conforms.** |
+| [logitech-g733.js](../plugins/logitech-g733.js) | Omaneon G733 notes. | **Conforms**, subject to the capture license noted above. |
+| [ambilight.qml](../effects/ambilight.qml) | Original work for Omaneon (MIT). | **Conforms.** |
+| [logitech-g502-hero-hidpp20.md](protocols/logitech-g502-hero-hidpp20.md) | Logitech's public HID++ 2.0 documents, libratbag (MIT), Solaar (GPL-2.0), OpenRGB (GPL-2.0-or-later) and the owner's mouse. | **Conforms.** |
+
+These verdicts test recorded provenance, like the ones above.
+
+Omacut and Monologue both publish an MIT license with the line "Copyright (c)
+2026 David Heinemeier Hansson". The third-party list now carries that line.
+Which passages came from them is still not recorded file by file.
+
+The [SignalRGB terms of service](https://signalrgb.com/terms), effective
+2025-11-10, prohibit reverse engineering, decompiling and extracting source
+code from its platform (5.1) and claim its software, effects and trademarks
+(6.1). No clause about the plugin API, its format or competing products was
+found in that document. The developer documentation pages were not checked for
+separate terms. This is a reading of the text, not legal advice.
+
 ## Reproducing the searches
 
 Run from the repository root with the audited commit checked out for the
@@ -140,6 +166,10 @@ has five columns.
 | Kind | Category of the finding. Binary blobs and firmware-like extensions are flagged for manual review. |
 | `in-tree` | `yes` if the same kind occurs at the same path in `origin/HEAD`, or `origin/main` if `origin/HEAD` is unavailable. Metadata always uses `no`. With neither ref, every finding is `no`. |
 | `rewrite` | `yes` for every finding. Removing committed data from reachable history requires rewriting that history. |
+
+The scan does not cover pull request refs or commits replaced by a force push.
+GitHub keeps serving those, and pull request and issue edit histories, when a
+repository becomes public.
 
 The summary count goes to stderr. Keep findings and private values out of
 the repository. The owner decides whether to rewrite history in issue #16.
