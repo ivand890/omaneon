@@ -230,6 +230,53 @@ Rectangle {
                     }
                 }
 
+                Rectangle {
+                    objectName: "inspectorHiddenNotice"
+                    visible: root.hasSelection && !!root.editor?.selectionAnyHidden
+                    Layout.fillWidth: true
+                    implicitHeight: hiddenNoticeRow.implicitHeight + 16
+                    radius: Math.max(4, theme.radius)
+                    color: theme.surface
+                    border.width: 1
+                    border.color: theme.border
+
+                    RowLayout {
+                        id: hiddenNoticeRow
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 8
+
+                        Label {
+                            objectName: "inspectorHiddenLabel"
+                            text: root.editor?.selectionAllHidden
+                                ? qsTr("Hidden on canvas")
+                                : qsTr("Some items hidden on canvas")
+                            textFormat: Text.PlainText
+                            color: theme.foreground
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            horizontalAlignment: Text.AlignLeft
+                            Layout.fillWidth: true
+                        }
+
+                        PlacementButton {
+                            objectName: "inspectorShowButton"
+                            topPadding: 4
+                            bottomPadding: 4
+                            leftPadding: 10
+                            rightPadding: 10
+                            text: qsTr("Show")
+                            onClicked: {
+                                root.editor.setSelectionHidden(false)
+                                root.editor.forceActiveFocus()
+                            }
+                        }
+                    }
+                }
+
                 ColumnLayout {
                     visible: root.multiple
                     Layout.fillWidth: true
@@ -259,6 +306,15 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
+                        PlacementButton {
+                            objectName: "hideSelectionButton"
+                            visible: !!root.editor?.canToggleVisibility && !root.editor?.selectionAllHidden
+                            text: qsTr("Hide")
+                            onClicked: {
+                                root.editor.setSelectionHidden(true)
+                                root.editor.forceActiveFocus()
+                            }
+                        }
                         PlacementButton {
                             objectName: "groupButton"
                             visible: !!root.editor?.canGroup

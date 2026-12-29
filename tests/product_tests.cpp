@@ -6150,6 +6150,14 @@ export function Shutdown() {}
             editor->setSelected({});
             QCOMPARE(paintCanvas(), selectedCanvas);
             editor->selectGroup(groupId);
+            editor->toggleSelectionVisibility();
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(client.hidden(), (Layout::Hidden{{"virtual:0", "ch5"}, {"virtual:0", "ch6"}}));
+            QCOMPARE(editor->groupName(), "Spare");
+            QVERIFY(item("lightsHiddenBadgeGroup-" + groupId)->isVisible());
+            editor->toggleSelectionVisibility();
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QVERIFY(client.hidden().empty());
             editor->renameGroup("Unused");
             QCOMPARE(editor->groupName(), "Unused");
             QTRY_COMPARE(field->property("text").toString(), "Unused");

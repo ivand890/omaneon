@@ -62,10 +62,12 @@ public:
     Q_INVOKABLE void resetPlacement(const QString &id = {}, const QString &zone = {});
     Layout::Groups groups() const { return m_groups; }
     Layout::Order order() const { return m_order; }
+    const Layout::Hidden &hidden() const { return m_hidden; }
     void renameZone(const Layout::Target &target, const QString &name);
     void setShape(const Layout::Target &target, const Shape &shape);
     void setGroups(const Layout::Groups &groups);
     void setOrder(const Layout::Order &order);
+    void setHidden(const Layout::Hidden &hidden);
     void setItems(const Layout::Items &items, bool commit);
     void resetItems(const QList<Layout::Target> &targets);
     void toggleSplit(const QString &id);
@@ -98,6 +100,7 @@ private:
     friend class ProductTests;
     friend class OrderTests;
     friend class ShapeTests;
+    friend class HiddenTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -118,6 +121,7 @@ private:
         QVariantMap devices;
         std::optional<Layout::Groups> groups;
         std::optional<Layout::Order> order;
+        std::optional<Layout::Hidden> hidden;
         Layout::Target renamed = {};
         QString name = {};
         Layout::Target shaped = {};
@@ -141,13 +145,15 @@ private:
     void pushLayoutEdit(const LayoutEdit &edit);
     void commitLayoutEdit(const LayoutEdit &edit);
     void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {},
-                        std::optional<Layout::Order> order = {});
+                        std::optional<Layout::Order> order = {},
+                        std::optional<Layout::Hidden> hidden = {});
     void restoreLayout(const LayoutState &state);
     void sendRestore(const LayoutState &state, std::function<void(bool)> done = {});
     void updateZones(const QString &id, const QString &resetZone);
     void resetDevice(const QString &id);
     Layout::Groups m_groups;
     Layout::Order m_order;
+    Layout::Hidden m_hidden;
     QList<LayoutEdit> m_undo, m_redo;
     void writeLayout(const QString &method, const QJsonObject &params, std::function<void(bool)> done = {});
     void changeZones(const QString &id, const QString &resetZone);

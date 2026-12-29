@@ -103,6 +103,20 @@ ApplicationWindow {
         onActivated: editor.listView = editor.listView === "groups" ? "devices" : "groups"
     }
     Shortcut {
+        sequence: "V"
+        autoRepeat: false
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+                 && daemonClient.connected && win.page === "lights" && editor.canToggleVisibility
+        onActivated: editor.toggleSelectionVisibility()
+    }
+    Shortcut {
+        sequence: "Shift+V"
+        autoRepeat: false
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+                 && daemonClient.connected && win.page === "lights" && editor.hasHidden
+        onActivated: editor.showAll()
+    }
+    Shortcut {
         sequence: "Ctrl+Z"
         enabled: !win.editing && !profiles.menuVisible && !win.helpVisible
         onActivated: daemonClient.undoLayout()
@@ -914,6 +928,13 @@ ApplicationWindow {
                                         readonly property int selectedChildCount: modelData.selectedChildCount ?? 0
                                         readonly property bool hasSelectedChild: !!modelData.hasSelectedChild
                                         readonly property bool selected: !!modelData.selected
+                                        readonly property bool canHide: !!modelData.canHide
+                                        readonly property bool isHidden: !!modelData.hidden
+                                        readonly property int hiddenChildCount: modelData.hiddenChildCount ?? 0
+                                        readonly property bool hasHiddenBadge: hiddenChildCount > 0
+                                        readonly property string hiddenBadgeText: isHidden
+                                            ? qsTr("Hidden")
+                                            : qsTr("%n hidden", "", hiddenChildCount)
                                         readonly property string baseLabel: isGroup
                                             ? (modelData.name || "")
                                             : (modelData.customName || win.dynamicText(modelData.name))
@@ -931,28 +952,31 @@ ApplicationWindow {
                                         readonly property string accessibleRowName: {
                                             if (isSection)
                                                 return qsTr("Not grouped")
+                                            let base = label
                                             if (isGroup) {
-                                                return folded && hasSelectedChild && !selected
+                                                base = folded && hasSelectedChild && !selected
                                                     ? qsTr("%1 · %2 · %3").arg(label).arg(countText).arg(selectedChildText)
                                                     : qsTr("%1 · %2").arg(label).arg(countText)
-                                            }
-                                            if (foldable && folded) {
-                                                return hasSelectedChild
+                                            } else if (foldable && folded) {
+                                                base = hasSelectedChild
                                                     ? qsTr("%1 · %2 · %3").arg(label).arg(countText).arg(selectedChildText)
                                                     : qsTr("%1 · %2").arg(label).arg(countText)
+                                            } else if (modelData.group) {
+                                                base = qsTr("%1 · %2").arg(label).arg(modelData.group)
+                                            } else if (modelData.empty && modelData.connected) {
+                                                base = qsTr("%1 (empty)").arg(label)
+                                            } else if (!modelData.connected) {
+                                                base = qsTr("%1 · %2").arg(label).arg(qsTr("Not connected"))
                                             }
-                                            if (modelData.group)
-                                                return qsTr("%1 · %2").arg(label).arg(modelData.group)
-                                            if (modelData.empty && modelData.connected)
-                                                return qsTr("%1 (empty)").arg(label)
-                                            if (!modelData.connected)
-                                                return qsTr("%1 · %2").arg(label).arg(qsTr("Not connected"))
-                                            return label
+                                            return hasHiddenBadge ? qsTr("%1 · %2").arg(base).arg(hiddenBadgeText) : base
                                         }
                                         objectName: isSection ? "lightsSection-ungrouped"
                                                   : isGroup ? "lightsGroup-" + modelData.groupId
                                                   : isZone ? "lightsZone-" + modelData.id + "-" + modelData.zone
                                                   : "lightsDevice-" + modelData.id
+                                        // Newly inserted delegates have no geometry until the next layout pass.
+                                        // Keep their controls from catching a second click on the parent arrow.
+                                        clip: true
                                         enabled: !modelData.empty && !isSection
                                         opacity: !isSection && !isGroup && modelData.state === "absent" ? 0.6 : 1.0
                                         Layout.fillWidth: true
@@ -1094,9 +1118,9 @@ ApplicationWindow {
                                                     rightInset: 0
                                                     topPadding: 6
                                                     bottomPadding: 6
-                                                    // Physical paddings do not mirror in Controls, so tighten the arrow's edge explicitly.
-                                                    leftPadding: lightsDevItem.foldable && !lightsDevItem.rtl ? 4 : 10
-                                                    rightPadding: lightsDevItem.foldable && lightsDevItem.rtl ? 4 : 10
+                                                    // Physical paddings do not mirror in Controls, so tighten adjacent control edges explicitly.
+                                                    leftPadding: (lightsDevItem.rtl ? lightsDevItem.canHide : lightsDevItem.foldable) ? 4 : 10
+                                                    rightPadding: (lightsDevItem.rtl ? lightsDevItem.foldable : lightsDevItem.canHide) ? 4 : 10
                                                     Accessible.name: lightsDevItem.accessibleRowName
                                                     onClicked: {
                                                         if (lightsDevItem.isGroup)
@@ -1137,7 +1161,8 @@ ApplicationWindow {
                                                             Label {
                                                                 text: lightsDevItem.label
                                                                 textFormat: Text.PlainText
-                                                                color: lightsDevItem.selected ? theme.accentText : theme.foreground
+                                                                color: lightsDevItem.selected ? theme.accentText
+                                                                    : (lightsDevItem.isHidden ? theme.secondaryText : theme.foreground)
                                                                 font.bold: lightsDevItem.selected
                                                                 font.pixelSize: 13
                                                                 elide: Text.ElideRight
@@ -1169,13 +1194,15 @@ ApplicationWindow {
                                                             }
                                                             RowLayout {
                                                                 visible: lightsDevItem.isGroup || (lightsDevItem.foldable && lightsDevItem.folded)
+                                                                         || lightsDevItem.hasHiddenBadge
                                                                 Layout.fillWidth: true
                                                                 Layout.topMargin: 2
-                                                                spacing: 6
+                                                                spacing: 4
                                                                 Label {
                                                                     objectName: lightsDevItem.isGroup
                                                                         ? "lightsFoldCountGroup-" + lightsDevItem.modelData.groupId
                                                                         : "lightsFoldCount-" + lightsDevItem.modelData.id
+                                                                    visible: lightsDevItem.isGroup || (lightsDevItem.foldable && lightsDevItem.folded)
                                                                     text: lightsDevItem.countText
                                                                     textFormat: Text.PlainText
                                                                     color: theme.secondaryText
@@ -1184,6 +1211,7 @@ ApplicationWindow {
                                                                     horizontalAlignment: Text.AlignLeft
                                                                     Layout.minimumWidth: 0
                                                                     Layout.fillWidth: !(lightsDevItem.folded && lightsDevItem.hasSelectedChild)
+                                                                                      && !lightsDevItem.hasHiddenBadge
                                                                 }
                                                                 Rectangle {
                                                                     objectName: lightsDevItem.isGroup
@@ -1206,8 +1234,32 @@ ApplicationWindow {
                                                                         font.bold: true
                                                                     }
                                                                 }
+                                                                Rectangle {
+                                                                    objectName: lightsDevItem.isGroup
+                                                                        ? "lightsHiddenBadgeGroup-" + lightsDevItem.modelData.groupId
+                                                                        : lightsDevItem.isZone
+                                                                            ? "lightsHiddenBadge-" + lightsDevItem.modelData.id + "-" + lightsDevItem.modelData.zone
+                                                                            : "lightsHiddenBadge-" + lightsDevItem.modelData.id
+                                                                    visible: lightsDevItem.hasHiddenBadge
+                                                                    radius: Math.max(4, theme.radius)
+                                                                    color: theme.surface
+                                                                    border.width: 1
+                                                                    border.color: theme.border
+                                                                    implicitWidth: hiddenBadgeLabel.implicitWidth + 10
+                                                                    implicitHeight: hiddenBadgeLabel.implicitHeight + 2
+                                                                    Label {
+                                                                        id: hiddenBadgeLabel
+                                                                        anchors.centerIn: parent
+                                                                        text: lightsDevItem.hiddenBadgeText
+                                                                        textFormat: Text.PlainText
+                                                                        color: theme.secondaryText
+                                                                        font.pixelSize: 10
+                                                                        font.bold: true
+                                                                    }
+                                                                }
                                                                 Item {
-                                                                    visible: lightsDevItem.folded && lightsDevItem.hasSelectedChild
+                                                                    visible: (lightsDevItem.folded && lightsDevItem.hasSelectedChild)
+                                                                             || lightsDevItem.hasHiddenBadge
                                                                     Layout.fillWidth: true
                                                                 }
                                                             }
@@ -1226,6 +1278,99 @@ ApplicationWindow {
                                                             visible: !lightsDevItem.isZone && !lightsDevItem.isGroup
                                                                 && win.hasOutputOverrides(lightsDevItem.modelData.id)
                                                             Accessible.name: qsTr("Customized output")
+                                                        }
+                                                    }
+                                                }
+
+                                                Button {
+                                                    id: visibilityButton
+                                                    objectName: lightsDevItem.isGroup
+                                                        ? "lightsHideGroup-" + lightsDevItem.modelData.groupId
+                                                        : lightsDevItem.isZone
+                                                            ? "lightsHide-" + lightsDevItem.modelData.id + "-" + lightsDevItem.modelData.zone
+                                                            : "lightsHide-" + lightsDevItem.modelData.id
+                                                    visible: lightsDevItem.canHide
+                                                    flat: true
+                                                    focusPolicy: Qt.StrongFocus
+                                                    topInset: 0
+                                                    bottomInset: 0
+                                                    leftInset: 0
+                                                    rightInset: 0
+                                                    padding: 0
+                                                    implicitWidth: win.compact ? 28 : 24
+                                                    implicitHeight: win.compact ? 28 : 24
+                                                    Layout.alignment: Qt.AlignTop
+                                                    Layout.topMargin: 3
+                                                    Layout.rightMargin: 3
+                                                    Accessible.role: Accessible.Button
+                                                    Accessible.name: lightsDevItem.isHidden
+                                                        ? qsTr("Show %1 on canvas").arg(lightsDevItem.label)
+                                                        : qsTr("Hide %1 on canvas").arg(lightsDevItem.label)
+                                                    onClicked: {
+                                                        lightsDevicesPanel.clearPendingReveal()
+                                                        editor.toggleRowVisibility(lightsDevItem.modelData.rowKey)
+                                                    }
+                                                    background: Rectangle {
+                                                        radius: Math.max(4, theme.radius)
+                                                        color: visibilityButton.hovered ? theme.selection
+                                                            : (lightsDevItem.isHidden ? theme.surface : "transparent")
+                                                        border.width: visibilityButton.visualFocus ? 2
+                                                            : (lightsDevItem.isHidden ? 1 : 0)
+                                                        border.color: visibilityButton.visualFocus ? theme.accent : theme.border
+                                                    }
+                                                    contentItem: Item {
+                                                        implicitWidth: 16
+                                                        implicitHeight: 16
+                                                        readonly property bool crossed: lightsDevItem.isHidden
+                                                        readonly property color strokeColor: lightsDevItem.selected
+                                                            ? theme.accentText
+                                                            : (lightsDevItem.isHidden ? theme.foreground : theme.secondaryText)
+                                                        readonly property color cutColor: visibilityButton.hovered ? theme.selection
+                                                            : (lightsDevItem.isHidden ? theme.surface
+                                                               : (lightsDevItem.selected ? theme.selection : theme.background))
+
+                                                        // Eye outline
+                                                        Rectangle {
+                                                            anchors.centerIn: parent
+                                                            width: 14
+                                                            height: 9
+                                                            radius: 4.5
+                                                            color: "transparent"
+                                                            border.width: 1.5
+                                                            border.color: parent.strokeColor
+                                                            antialiasing: true
+                                                        }
+                                                        // Pupil
+                                                        Rectangle {
+                                                            anchors.centerIn: parent
+                                                            width: 4
+                                                            height: 4
+                                                            radius: 2
+                                                            color: parent.crossed ? "transparent" : parent.strokeColor
+                                                            border.width: parent.crossed ? 1.2 : 0
+                                                            border.color: parent.strokeColor
+                                                            antialiasing: true
+                                                        }
+                                                        // Slash cutout and diagonal stroke when hidden
+                                                        Rectangle {
+                                                            visible: parent.crossed
+                                                            anchors.centerIn: parent
+                                                            width: 15
+                                                            height: 3.6
+                                                            radius: 1.8
+                                                            color: parent.cutColor
+                                                            rotation: -45
+                                                            antialiasing: true
+                                                        }
+                                                        Rectangle {
+                                                            visible: parent.crossed
+                                                            anchors.centerIn: parent
+                                                            width: 15
+                                                            height: 1.6
+                                                            radius: 0.8
+                                                            color: parent.strokeColor
+                                                            rotation: -45
+                                                            antialiasing: true
                                                         }
                                                     }
                                                 }
@@ -1471,6 +1616,15 @@ ApplicationWindow {
                                     color: theme.foreground
                                     font.pixelSize: win.compact ? 11 : 12
                                     verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                            CanvasButton {
+                                objectName: "showAllButton"
+                                visible: editor.hasHidden
+                                text: qsTr("Show all")
+                                onClicked: {
+                                    editor.showAll()
+                                    editor.forceActiveFocus()
                                 }
                             }
                             CanvasButton {

@@ -17,6 +17,40 @@ constexpr double MinZoneSize = 1e-7;
 constexpr double MaxSize = 4.0;
 constexpr double MinZoneCenter = -3.0;
 constexpr double MaxZoneCenter = 4.0;
+
+bool targetsFromJson(const QJsonValue &value, QList<Layout::Target> *out, int limit,
+                     const Layout::Filter &known)
+{
+    const auto array = value.toArray();
+    out->clear();
+    std::set<Layout::Target> seen;
+    for (const auto &entry : array) {
+        Layout::Target target;
+        if (out->size() >= limit || !Layout::targetFromJson(entry, &target)
+            || seen.count(target) || !known(target)) {
+            continue;
+        }
+        seen.insert(target);
+        out->append(target);
+    }
+    return (value.isUndefined() || value.isArray()) && out->size() == array.size();
+}
+
+Layout::Filter rememberedFilter(const Layout &layout, const QJsonObject &state)
+{
+    const auto names = state.value("names").toObject();
+    const auto zoneNames = state.value("zoneNames").toObject();
+    return [&layout, names, zoneNames](const Layout::Target &target) {
+        const auto &id = target.device;
+        const auto saved = layout.zones.value(id);
+        if (target.zone.isEmpty()) {
+            return !saved.split && (names.value(id).isString() || layout.placements.contains(id)
+                                    || layout.zones.contains(id));
+        }
+        return saved.split && (saved.placements.contains(target.zone)
+            || zoneNames.value(id).toObject().value(target.zone).isString());
+    };
+}
 }
 
 QJsonObject Layout::targetToJson(const Target &target)
@@ -100,17 +134,7 @@ bool Layout::groupsFromJson(const QJsonValue &value, Groups *out, const Filter &
 
 bool Layout::loadGroups(const QJsonObject &state)
 {
-    const auto names = state.value("names").toObject();
-    const auto zoneNames = state.value("zoneNames").toObject();
-    return groupsFromJson(state.value("groups"), &groups, [&](const Target &target) {
-        const auto &id = target.device;
-        const auto saved = zones.value(id);
-        if (target.zone.isEmpty()) {
-            return !saved.split && (names.value(id).isString() || placements.contains(id) || zones.contains(id));
-        }
-        return saved.split && (saved.placements.contains(target.zone)
-            || zoneNames.value(id).toObject().value(target.zone).isString());
-    });
+    return groupsFromJson(state.value("groups"), &groups, rememberedFilter(*this, state));
 }
 
 void Layout::removeMembers(Groups &groups, const Filter &remove)
@@ -136,19 +160,7 @@ QJsonArray Layout::orderToJson(const Order &order)
 
 bool Layout::orderFromJson(const QJsonValue &value, Order *out, const Filter &known)
 {
-    const auto array = value.toArray();
-    out->clear();
-    std::set<Target> seen;
-    for (const auto &entry : array) {
-        Target target;
-        if (out->size() >= MaxOrder || !targetFromJson(entry, &target)
-            || seen.count(target) || !known(target)) {
-            continue;
-        }
-        seen.insert(target);
-        out->append(target);
-    }
-    return (value.isUndefined() || value.isArray()) && out->size() == array.size();
+    return targetsFromJson(value, out, MaxOrder, known);
 }
 
 void Layout::removeTargets(Order &order, const Filter &remove)
@@ -158,17 +170,39 @@ void Layout::removeTargets(Order &order, const Filter &remove)
 
 bool Layout::loadOrder(const QJsonObject &state)
 {
-    const auto names = state.value("names").toObject();
-    const auto zoneNames = state.value("zoneNames").toObject();
-    return orderFromJson(state.value("order"), &order, [&](const Target &target) {
-        const auto &id = target.device;
-        const auto saved = zones.value(id);
-        if (target.zone.isEmpty()) {
-            return !saved.split && (names.value(id).isString() || placements.contains(id) || zones.contains(id));
-        }
-        return saved.split && (saved.placements.contains(target.zone)
-            || zoneNames.value(id).toObject().value(target.zone).isString());
-    });
+    return orderFromJson(state.value("order"), &order, rememberedFilter(*this, state));
+}
+
+QJsonArray Layout::hiddenToJson(const Hidden &hidden)
+{
+    QJsonArray result;
+    for (const auto &target : hidden) {
+        result.append(targetToJson(target));
+    }
+    return result;
+}
+
+bool Layout::hiddenFromJson(const QJsonValue &value, Hidden *out, const Filter &known)
+{
+    QList<Target> parsed;
+    const bool ok = targetsFromJson(value, &parsed, MaxHidden, known);
+    out->clear();
+    for (const auto &target : std::as_const(parsed)) {
+        out->insert(target);
+    }
+    return ok;
+}
+
+void Layout::removeTargets(Hidden &hidden, const Filter &remove)
+{
+    for (auto it = hidden.begin(); it != hidden.end();) {
+        it = remove(*it) ? hidden.erase(it) : std::next(it);
+    }
+}
+
+bool Layout::loadHidden(const QJsonObject &state)
+{
+    return hiddenFromJson(state.value("hidden"), &hidden, rememberedFilter(*this, state));
 }
 
 bool Layout::overlaps(const Placement &a, const Placement &b)
@@ -248,15 +282,17 @@ Layout::Order Layout::mergeOrder(const Items &items, Order stack, const Order &n
 
 Layout::Order Layout::reorder(const Items &items, const Order &order,
                               const QList<Target> &selection, OrderAction action,
-                              const Overlap &overlap)
+                              const Overlap &overlap, const Hidden &hidden)
 {
     const auto intersects = [&](const Target &a, const Target &b) {
         return overlap ? overlap(a, b) : overlaps(items.value(a), items.value(b));
     };
-    const auto current = stackingOrder(items, order);
+    // Keep even implicit hidden slots in the full stack used by mergeOrder below.
+    auto current = stackingOrder(items, order);
+    current.removeIf([&](const Target &target) { return hidden.count(target); });
     std::set<Target> picked;
     for (const auto &target : selection) {
-        if (items.contains(target)) {
+        if (items.contains(target) && !hidden.count(target)) {
             picked.insert(target);
         }
     }
@@ -389,9 +425,10 @@ Layout::Items Layout::moveItems(Items items, QPointF delta, bool snap)
     return items;
 }
 
-Layout::Items Layout::resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap)
+Layout::Items Layout::resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap,
+                                  const Placement *referenceBox)
 {
-    const auto box = bounds(items);
+    const auto box = referenceBox ? *referenceBox : bounds(items);
     const QPointF diagonal(edges.x() * box.width, edges.y() * box.height);
     const auto anchor = map(box, {.5, .5}) - diagonal / 2;
     const auto lengthSquared = QPointF::dotProduct(diagonal, diagonal);
@@ -440,9 +477,10 @@ Layout::Items Layout::scaleItems(Items items, double factor, QPointF anchor)
     return items;
 }
 
-Layout::Items Layout::rotateItems(Items items, double degrees, bool snap)
+Layout::Items Layout::rotateItems(Items items, double degrees, bool snap,
+                                  const QPointF *customPivot)
 {
-    const auto pivot = map(bounds(items), {.5, .5});
+    const auto pivot = customPivot ? *customPivot : map(bounds(items), {.5, .5});
     if (snap) {
         degrees = std::round(degrees / 15) * 15;
     }

@@ -199,12 +199,14 @@ void DaemonClient::refresh()
         }
     });
     const auto revision = m_layoutRevision;
-    requestLighting("layout.get", {{"includeZones", true}, {"includeGroups", true}, {"includeOrder", true}},
+    requestLighting("layout.get", {{"includeZones", true}, {"includeGroups", true},
+                                   {"includeOrder", true}, {"includeHidden", true}},
         [this, revision](const QJsonObject &result, const QString &error) {
             if (error.isEmpty() && revision == m_layoutRevision && !m_dragging
                 && m_layoutPending == 0 && m_layoutEdits.isEmpty()) {
                 const bool wrapped = result.contains("devices")
-                    && (result.contains("groups") || result.contains("order"));
+                    && (result.contains("groups") || result.contains("order")
+                        || result.contains("hidden"));
                 const auto layout = (wrapped ? result.value("devices").toObject() : result).toVariantMap();
                 Layout::Groups groups;
                 if (result.contains("groups") && !Layout::groupsFromJson(result.value("groups"), &groups,
@@ -216,9 +218,15 @@ void DaemonClient::refresh()
                         [](const Layout::Target &) { return true; })) {
                     return;
                 }
-                if (m_layout != layout || m_groups != groups || m_order != order) {
+                Layout::Hidden hidden;
+                if (result.contains("hidden") && !Layout::hiddenFromJson(result.value("hidden"), &hidden,
+                        [](const Layout::Target &) { return true; })) {
+                    return;
+                }
+                if (m_layout != layout || m_groups != groups || m_order != order || m_hidden != hidden) {
                     m_groups = groups;
                     m_order = order;
+                    m_hidden = hidden;
                     m_layout = layout;
                     emit changed();
                 }
@@ -684,7 +692,7 @@ void DaemonClient::renameZone(const Layout::Target &target, const QString &name)
         .toMap().value(target.zone).toString();
     if (previous != name.trimmed()) {
         // Replay only this label, even if another client moves a zone in the meantime.
-        LayoutEdit edit{{{}, {}, {}, target, previous}, {{}, {}, {}, target, name.trimmed()}};
+        LayoutEdit edit{{{}, {}, {}, {}, target, previous}, {{}, {}, {}, {}, target, name.trimmed()}};
         pushLayoutEdit(edit);
         restoreLayout(edit.after);
     }
@@ -776,7 +784,7 @@ void DaemonClient::setGroups(const Layout::Groups &groups)
         const auto before = m_groups;
         m_groups = groups;
         rememberLayout(m_layout, before);
-        sendRestore({{}, groups, {}});
+        sendRestore({{}, groups, {}, {}});
         emit changed();
     }
 }
@@ -789,13 +797,27 @@ void DaemonClient::setOrder(const Layout::Order &order)
         const auto before = m_order;
         m_order = order;
         rememberLayout(m_layout, {}, before);
-        sendRestore({{}, {}, order});
+        sendRestore({{}, {}, order, {}});
+        emit changed();
+    }
+}
+
+void DaemonClient::setHidden(const Layout::Hidden &hidden)
+{
+    cancelLayoutDrag();
+    sendPlacements();
+    if (hidden != m_hidden) {
+        const auto before = m_hidden;
+        m_hidden = hidden;
+        rememberLayout(m_layout, {}, {}, before);
+        sendRestore({{}, {}, {}, hidden});
         emit changed();
     }
 }
 
 void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups,
-                                  std::optional<Layout::Order> order)
+                                  std::optional<Layout::Order> order,
+                                  std::optional<Layout::Hidden> hidden)
 {
     LayoutEdit edit;
     if (groups && *groups != m_groups) {
@@ -806,6 +828,10 @@ void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layou
         edit.before.order = order;
         edit.after.order = m_order;
     }
+    if (hidden && *hidden != m_hidden) {
+        edit.before.hidden = hidden;
+        edit.after.hidden = m_hidden;
+    }
     // Store only edited devices so undo cannot revert unrelated hotplug or polling state.
     for (auto it = before.begin(); it != before.end(); ++it) {
         if (it.value() != m_layout.value(it.key())) {
@@ -813,7 +839,8 @@ void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layou
             edit.after.devices.insert(it.key(), m_layout.value(it.key()));
         }
     }
-    if (edit.before.devices.isEmpty() && !edit.before.groups && !edit.before.order) {
+    if (edit.before.devices.isEmpty() && !edit.before.groups && !edit.before.order
+        && !edit.before.hidden) {
         return;
     }
     pushLayoutEdit(edit);
@@ -1008,6 +1035,9 @@ void DaemonClient::restoreLayout(const LayoutState &state)
     if (state.order) {
         m_order = *state.order;
     }
+    if (state.hidden) {
+        m_hidden = *state.hidden;
+    }
     // Another client may have split or rejoined a member since this edit.
     const auto stale = [this](const Layout::Target &target) {
         const auto zones = m_layout.value(target.device).toMap().value("zoneLayout").toMap();
@@ -1015,12 +1045,16 @@ void DaemonClient::restoreLayout(const LayoutState &state)
     };
     Layout::removeMembers(m_groups, stale);
     Layout::removeTargets(m_order, stale);
+    Layout::removeTargets(m_hidden, stale);
     auto restored = state;
     if (restored.groups) {
         restored.groups = m_groups;
     }
     if (restored.order) {
         restored.order = m_order;
+    }
+    if (restored.hidden) {
+        restored.hidden = m_hidden;
     }
     sendRestore(restored);
     emit changed();
@@ -1058,6 +1092,9 @@ void DaemonClient::sendRestore(const LayoutState &state, std::function<void(bool
     }
     if (state.order) {
         params.insert("order", Layout::orderToJson(*state.order));
+    }
+    if (state.hidden) {
+        params.insert("hidden", Layout::hiddenToJson(*state.hidden));
     }
     writeLayout("layout.restore", params, std::move(done));
 }
@@ -1102,6 +1139,7 @@ void DaemonClient::changeZones(const QString &id, const QString &resetZone)
     const auto before = m_layout;
     const auto groups = m_groups;
     const auto order = m_order;
+    const auto hidden = m_hidden;
     updateZones(id, resetZone);
     const bool split = m_layout.value(id).toMap().value("zoneLayout").toMap().value("split").toBool();
     if (resetZone.isEmpty()) {
@@ -1110,8 +1148,9 @@ void DaemonClient::changeZones(const QString &id, const QString &resetZone)
         };
         Layout::removeMembers(m_groups, stale);
         Layout::removeTargets(m_order, stale);
+        Layout::removeTargets(m_hidden, stale);
     }
-    rememberLayout(before, groups, order);
+    rememberLayout(before, groups, order, hidden);
     if (!resetZone.isEmpty()) {
         writeLayout("layout.reset", {{"id", id}, {"zone", resetZone}});
     } else {
@@ -1174,12 +1213,13 @@ void DaemonClient::resetPlacement(const QString &id, const QString &zone)
     const auto before = m_layout;
     const auto groups = m_groups;
     const auto order = m_order;
+    const auto hidden = m_hidden;
     for (const auto &key : m_layout.keys()) {
         if (id.isEmpty() || key == id) {
             resetDevice(key);
         }
     }
-    rememberLayout(before, groups, order);
+    rememberLayout(before, groups, order, hidden);
     writeLayout("layout.reset", id.isEmpty() ? QJsonObject{} : QJsonObject{{"id", id}});
     emit changed();
 }
@@ -1191,6 +1231,7 @@ void DaemonClient::resetItems(const QList<Layout::Target> &targets)
     const auto before = m_layout;
     const auto groups = m_groups;
     const auto order = m_order;
+    const auto hidden = m_hidden;
     LayoutState state;
     for (const auto &target : targets) {
         if (target.zone.isEmpty()) {
@@ -1200,7 +1241,7 @@ void DaemonClient::resetItems(const QList<Layout::Target> &targets)
         }
         state.devices.insert(target.device, m_layout.value(target.device));
     }
-    rememberLayout(before, groups, order);
+    rememberLayout(before, groups, order, hidden);
     sendRestore(state);
     emit changed();
 }
@@ -1218,6 +1259,7 @@ void DaemonClient::resetDevice(const QString &id)
         };
         Layout::removeMembers(m_groups, stale);
         Layout::removeTargets(m_order, stale);
+        Layout::removeTargets(m_hidden, stale);
     } else {
         const auto full = Layout::json({}).toVariantMap();
         entry.insert(full);

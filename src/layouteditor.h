@@ -26,6 +26,10 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(bool canBringForward READ canBringForward NOTIFY changed)
     Q_PROPERTY(bool canSendBackward READ canSendBackward NOTIFY changed)
     Q_PROPERTY(bool canSendToBack READ canSendToBack NOTIFY changed)
+    Q_PROPERTY(bool hasHidden READ hasHidden NOTIFY changed)
+    Q_PROPERTY(bool canToggleVisibility READ canToggleVisibility NOTIFY changed)
+    Q_PROPERTY(bool selectionAllHidden READ selectionAllHidden NOTIFY changed)
+    Q_PROPERTY(bool selectionAnyHidden READ selectionAnyHidden NOTIFY changed)
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(bool canShape READ canShape NOTIFY changed)
@@ -76,6 +80,14 @@ public:
     Q_INVOKABLE void bringForward();
     Q_INVOKABLE void sendBackward();
     Q_INVOKABLE void sendToBack();
+    bool hasHidden() const { return !m_hidden.empty(); }
+    bool canToggleVisibility() const;
+    bool selectionAllHidden() const;
+    bool selectionAnyHidden() const;
+    Q_INVOKABLE void toggleSelectionVisibility();
+    Q_INVOKABLE void setSelectionHidden(bool hidden);
+    Q_INVOKABLE void toggleRowVisibility(const QString &rowKey);
+    Q_INVOKABLE void showAll();
     Q_INVOKABLE void renameGroup(const QString &name);
     Q_INVOKABLE void isolate();
     Q_INVOKABLE void extend(bool skip);
@@ -138,6 +150,13 @@ private:
     bool setSelection(QList<Target> targets, Target primary);
     void updateRows();
     QList<Target> members(const Target &target) const;
+    bool isHidden(const Target &target) const { return m_hidden.count(target) > 0; }
+    bool isVisibleOnCanvas(const Target &target) const { return m_visible.contains(target); }
+    void updateVisiblePlacements();
+    Layout::Items visibleSelectedItems() const;
+    bool hasVisibleSelection() const;
+    QList<Target> visibilityTargetsForSelection() const;
+    void applyVisibility(const QList<Target> &targets, std::optional<bool> hide = {});
     Layout::Items selectedItems() const;
     Layout::Items visualItems(const Layout::Items &items) const;
     Layout::Items applyRingTransform(const Layout::Items &items,
@@ -172,6 +191,7 @@ private:
     QList<Target> m_selection;
     Layout::Groups m_groups;
     Layout::Order m_order;
+    Layout::Hidden m_hidden;
     QMap<Target, QString> m_membership;
     QVariantList m_deviceBaseRows;
     QVariantList m_groupBaseRows;
@@ -190,7 +210,8 @@ private:
     QSet<QString> m_shapeZoned;
     QMap<Target, Shape> m_shapes;
     QMap<Target, QString> m_zoneNames;
-    Layout::Items m_placements;
+    Layout::Items m_placements, m_visible;
+    QHash<QString, QList<Target>> m_rowTargets;
     Layout::Items m_inactive;
     QMap<Target, QList<QPointF>> m_leds;
     double m_zoom = 1;

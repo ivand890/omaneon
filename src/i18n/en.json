@@ -690,5 +690,23 @@
   "Columns": "Columns",
   "Zigzag": "Zigzag",
   "Reversed": "Reversed",
-  "Shapes are set per zone after splitting.": "Shapes are set per zone after splitting."
+  "Shapes are set per zone after splitting.": "Shapes are set per zone after splitting.",
+  "Invalid saved hidden items. Keeping valid hidden items and placements.": "Invalid saved hidden items. Keeping valid hidden items and placements.",
+  "Expected a boolean for includeHidden.": "Expected a boolean for includeHidden.",
+  "Invalid hidden items.": "Invalid hidden items.",
+  "Show all": "Show all",
+  "Hidden": "Hidden",
+  "%n hidden": {
+    "one": "%n hidden",
+    "other": "%n hidden"
+  },
+  "Hide %1 on canvas": "Hide %1 on canvas",
+  "Show %1 on canvas": "Show %1 on canvas",
+  "Hidden on canvas": "Hidden on canvas",
+  "Some items hidden on canvas": "Some items hidden on canvas",
+  "Hide": "Hide",
+  "Show": "Show",
+  "Shift+V": "Shift+V",
+  "Hide or show selection on canvas": "Hide or show selection on canvas",
+  "Show all on canvas": "Show all on canvas"
 }

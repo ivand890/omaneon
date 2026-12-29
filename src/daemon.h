@@ -54,6 +54,7 @@ private:
     friend class ScreenTests;
     friend class ShapeTests;
     friend class OrderTests;
+    friend class HiddenTests;
     struct Result {
         QJsonValue value = QJsonObject{};
         QString code;
