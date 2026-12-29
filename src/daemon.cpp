@@ -1097,8 +1097,11 @@ void Daemon::registerMethods()
                 reply({{}, "invalid_params", tr("Device does not declare zones.")});
                 return;
             }
+            // Restoring another member carries the whole controller's saved geometry.
+            const auto stored = m_layout.zones.value(id).placements;
             for (const auto &key : parsed.value(id).placements.keys()) {
-                if (!known.contains(key)) {
+                if (!known.contains(key) && !(stored.contains(key)
+                    && stored.value(key) == parsed.value(id).placements.value(key))) {
                     reply({{}, "invalid_params", tr("Unknown zone: %1").arg(key)});
                     return;
                 }
@@ -1217,13 +1220,13 @@ void Daemon::registerMethods()
                 }
                 return remembered(target);
             };
-            // Reorder and visibility updates send the whole set, so a zone its plugin no longer reports
+            // These updates send the whole set. A zone its plugin no longer reports
             // must not reject the rest.
             const auto knownOrRemembered = [&](const Layout::Target &target) {
                 return known(target) || remembered(target);
             };
             if (params.contains("groups")
-                && !Layout::groupsFromJson(params.value("groups"), &candidate.groups, known)) {
+                && !Layout::groupsFromJson(params.value("groups"), &candidate.groups, knownOrRemembered)) {
                 reply({{}, "invalid_params", tr("Invalid layout groups.")});
                 return;
             }
@@ -1689,6 +1692,9 @@ void Daemon::registerMethods()
                 m_layout.zones.remove(id);
             }
         } else {
+            for (auto &group : m_layout.groups) {
+                group.rotation = 0;
+            }
             const auto remembered = m_layout.placements.keys();
             m_layout.placements.clear();
             for (const auto &id : remembered) {

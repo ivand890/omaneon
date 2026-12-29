@@ -253,14 +253,31 @@ are pending. Geometry undo steps preserve current shapes.
 
 Groups are named sets of whole devices and split zones. Each target keeps its
 own placement, including automatic placement, and belongs to at most one group.
-The sampler never consults groups. The editor computes one transform from the
-placements at press time in normalized canvas coordinates. It snaps the bounding
+The sampler never consults groups. A group stores an angle in degrees. To get
+its placement, the editor turns the visible members' centers and outlines
+back by that angle in normalized coordinates, measures their bounds, then
+turns the center back into canvas space. Rings contribute their round boxes
+independently of the first LED's angle. X and Y locate the unrotated upper
+left corner. The editor caches these boxes with the visible placements.
+The group has one outline and name. Selecting it adds one set of handles,
+thin member outlines and the members' first-LED markers. Hit testing still
+requires a member or handle. Isolating a member restores its individual
+controls. Changing it recomputes the bounds without changing the group angle.
+
+The editor computes one transform from the placements at press time in
+normalized canvas coordinates. It snaps the bounding
 box, scale or angle once and limits the common transform against every member's
 size and center limits. Rotation stops at the first boundary crossing. Corner
 drags scale uniformly about the opposite corner. Keyboard scaling and rotation
 use the center of the visible bounds, falling back to the combined bounds
-when every member is hidden. Multi-item edits use one restore request
-on release. Undo records group changes alongside affected device entries.
+when every member is hidden. A mixed selection has upright bounds. Rotation
+adds the actual limited angle to each fully selected group. Shift+Wheel
+rotates the selection by 15 degrees per step. A drag previews
+placements and angles locally and sends one restore request on release.
+Cancellation restores both. A rejected transform leaves no undo step.
+Undo and redo merge only changed group IDs into the latest polled groups
+and send them alongside the affected devices. When groups share a split
+controller, only edited zone placements are merged into its latest layout.
 
 Stacking order is stored alongside groups as one bounded bottom-to-top list of
 unique targets (`order` in `layout.json`, profiles and `layout.restore`, at most
@@ -393,13 +410,19 @@ plugin name. Undo and redo send only that zone's name change. Brightness
 and setup stay tied to the parent. Clicking empty canvas or
 pressing `Escape` deselects. In compact layouts (640 × 460), the canvas stays on
 top while `Effects`, `Devices` and the inspector become tabs below, reusing the
-same `LayoutEditor` instance; unselected canvas labels are hidden and small boxes
-use compact corner handles.
+same `LayoutEditor` instance. Only groups and selected items keep their
+labels. Small boxes use compact corner handles.
 
 Shift+click toggles items or groups. Dragging from empty canvas selects intersecting
-items. Tab cycles targets, N adds the next one and Shift+N replaces the last one.
-Ctrl+click or I isolates a member for editing. Ctrl+G groups the selection,
-flattening selected groups, and Ctrl+Shift+G dissolves the selected groups.
+items. Tab and Shift+Tab cycle in device and zone order. N adds the next
+object and Shift+N replaces the last one. Each group has just one stop at
+its first visible member. Ctrl+click or I isolates a member for editing.
+Ctrl+G adds ungrouped items to a single selected group, keeping its ID, name
+and angle. Otherwise it creates a group at zero degrees, flattening any
+selected groups. Ctrl+Shift+G removes an isolated member or dissolves
+selected groups. The inspector offers the same membership actions. For one
+whole group it also shows placement fields. Either dimension scales the
+group proportionally around its center. Resetting the group clears its angle.
 The `Arrange` button and canvas key `A` send only changed placements through
 `DaemonClient::setItems` in one atomic write and one undo step. This preserves
 stacking order, groups, names, split state, shapes, selection and the view.
@@ -795,7 +818,9 @@ Restore validates every entry before changing any device, using the same
 placement limits and known IDs. The daemon supplies names, retaining remembered
 names for disconnected controllers. Omitting a zone from the stored placements
 leaves it automatic. Restore validates membership and stacking order against the resulting split state
-and known device and zone IDs. Omitting groups or order preserves existing values except
+and known device and zone IDs. A group can retain a remembered zone that a
+connected plugin no longer reports. Its stored placement may travel unchanged
+with edits to the controller's other zones. Omitting groups or order preserves existing values except
 for targets invalidated by splitting or rejoining. Set, split, rejoin, reset and restore change the layout
 used by the very next rendered frame.
 
@@ -862,7 +887,7 @@ settings. A missing group map (including in older profiles) means the known
 devices are ungrouped. Apply detaches known devices from current groups before
 restoring saved groups, retaining groups of at least two other members. If their
 ID conflicts with a restored group they receive a new ID. The unsaved indicator
-compares groups touching known devices, including names and membership.
+compares groups touching known devices, including names, membership and rotation.
 For stacking, the indicator compares the relative order of known targets,
 including the implicit ID order. Apply restores that sequence in the slots
 held by known targets, leaving newer devices in place. If the merged order
@@ -888,7 +913,7 @@ can still manage the profile.
 set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
 fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
-`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, shapes?: {deviceId: shape}, zoneShapes?: {deviceId: {zoneId: shape}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
+`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, shapes?: {deviceId: shape}, zoneShapes?: {deviceId: {zoneId: shape}}, groups?: {groupId: {name, members: [{id, zone?}], rotation?}}}`.
 `zoneNames` remembers plugin labels, including those for temporarily missing
 zones with a saved placement, shape, custom name, group, stacking entry or
 hidden state. A connected device only accepts placement, shape and name edits
@@ -911,7 +936,9 @@ ID is 32 lowercase hexadecimal digits and the trimmed name has 1–64 Unicode
 characters without control characters. There are at most 128 groups, 2–256
 distinct targets per group and 1024 members total. A member supplies its
 device ID and, only for a split device, its zone ID. Remembered names identify
-automatic members across restarts.
+automatic members across restarts. The optional group `rotation` uses the
+same finite degrees and normalization as a placement. Zero is the default
+and is omitted in layout files, profiles and socket messages.
 Changes are debounced for 500 ms, committed with QSaveFile, and flushed on clean
 shutdown. Corrupt or unsupported state is renamed to `state.json.bad`; defaults
 are used. Storage failures warn once and leave the daemon running in memory.

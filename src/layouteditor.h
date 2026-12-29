@@ -20,6 +20,7 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(QString selectedName READ selectedName NOTIFY changed)
     Q_PROPERTY(int selectionCount READ selectionCount NOTIFY selectedChanged)
     Q_PROPERTY(QString groupName READ groupName NOTIFY changed)
+    Q_PROPERTY(bool addingToGroup READ addingToGroup NOTIFY changed)
     Q_PROPERTY(bool canGroup READ canGroup NOTIFY changed)
     Q_PROPERTY(bool canUngroup READ canUngroup NOTIFY changed)
     Q_PROPERTY(bool canBringToFront READ canBringToFront NOTIFY changed)
@@ -69,6 +70,7 @@ public:
     Q_INVOKABLE void setShapeOption(const QString &option, const QVariant &value);
     int selectionCount() const { return m_selection.size(); }
     QString groupName() const;
+    bool addingToGroup() const { return !groupToExtend().isEmpty(); }
     bool canGroup() const;
     bool canUngroup() const;
     Q_INVOKABLE void group();
@@ -142,12 +144,17 @@ protected:
     void wheelEvent(QWheelEvent *event) override;
 private:
     friend class ShapeTests;
+    friend class GroupTests;
     using Target = Layout::Target;
     class RowModel;
     static QString deviceFoldKey(const QString &id);
     static QString groupFoldKey(const QString &id);
     static QString targetRowKey(const Target &target);
     bool isWholeGroupSelected(const QString &groupId, const QList<Target> &selection) const;
+    QString selectedGroup() const;
+    QStringList wholeGroups() const;
+    QString groupToExtend() const;
+    Target nextTarget(int direction, bool unselected) const;
     void unfoldForTarget(const Target &target);
     void selectTarget(const Target &target, bool toggle = false, bool single = false);
     bool setSelection(QList<Target> targets, Target primary);
@@ -161,9 +168,7 @@ private:
     QList<Target> visibilityTargetsForSelection() const;
     void applyVisibility(const QList<Target> &targets, std::optional<bool> hide = {});
     Layout::Items selectedItems() const;
-    Layout::Items visualItems(const Layout::Items &items) const;
-    Layout::Items applyRingTransform(const Layout::Items &items,
-                                     const std::function<Layout::Items(Layout::Items)> &transform) const;
+    void rotateSelection(const Layout::Items &items, const Placement &box, double degrees, bool snap, bool commit);
     Shape shapeFor(const Target &target) const;
     bool isRing(const Target &target) const;
     bool isSingleRing() const;
@@ -216,6 +221,7 @@ private:
     QMap<Target, Shape> m_shapes;
     QMap<Target, QString> m_zoneNames;
     Layout::Items m_placements, m_visible;
+    QMap<QString, Placement> m_groupBoxes;
     QHash<QString, QList<Target>> m_rowTargets;
     Layout::Items m_inactive;
     QMap<Target, QList<QPointF>> m_leds;

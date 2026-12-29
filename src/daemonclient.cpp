@@ -29,7 +29,7 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
         m_status = {};
         m_profiles.clear();
         emit profilesChanged();
-        m_pendingShapes.clear();
+        m_pendingRestores.clear();
         m_undo.clear();
         m_redo.clear();
         m_layoutTimer.stop();
@@ -168,7 +168,8 @@ void DaemonClient::acceptProfileState(const QJsonObject &result, const QString &
         m_edits.removeIf([](const auto &edit) { return edit.key().startsWith('/'); });
         m_dragging = false;
         m_dragOrigin.clear();
-        m_pendingShapes.clear();
+        m_dragGroups.clear();
+        m_pendingRestores.clear();
         m_undo.clear();
         m_redo.clear();
         refresh();
@@ -577,9 +578,23 @@ void DaemonClient::setPlacement(const QString &id, const QVariantMap &placement,
     setItems({{{id, zone}, candidate}}, commit);
 }
 
-void DaemonClient::setItems(const Layout::Items &items, bool commit)
+void DaemonClient::setItems(const Layout::Items &items, bool commit, const QStringList &rotatedGroups,
+                            double degrees)
 {
+    if (m_dragging) {
+        // Every pointer sample is relative to the press, including a return to the origin.
+        m_layout = m_dragOrigin;
+        m_groups = m_dragGroups;
+        m_layoutEdits.clear();
+    } else if (!rotatedGroups.isEmpty()) {
+        sendPlacements();
+    }
     const auto before = m_layout;
+    const auto groups = m_groups;
+    for (const auto &id : rotatedGroups) {
+        auto &group = m_groups[id];
+        group.rotation = Layout::rotate({}, group.rotation + degrees, false).rotation;
+    }
     for (auto it = items.begin(); it != items.end(); ++it) {
         const auto &id = it.key().device;
         const auto &zone = it.key().zone;
@@ -601,7 +616,12 @@ void DaemonClient::setItems(const Layout::Items &items, bool commit)
         m_layoutEdits.insert({id, zone}, params);
     }
     if (!m_dragging) {
-        rememberLayout(before);
+        if (groups != m_groups) {
+            m_layoutEdits.clear();
+            rememberLayout(before, groups, {}, {}, true);
+        } else {
+            rememberLayout(before);
+        }
     }
     ++m_layoutRevision;
     emit changed();
@@ -649,6 +669,7 @@ void DaemonClient::beginLayoutDrag()
     if (!m_dragging) {
         sendPlacements();
         m_dragOrigin = m_layout;
+        m_dragGroups = m_groups;
         m_dragging = true;
     }
 }
@@ -662,7 +683,9 @@ void DaemonClient::cancelLayoutDrag()
     m_layoutTimer.stop();
     m_layoutEdits.clear();
     m_layout = m_dragOrigin;
+    m_groups = m_dragGroups;
     m_dragOrigin.clear();
+    m_dragGroups.clear();
     ++m_layoutRevision;
     emit changed();
     if (connected()) {
@@ -675,10 +698,16 @@ void DaemonClient::endLayoutDrag()
     if (!m_dragging) {
         return;
     }
-    rememberLayout(m_dragOrigin);
-    sendPlacements();
     m_dragging = false;
+    if (m_groups != m_dragGroups || m_layoutEdits.size() > 1) {
+        m_layoutEdits.clear();
+        rememberLayout(m_dragOrigin, m_dragGroups, {}, {}, true);
+    } else {
+        rememberLayout(m_dragOrigin);
+        sendPlacements();
+    }
     m_dragOrigin.clear();
+    m_dragGroups.clear();
     emit changed();
 }
 
@@ -694,7 +723,7 @@ void DaemonClient::renameZone(const Layout::Target &target, const QString &name)
         // Replay only this label, even if another client moves a zone in the meantime.
         LayoutEdit edit{{{}, {}, {}, {}, target, previous}, {{}, {}, {}, {}, target, name.trimmed()}};
         pushLayoutEdit(edit);
-        restoreLayout(edit.after, edit.before);
+        restoreLayout(edit, HistoryAction::Add);
     }
 }
 
@@ -817,12 +846,23 @@ void DaemonClient::setHidden(const Layout::Hidden &hidden)
 
 void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups,
                                   std::optional<Layout::Order> order,
-                                  std::optional<Layout::Hidden> hidden)
+                                  std::optional<Layout::Hidden> hidden, bool transform)
 {
     LayoutEdit edit;
     if (groups && *groups != m_groups) {
-        edit.before.groups = groups;
-        edit.after.groups = m_groups;
+        // Undo must leave other groups at their latest polled angles.
+        edit.before.groups.emplace();
+        edit.after.groups.emplace();
+        for (auto it = groups->cbegin(); it != groups->cend(); ++it) {
+            if (!(m_groups.value(it.key()) == it.value())) {
+                edit.before.groups->insert(it.key(), it.value());
+            }
+        }
+        for (auto it = m_groups.cbegin(); it != m_groups.cend(); ++it) {
+            if (!(groups->value(it.key()) == it.value())) {
+                edit.after.groups->insert(it.key(), it.value());
+            }
+        }
     }
     if (order && *order != m_order) {
         edit.before.order = order;
@@ -855,14 +895,23 @@ void DaemonClient::rememberLayout(const QVariantMap &before, std::optional<Layou
         && !edit.before.hidden) {
         return;
     }
-    pushLayoutEdit(edit);
+    if (transform) {
+        edit.transform = true;
+        auto state = edit.after;
+        if (state.groups) {
+            state.groups = m_groups;
+        }
+        submitRestore(edit, HistoryAction::Add, state);
+    } else {
+        pushLayoutEdit(edit);
+    }
 }
 
 void DaemonClient::pushLayoutEdit(const LayoutEdit &edit)
 {
-    // A later move must stay above an earlier shape change, even before its reply.
-    if (!m_pendingShapes.isEmpty()) {
-        m_pendingShapes.last()->following.append(edit);
+    // Later edits must stay above a pending restore, even before its reply.
+    if (!m_pendingRestores.isEmpty()) {
+        m_pendingRestores.last()->following.append(edit);
     } else {
         commitLayoutEdit(edit);
     }
@@ -926,25 +975,30 @@ void DaemonClient::applyShape(QVariantMap &layout, const LayoutState &state)
 void DaemonClient::submitShape(const LayoutEdit &edit, HistoryAction action)
 {
     sendPlacements();
-    const auto pending = std::make_shared<PendingShape>(PendingShape{edit, action, {}, {}});
-    m_pendingShapes.append(pending);
     auto state = action == HistoryAction::Undo ? edit.before : edit.after;
     applyShape(m_layout, state);
     if (state.shapePlacement) {
         // The wire format requires both geometry fields. Merge only at send time.
         state.devices.insert(state.shaped.device, m_layout.value(state.shaped.device));
     }
-    sendRestore(state, [this, pending](bool accepted) {
-        pending->accepted = accepted;
-        finishShapes();
-    });
+    submitRestore(edit, action, state);
     emit changed();
 }
 
-void DaemonClient::finishShapes()
+void DaemonClient::submitRestore(const LayoutEdit &edit, HistoryAction action, const LayoutState &state)
 {
-    while (!m_pendingShapes.isEmpty() && m_pendingShapes.first()->accepted.has_value()) {
-        const auto step = m_pendingShapes.takeFirst();
+    const auto pending = std::make_shared<PendingRestore>(PendingRestore{edit, action, {}, {}});
+    m_pendingRestores.append(pending);
+    sendRestore(state, [this, pending](bool accepted) {
+        pending->accepted = accepted;
+        finishRestores();
+    });
+}
+
+void DaemonClient::finishRestores()
+{
+    while (!m_pendingRestores.isEmpty() && m_pendingRestores.first()->accepted.has_value()) {
+        const auto step = m_pendingRestores.takeFirst();
         if (*step->accepted) {
             switch (step->action) {
             case HistoryAction::Add:
@@ -957,6 +1011,8 @@ void DaemonClient::finishShapes()
                 m_undo.append(m_redo.takeLast());
                 break;
             }
+        } else if (step->edit.transform) {
+            rejectTransform(*step);
         } else {
             rejectShape(*step);
         }
@@ -966,7 +1022,43 @@ void DaemonClient::finishShapes()
     }
 }
 
-void DaemonClient::rejectShape(PendingShape &step)
+void DaemonClient::rejectTransform(PendingRestore &step)
+{
+    const bool undo = step.action == HistoryAction::Undo;
+    const auto &previous = undo ? step.edit.after : step.edit.before;
+    const auto &attempted = undo ? step.edit.before : step.edit.after;
+    // Keep later edits, but don't let their undo or a cancelled drag revive a rejected transform.
+    const auto repair = [&](QVariantMap &devices, Layout::Groups *groups) {
+        for (auto it = attempted.devices.begin(); it != attempted.devices.end(); ++it) {
+            if (devices.value(it.key()) == it.value()) {
+                devices.insert(it.key(), previous.devices.value(it.key()));
+            }
+        }
+        if (groups && attempted.groups) {
+            for (auto it = attempted.groups->begin(); it != attempted.groups->end(); ++it) {
+                if (groups->value(it.key()) == it.value()) {
+                    groups->insert(it.key(), previous.groups->value(it.key()));
+                }
+            }
+        }
+    };
+    const auto repairEdit = [&](LayoutEdit &edit) {
+        repair(edit.before.devices, edit.before.groups ? &*edit.before.groups : nullptr);
+    };
+    for (auto &edit : step.following) {
+        repairEdit(edit);
+    }
+    for (const auto &pending : std::as_const(m_pendingRestores)) {
+        repairEdit(pending->edit);
+        for (auto &edit : pending->following) {
+            repairEdit(edit);
+        }
+    }
+    repair(m_dragOrigin, &m_dragGroups);
+    repair(m_layout, &m_groups);
+}
+
+void DaemonClient::rejectShape(PendingRestore &step)
 {
     // Later edits saw the optimistic shape. Correct their starting point
     // too, or undoing one of them can resurrect a rejected Ring.
@@ -994,7 +1086,7 @@ void DaemonClient::rejectShape(PendingShape &step)
         }
     };
     repairEdits(step.following);
-    for (const auto &next : std::as_const(m_pendingShapes)) {
+    for (const auto &next : std::as_const(m_pendingRestores)) {
         if (next->edit.before.shaped == previous.shaped) {
             next->edit.before.shape = previous.shape;
             previous.shape = next->edit.after.shape;
@@ -1010,12 +1102,39 @@ void DaemonClient::rejectShape(PendingShape &step)
     repair(m_layout);
 }
 
-void DaemonClient::restoreLayout(const LayoutState &state, const LayoutState &previous)
+void DaemonClient::restoreLayout(const LayoutEdit &edit, HistoryAction action)
 {
+    const auto &state = action == HistoryAction::Undo ? edit.before : edit.after;
+    const auto &previous = action == HistoryAction::Undo ? edit.after : edit.before;
     sendPlacements();
+    auto restored = state;
+    const auto before = m_layout;
     for (auto it = state.devices.begin(); it != state.devices.end(); ++it) {
         auto entry = it.value().toMap();
         const auto current = m_layout.value(it.key()).toMap();
+        const auto prior = previous.devices.value(it.key()).toMap().value("zoneLayout").toMap();
+        if (prior.value("split").toBool() && entry.value("zoneLayout").toMap().value("split").toBool()
+            && current.value("zoneLayout").toMap().value("split").toBool()) {
+            // Two groups may use different zones on the same controller. A
+            // restore must send all zones, so merge only this transform's changes.
+            const auto target = entry.value("zoneLayout").toMap().value("placements").toMap();
+            const auto source = prior.value("placements").toMap();
+            entry = current;
+            auto zones = entry.value("zoneLayout").toMap();
+            auto placements = zones.value("placements").toMap();
+            for (auto zone = source.begin(); zone != source.end(); ++zone) {
+                if (!target.contains(zone.key())) {
+                    placements.remove(zone.key());
+                }
+            }
+            for (auto zone = target.begin(); zone != target.end(); ++zone) {
+                if (source.value(zone.key()) != zone.value()) {
+                    placements.insert(zone.key(), zone.value());
+                }
+            }
+            zones.insert("placements", placements);
+            entry.insert("zoneLayout", zones);
+        }
         for (const auto key : {"customZoneNames", "shape", "zoneShapes"}) {
             entry.remove(key);
         }
@@ -1024,6 +1143,7 @@ void DaemonClient::restoreLayout(const LayoutState &state, const LayoutState &pr
                 entry.insert(key, current.value(key));
             }
         }
+        restored.devices.insert(it.key(), entry);
         m_layout.insert(it.key(), entry);
     }
     if (!state.renamed.isEmpty()) {
@@ -1042,7 +1162,10 @@ void DaemonClient::restoreLayout(const LayoutState &state, const LayoutState &pr
         m_layout.insert(state.renamed.device, entry);
     }
     if (state.groups) {
-        m_groups = *state.groups;
+        for (auto it = previous.groups->begin(); it != previous.groups->end(); ++it) {
+            m_groups.remove(it.key());
+        }
+        m_groups.insert(*state.groups);
     }
     if (state.order) {
         m_order = *state.order;
@@ -1061,7 +1184,6 @@ void DaemonClient::restoreLayout(const LayoutState &state, const LayoutState &pr
     Layout::removeMembers(m_groups, stale);
     Layout::removeTargets(m_order, stale);
     Layout::removeTargets(m_hidden, stale);
-    auto restored = state;
     if (restored.groups) {
         restored.groups = m_groups;
     }
@@ -1071,7 +1193,24 @@ void DaemonClient::restoreLayout(const LayoutState &state, const LayoutState &pr
     if (restored.hidden) {
         restored.hidden = m_hidden;
     }
-    sendRestore(restored);
+    if (edit.transform) {
+        // Roll back to the live controller state if the merged write fails.
+        auto pending = edit;
+        auto &attempted = action == HistoryAction::Undo ? pending.before : pending.after;
+        auto &previousState = action == HistoryAction::Undo ? pending.after : pending.before;
+        attempted.devices = restored.devices;
+        for (auto it = previousState.devices.begin(); it != previousState.devices.end(); ++it) {
+            it.value() = before.value(it.key());
+        }
+        submitRestore(pending, action, restored);
+    } else {
+        sendRestore(restored);
+        if (action == HistoryAction::Undo) {
+            m_redo.append(m_undo.takeLast());
+        } else if (action == HistoryAction::Redo) {
+            m_undo.append(m_redo.takeLast());
+        }
+    }
     emit changed();
 }
 
@@ -1116,30 +1255,26 @@ void DaemonClient::sendRestore(const LayoutState &state, std::function<void(bool
 
 void DaemonClient::undoLayout()
 {
-    if (m_dragging || !m_pendingShapes.isEmpty() || m_undo.isEmpty()) {
+    if (m_dragging || !m_pendingRestores.isEmpty() || m_undo.isEmpty()) {
         return;
     }
     if (!m_undo.last().after.shaped.isEmpty()) {
         submitShape(m_undo.last(), HistoryAction::Undo);
         return;
     }
-    const auto edit = m_undo.takeLast();
-    restoreLayout(edit.before, edit.after);
-    m_redo.append(edit);
+    restoreLayout(m_undo.last(), HistoryAction::Undo);
 }
 
 void DaemonClient::redoLayout()
 {
-    if (m_dragging || !m_pendingShapes.isEmpty() || m_redo.isEmpty()) {
+    if (m_dragging || !m_pendingRestores.isEmpty() || m_redo.isEmpty()) {
         return;
     }
     if (!m_redo.last().after.shaped.isEmpty()) {
         submitShape(m_redo.last(), HistoryAction::Redo);
         return;
     }
-    const auto edit = m_redo.takeLast();
-    restoreLayout(edit.after, edit.before);
-    m_undo.append(edit);
+    restoreLayout(m_redo.last(), HistoryAction::Redo);
 }
 
 void DaemonClient::toggleSplit(const QString &id)
@@ -1229,6 +1364,11 @@ void DaemonClient::resetPlacement(const QString &id, const QString &zone)
     const auto groups = m_groups;
     const auto order = m_order;
     const auto hidden = m_hidden;
+    if (id.isEmpty()) {
+        for (auto &group : m_groups) {
+            group.rotation = 0;
+        }
+    }
     for (const auto &key : m_layout.keys()) {
         if (id.isEmpty() || key == id) {
             resetDevice(key);
@@ -1239,7 +1379,7 @@ void DaemonClient::resetPlacement(const QString &id, const QString &zone)
     emit changed();
 }
 
-void DaemonClient::resetItems(const QList<Layout::Target> &targets)
+void DaemonClient::resetItems(const QList<Layout::Target> &targets, const QStringList &selectedGroups)
 {
     cancelLayoutDrag();
     sendPlacements();
@@ -1247,17 +1387,17 @@ void DaemonClient::resetItems(const QList<Layout::Target> &targets)
     const auto groups = m_groups;
     const auto order = m_order;
     const auto hidden = m_hidden;
-    LayoutState state;
+    for (const auto &id : selectedGroups) {
+        m_groups[id].rotation = 0;
+    }
     for (const auto &target : targets) {
         if (target.zone.isEmpty()) {
             resetDevice(target.device);
         } else {
             updateZones(target.device, target.zone);
         }
-        state.devices.insert(target.device, m_layout.value(target.device));
     }
-    rememberLayout(before, groups, order, hidden);
-    sendRestore(state);
+    rememberLayout(before, groups, order, hidden, true);
     emit changed();
 }
 

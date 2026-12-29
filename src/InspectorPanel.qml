@@ -56,7 +56,8 @@ Rectangle {
         return editor ? editor.selectedName : selectedDeviceId
     }
     readonly property bool zoneSelected: !!editor && editor.selectedZone.length > 0
-    readonly property bool showPlacement: !multiple && hasSelection && (zoneSelected || !editor.split)
+    readonly property bool showPlacement: hasSelection && (multiple
+        ? !!editor.groupName && editor.placement.width !== undefined : zoneSelected || !editor.split)
     readonly property bool showShape: !multiple && hasSelection && (!!editor?.canShape || !!editor?.unsplitZoned)
     readonly property string shapeType: editor?.shape.type ?? "line"
     readonly property bool showOrder: multiple || showPlacement
@@ -277,10 +278,12 @@ Rectangle {
                     }
                 }
 
-                ColumnLayout {
+                GridLayout {
                     visible: root.multiple
                     Layout.fillWidth: true
-                    spacing: 8
+                    columns: root.compact ? 3 : 1
+                    rowSpacing: 8
+                    columnSpacing: 8
 
                     Label {
                         visible: groupField.visible
@@ -303,11 +306,14 @@ Rectangle {
                         }
                     }
 
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
+                    GridLayout {
+                        Layout.fillWidth: !root.compact || !groupField.visible
+                        columns: root.compact ? 4 : 2
+                        columnSpacing: 8
+                        rowSpacing: 8
                         PlacementButton {
                             objectName: "hideSelectionButton"
+                            Layout.fillWidth: !root.compact
                             visible: !!root.editor?.canToggleVisibility && !root.editor?.selectionAllHidden
                             text: qsTr("Hide")
                             onClicked: {
@@ -317,8 +323,10 @@ Rectangle {
                         }
                         PlacementButton {
                             objectName: "groupButton"
-                            visible: !!root.editor?.canGroup
-                            text: qsTr("Group")
+                            Layout.fillWidth: !root.compact
+                            visible: !!root.editor?.canGroup || !!root.editor?.addingToGroup
+                            enabled: !!root.editor?.canGroup
+                            text: root.editor?.addingToGroup ? qsTr("Add to group") : qsTr("Group")
                             onClicked: {
                                 root.editor.group()
                                 root.editor.forceActiveFocus()
@@ -326,6 +334,7 @@ Rectangle {
                         }
                         PlacementButton {
                             objectName: "ungroupButton"
+                            Layout.fillWidth: !root.compact
                             visible: !!root.editor?.canUngroup
                             text: qsTr("Ungroup")
                             onClicked: {
@@ -333,11 +342,13 @@ Rectangle {
                                 root.editor.forceActiveFocus()
                             }
                         }
-                    }
-                    PlacementButton {
-                        objectName: "resetSelectionButton"
-                        text: qsTr("Reset placements")
-                        onClicked: root.editor.resetSelection()
+                        PlacementButton {
+                            objectName: "resetSelectionButton"
+                            Layout.fillWidth: !root.compact
+                            Layout.columnSpan: !root.compact && groupField.visible ? 2 : 1
+                            text: qsTr("Reset placements")
+                            onClicked: root.editor.resetSelection()
+                        }
                     }
                 }
 
@@ -347,6 +358,16 @@ Rectangle {
                     visible: root.hasSelection && !root.multiple
                     Layout.fillWidth: true
                     spacing: 12
+
+                    PlacementButton {
+                        objectName: "removeFromGroupButton"
+                        visible: !!root.editor?.canUngroup
+                        text: qsTr("Remove from group")
+                        onClicked: {
+                            root.editor.ungroup()
+                            root.editor.forceActiveFocus()
+                        }
+                    }
 
                     ColumnLayout {
                         visible: root.zoneSelected
@@ -389,9 +410,13 @@ Rectangle {
                             root.editor.forceActiveFocus()
                         }
                     }
+                }
 
+                ColumnLayout {
+                    visible: root.showPlacement
+                    Layout.fillWidth: true
+                    spacing: 8
                     Label {
-                        visible: root.showPlacement
                         text: qsTr("Placement")
                         color: theme.secondaryText
                         font.pixelSize: 11
@@ -401,8 +426,7 @@ Rectangle {
                     }
 
                     GridLayout {
-                        visible: root.showPlacement
-                        columns: 2
+                        columns: root.compact && root.multiple ? 5 : 2
                         columnSpacing: 10
                         rowSpacing: 8
                         Layout.fillWidth: true
@@ -447,7 +471,12 @@ Rectangle {
                             }
                         }
                     }
+                }
 
+                ColumnLayout {
+                    visible: root.hasSelection && !root.multiple
+                    Layout.fillWidth: true
+                    spacing: 12
                     PlacementButton {
                         objectName: "resetPlacementButton"
                         text: root.zoneSelected ? qsTr("Reset zone")

@@ -165,9 +165,18 @@ Shift+click devices or zones to add or remove them, or drag a rectangle from
 empty canvas. Drag any selected item to move the selection. Use a corner to
 scale it uniformly or the round handle above or below to rotate it. Choose
 **Group** to keep the selection together and edit its name in the inspector.
-Selecting any member selects the group. Ctrl+click a member to edit it alone.
-**Ungroup** separates the members. Grouping and ungrouping leave colors and
-placements unchanged. Resetting placements keeps membership. Splitting removes
+Selecting a member selects the group. Tab visits it once. Edit the group's
+position, size and rotation in the inspector. Changing either dimension scales
+the group proportionally. The outline turns with the group and keeps its angle
+across restarts and profile changes.
+
+Shift+click ungrouped items with a group selected, then choose **Add to group**
+or press `Ctrl+G`. Selecting several groups and pressing `Ctrl+G` combines
+them into a new group. Ctrl+click a member or press `I` to edit it alone.
+Choose **Remove from group** or press `Ctrl+Shift+G` to detach it. With the
+whole group selected, **Ungroup** or `Ctrl+Shift+G` separates all members.
+Membership changes leave colors and placements unchanged. Resetting group
+placements clears the angle and keeps membership. Splitting removes
 the whole device from its group, and rejoining removes its zones. Groups with
 fewer than two members disappear. Switch the sidebar list between **Devices**
 and **Groups** from its header or by pressing `G` (the choice is kept while the
@@ -207,16 +216,16 @@ the active profile. Applying any profile discards those changes.
 
 | Section | Shortcut | Action |
 |---|---|---|
-| Selection | Tab | Cycle to next device or zone on canvas |
-| Selection | Shift+Tab | Cycle to previous device or zone on canvas |
+| Selection | Tab | Cycle to next item or group on canvas |
+| Selection | Shift+Tab | Cycle to previous item or group on canvas |
 | Selection | Shift+Click | Toggle item or group in selection |
 | Selection | Drag empty canvas | Select items in area |
 | Selection | N | Add next item or group |
-| Selection | Shift+N | Replace last selected item with next |
+| Selection | Shift+N | Replace last item or group with next |
 | Selection | I | Select current group member |
 | Selection | Ctrl+Click | Select clicked group member |
-| Selection | Ctrl+G | Group selected items |
-| Selection | Ctrl+Shift+G | Ungroup selected groups |
+| Selection | Ctrl+G | Group items or add to selected group |
+| Selection | Ctrl+Shift+G | Ungroup or remove isolated member |
 | Selection | Right | Unfold zones or groups in list |
 | Selection | Left | Fold zones or groups in list |
 | Selection | G | Switch between Devices and Groups list |
@@ -236,6 +245,7 @@ the active profile. Applying any profile discards those changes.
 | Arrange | + | Scale up |
 | Arrange | - | Scale down |
 | Arrange | Ctrl+Wheel | Scale selection |
+| Arrange | Shift+Wheel | Rotate selection 15° |
 | Arrange | [ | Rotate counter-clockwise 15° |
 | Arrange | ] | Rotate clockwise 15° |
 | Arrange | Alt+[ | Rotate counter-clockwise 1° |

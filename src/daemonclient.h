@@ -68,8 +68,9 @@ public:
     void setGroups(const Layout::Groups &groups);
     void setOrder(const Layout::Order &order);
     void setHidden(const Layout::Hidden &hidden);
-    void setItems(const Layout::Items &items, bool commit);
-    void resetItems(const QList<Layout::Target> &targets);
+    void setItems(const Layout::Items &items, bool commit, const QStringList &rotatedGroups = {},
+                  double degrees = 0);
+    void resetItems(const QList<Layout::Target> &targets, const QStringList &groups = {});
     void toggleSplit(const QString &id);
     Q_INVOKABLE void undoLayout();
     Q_INVOKABLE void redoLayout();
@@ -101,6 +102,7 @@ private:
     friend class OrderTests;
     friend class ShapeTests;
     friend class HiddenTests;
+    friend class GroupTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -129,25 +131,31 @@ private:
         // No adjustment, an automatic placement, or the target's own geometry.
         std::optional<QVariantMap> shapePlacement = {};
     };
-    struct LayoutEdit { LayoutState before; LayoutState after; };
+    struct LayoutEdit {
+        LayoutState before;
+        LayoutState after;
+        bool transform = false;
+    };
     enum class HistoryAction { Add, Undo, Redo };
-    struct PendingShape {
+    struct PendingRestore {
         LayoutEdit edit;
         HistoryAction action;
         std::optional<bool> accepted;
         QList<LayoutEdit> following;
     };
-    QList<std::shared_ptr<PendingShape>> m_pendingShapes;
+    QList<std::shared_ptr<PendingRestore>> m_pendingRestores;
     static void applyShape(QVariantMap &layout, const LayoutState &state);
     void submitShape(const LayoutEdit &edit, HistoryAction action);
-    void finishShapes();
-    void rejectShape(PendingShape &step);
+    void submitRestore(const LayoutEdit &edit, HistoryAction action, const LayoutState &state);
+    void finishRestores();
+    void rejectTransform(PendingRestore &step);
+    void rejectShape(PendingRestore &step);
     void pushLayoutEdit(const LayoutEdit &edit);
     void commitLayoutEdit(const LayoutEdit &edit);
     void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {},
                         std::optional<Layout::Order> order = {},
-                        std::optional<Layout::Hidden> hidden = {});
-    void restoreLayout(const LayoutState &state, const LayoutState &previous);
+                        std::optional<Layout::Hidden> hidden = {}, bool transform = false);
+    void restoreLayout(const LayoutEdit &edit, HistoryAction action);
     void sendRestore(const LayoutState &state, std::function<void(bool)> done = {});
     void updateZones(const QString &id, const QString &resetZone);
     void resetDevice(const QString &id);
@@ -169,6 +177,7 @@ private:
     int m_layoutPending = 0;
     bool m_dragging = false;
     QVariantMap m_dragOrigin;
+    Layout::Groups m_dragGroups;
     QTimer m_editTimer;
     bool m_previewEnabled = false;
     QTimer m_previewPoll;
