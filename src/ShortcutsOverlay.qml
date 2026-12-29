@@ -66,6 +66,7 @@ Item {
         {section: qsTr("Arrange"), keys: qsTr("Shift"), action: qsTr("Lock aspect ratio")},
         {section: qsTr("Arrange"), keys: qsTr("S"), action: qsTr("Split into zones or rejoin")},
         {section: qsTr("Arrange"), keys: qsTr("F2"), action: qsTr("Rename selected zone")},
+        {section: qsTr("Arrange"), keys: qsTr("A"), action: qsTr("Arrange canvas or selection")},
         {section: qsTr("Arrange"), keys: qsTr("0"), action: qsTr("Reset selected placements")},
         {section: qsTr("Arrange"), keys: qsTr("Double-click"), action: qsTr("Reset selected placements")},
         {section: qsTr("Arrange"), keys: qsTr("Ctrl+Z"), action: qsTr("Undo")},

@@ -1390,6 +1390,220 @@ private slots:
         QCOMPARE(client.order(), expected);
     }
 
+    void windowArrange_data()
+    {
+        QTest::addColumn<QSize>("size");
+        QTest::newRow("desktop") << QSize(1160, 800);
+        QTest::newRow("compact") << QSize(640, 460);
+    }
+
+    void windowArrange()
+    {
+        QFETCH(QSize, size);
+        for (int i = 0; i < 4; ++i) {
+            addVirtual(i);
+        }
+        start({root.filePath("zoned")});
+        call("effect.set", {{"id", "gradient"}, {"parameters", QJsonObject{
+            {"from", "#ff4040"}, {"to", "#4080ff"}, {"angle", 35}, {"speed", 0}}}});
+        const Layout::Target ring{"virtual:0", "left"}, strip{"virtual:0", "right"};
+        const Layout::Target a{"virtual:1", {}}, b{"virtual:2", {}}, unplugged{"virtual:3", {}};
+        call("devices.setProperty", {{"id", ring.device}, {"property", "ledCount"}, {"value", 16}});
+        QTRY_COMPARE(call("devices.get", {{"id", ring.device}})["ledCount"].toInt(), 16);
+        call("layout.split", {{"id", ring.device}});
+        call("layout.setShape", {{"id", ring.device}, {"zone", ring.zone}, {"shape", Shape{Shape::Kind::Ring}.toJson()}});
+        const Layout::Items placements{
+            {ring, {.32, .20, .20, .32, 45}}, {strip, {.41, .37, .24, .12, 15}},
+            {a, {.18, .25, .25, .12, 30}}, {b, {.25, .55, .25, .12, 345}},
+            {unplugged, {.46, .49, .30, .14, 0}}};
+        for (auto it = placements.cbegin(); it != placements.cend(); ++it) {
+            auto params = Layout::targetToJson(it.key());
+            params.insert("placement", Layout::json(it.value()));
+            call("layout.set", params);
+        }
+        const Layout::Groups groups{{QString(32, 'a'), {"Desk pair", {a, b}}}};
+        const Layout::Order order{strip, unplugged, b, a, ring};
+        const QJsonObject names{{"customZoneNames", QJsonObject{{ring.zone, "Fan"}}}};
+        call("layout.restore", {{"devices", QJsonObject{{ring.device, names}}},
+                                {"groups", Layout::groupsToJson(groups)}, {"order", Layout::orderToJson(order)}});
+        devices.removeEndpoint(unplugged.device);
+        QTRY_COMPARE(call("status")["deviceStates"].toObject()["running"].toInt(), 3);
+        const auto snapshot = [&] {
+            return call("layout.get", {{"includeZones", true}, {"includeGroups", true}, {"includeOrder", true}});
+        };
+        const auto before = snapshot();
+
+        QVERIFY(QDir(config).mkdir("theme"));
+        write(config + "/theme/colors.toml",
+              "mode = \"dark\"\naccent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\n"
+              "lighter_background = \"#24283b\"\nforeground = \"#a9b1d6\"\n");
+        Theme theme(config, nullptr, "/nonexistent/hyprctl");
+        Translator translator(config + "/language", ":/i18n");
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(40);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(size);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        auto *fit = window->findChild<QQuickItem *>("fitCanvasButton");
+        auto *button = window->findChild<QQuickItem *>("arrangeCanvasButton");
+        auto *reset = window->findChild<QQuickItem *>("resetAllPlacementButton");
+        auto *bar = window->findChild<QQuickItem *>("canvasBar");
+        QVERIFY(editor && fit && button && reset && bar);
+        QTRY_VERIFY(!client.previewImage().isNull() && editor->m_placements == placements);
+        QTRY_VERIFY(button->isEnabled());
+        QCOMPARE(client.groups(), groups);
+        QCOMPARE(client.order(), order);
+        for (auto *item : {fit, button, reset}) {
+            QVERIFY(item->isVisible());
+            QVERIFY(bar->boundingRect().contains(item->mapRectToItem(bar, item->boundingRect())));
+        }
+        QVERIFY(fit->x() + fit->width() <= button->x());
+        QVERIFY(button->x() + button->width() <= reset->x());
+
+        const auto shot = [&](const QString &stage) {
+            const auto path = qEnvironmentVariable("OMANEON_ARRANGE_SHOT_DIR");
+            if (!path.isEmpty()) {
+                QVERIFY(QDir().mkpath(path));
+                QTest::mouseMove(window, {1, 1});
+                QTest::qWait(150);
+                QVERIFY(window->grabWindow().save(QString("%1/%2-%3x%4.png")
+                    .arg(path, stage).arg(size.width()).arg(size.height())));
+            }
+        };
+        editor->selectGroup(groups.firstKey());
+        editor->forceActiveFocus();
+        const auto view = editor->canvasRect();
+        shot("before");
+        QTRY_VERIFY(!devices.packets(ring.device).isEmpty());
+        const auto colors = devices.packets(ring.device).last().bytes;
+        const auto revision = client.m_layoutRevision;
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_A, Qt::AltModifier);
+        QCOMPARE(client.m_layoutRevision, revision);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          button->mapToScene(button->boundingRect().center()).toPoint());
+        // One optimistic update and one write, regardless of the number of targets.
+        QCOMPARE(client.m_layoutRevision, revision + 2);
+        QCOMPARE(client.m_undo.size(), 1);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!button->isEnabled());
+        QCOMPARE(editor->canvasRect(), view);
+        QCOMPARE(editor->selectionCount(), 2);
+        QVERIFY(!(editor->m_placements[unplugged] == placements[unplugged]));
+        QTRY_VERIFY(devices.packets(ring.device).last().bytes != colors);
+        shot("after");
+
+        const auto after = snapshot();
+        QCOMPARE(after["groups"], before["groups"]);
+        QCOMPARE(after["order"], before["order"]);
+        const auto entry = after["devices"].toObject()[ring.device].toObject();
+        QCOMPARE(entry["customZoneNames"].toObject()[ring.zone], "Fan");
+        QVERIFY(entry["zoneLayout"].toObject()["split"].toBool());
+        QCOMPARE(entry["zoneShapes"].toObject()[ring.zone].toObject()["type"], "ring");
+        const auto p = editor->m_placements[ring];
+        QCOMPARE(p.rotation, 45.);
+        QCOMPARE(p.width * 320, p.height * 200);
+
+        QTest::keyClick(window, Qt::Key_A);
+        QCOMPARE(client.m_layoutRevision, revision + 2);
+        QCOMPARE(client.m_undo.size(), 1);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QTRY_COMPARE(snapshot(), before);
+        QVERIFY(!client.canUndoLayout() && client.canRedoLayout());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(snapshot(), after);
+        QVERIFY(client.canUndoLayout() && !client.canRedoLayout());
+
+        client.undoLayout();
+        QTRY_COMPARE(snapshot(), before);
+        editor->setSelection({ring, strip}, ring);
+        QTest::keyClick(window, Qt::Key_A);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(editor->m_placements[a], placements[a]);
+        QCOMPARE(editor->m_placements[b], placements[b]);
+        QCOMPARE(editor->m_placements[unplugged], placements[unplugged]);
+        QVERIFY(!(editor->m_placements[ring] == placements[ring]));
+        QVERIFY(!editor->canArrange());
+        QVERIFY(warnings.isEmpty());
+    }
+
+    void arrangeCache()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}}, c{"c", {}}, empty{"ctrl", "empty"};
+        LayoutEditor editor;
+        editor.m_placements = {{a, {.1, .1, .2, .32, 45}}, {b, {.1, .1, .2, .2}},
+                               {c, {.1, .1, .2, .2}}};
+        editor.updateVisiblePlacements();
+        const auto initial = editor.arrangeChanges();
+        QVERIFY(!initial.isEmpty());
+        editor.setListView("groups");
+        QVERIFY(editor.canArrange());
+        QVERIFY(editor.arrangeChanges().isSharedWith(initial));
+
+        editor.setSelection({a, b}, a);
+        QVERIFY(!editor.arrangeChanges().contains(c));
+        editor.m_hidden.insert(b);
+        editor.updateVisiblePlacements();
+        QVERIFY(!editor.canArrange());
+        editor.setSelection({}, {});
+        QVERIFY(editor.canArrange());
+        const auto beforeRing = editor.arrangeChanges();
+        editor.m_shapes.insert(a, {Shape::Kind::Ring});
+        editor.updateVisiblePlacements();
+        QVERIFY(editor.arrangeChanges() != beforeRing);
+        editor.m_groups.insert("pair", {"Pair", {a, empty}});
+        editor.m_inactive.insert(empty, {.4, .4, .1, .1});
+        editor.updateVisiblePlacements();
+        const auto grouped = editor.arrangeChanges();
+        QVERIFY(grouped.contains(empty));
+        editor.m_inactive[empty].x += .1;
+        editor.updateVisiblePlacements();
+        QVERIFY(editor.arrangeChanges() != grouped);
+        editor.m_groups.clear();
+        editor.updateVisiblePlacements();
+        QVERIFY(!editor.arrangeChanges().contains(empty));
+        editor.m_placements[c].width = .3;
+        editor.updateVisiblePlacements();
+        QCOMPARE(editor.arrangeChanges().value(c).width, .3);
+    }
+
+    void arrangeAfterPendingShape()
+    {
+        addVirtual(0);
+        addVirtual(1);
+        start({root.filePath("unzoned")});
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QVERIFY(!editor.canArrange());
+        client.startMonitoring(40);
+        QTRY_COMPARE(editor.m_placements.size(), 2);
+        const auto before = call("layout.get");
+        const Layout::Target target{"virtual:0", {}};
+        client.setShape(target, {Shape::Kind::Ring});
+        const auto ring = editor.m_placements;
+        editor.arrange();
+        QVERIFY(!client.canUndoLayout());
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.m_undo.size(), 2);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(editor.m_placements, ring);
+        QVERIFY(editor.isRing(target));
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get"), before);
+    }
+
     void windowZonedShapesAndUndo()
     {
         addVirtual(0);

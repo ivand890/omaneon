@@ -302,6 +302,33 @@ and stacking actions. Only visible members contribute to the selection box
 and handles. Transforms still move, scale and rotate every member together
 and respect every member's limits.
 
+`Layout::arrange` treats each group as one object, including its inactive
+members. Other objects are whole devices or individual split zones. Saved
+placements shown while unplugged participate. Selecting at least two distinct
+objects limits the operation to that selection, even when some are hidden.
+Only visible objects take part. Empty zones and hidden members travel with
+a participating group. The result stays as close as possible to the original
+center of the participating selection, or uses the canvas center for a
+whole-canvas arrangement.
+
+The packer uses rotated polygon bounds, or the unrotated box for a ring whose
+angle sets the first LED. It reads rows from top to bottom and left to right,
+gathering each controller's ungrouped zones together. It prefers full-size
+rows that keep those zones side by side, preserving existing row breaks
+where possible. It checks alternative breaks in reading order before reducing
+all sizes and offsets within groups by one common factor. The minimum and
+full-size checks allow the same rounding error. A 10-pixel gap on the
+320 × 200 canvas drops to 2 pixels if minimum sizes require it.
+
+If no ordered layout fits, the packer tries filling space at each row break
+with a later object. For two independent rectangles whose bounds still
+cannot fit, it tests a bounded set of horizontal and vertical offsets against
+the actual outlines in pixels. A pair already inside the canvas with enough
+clearance stays in place. If no candidate fits, placements stay unchanged.
+Objects in each packed row share a vertical center so the next run recovers
+the same rows. Roundoff alone never turns an automatic placement into an
+explicit one.
+
 ## Window
 
 The Qt Quick window (`Main.qml`, `ProfileMenu.qml`, `ShortcutsOverlay.qml`,
@@ -313,13 +340,14 @@ Warnings (competing RGB programs and daemon errors) sit in banners directly belo
 the header.
 
 On the `Lights` page at desktop sizes (e.g. 1160 × 800), a left sidebar holds a
-compact single-line `Effects` list sized to its content above a `Devices` list;
-the center workspace keeps the 16:10 `LayoutEditor` canvas centered above a bottom
-bar with contextual hint, render timing and `Reset all`; and the right contextual
-inspector shows the active effect's description, parameters and global brightness
-when nothing is selected, or the selected device's full name, state, placement
-fields, `Reset placement`, per-device brightness (with inheritance status) and
-`Set up device →` jump when a device is selected. Zoned devices offer
+compact single-line `Effects` list sized to its content above a `Devices` list.
+The center workspace keeps the 16:10 `LayoutEditor` canvas centered above a bottom
+bar with contextual hint, render timing, `Fit`, `Arrange` and `Reset all`. The right
+contextual inspector shows the active effect's description, parameters and
+global brightness when nothing is selected, or the selected device's full
+name, state, placement fields, `Reset placement`, per-device brightness (with
+inheritance status) and `Set up device →` jump when a device is selected.
+Zoned devices offer
 `Split into zones` or `Rejoin` (canvas shortcut `S`). Split devices fold their
 indented zone rows under the device in the list; folded state is kept in
 window-local `LayoutEditor` state keyed by a generic fold key (so future
@@ -372,6 +400,12 @@ Shift+click toggles items or groups. Dragging from empty canvas selects intersec
 items. Tab cycles targets, N adds the next one and Shift+N replaces the last one.
 Ctrl+click or I isolates a member for editing. Ctrl+G groups the selection,
 flattening selected groups, and Ctrl+Shift+G dissolves the selected groups.
+The `Arrange` button and canvas key `A` send only changed placements through
+`DaemonClient::setItems` in one atomic write and one undo step. This preserves
+stacking order, groups, names, split state, shapes, selection and the view.
+The button is disabled when there are no changes to make. The editor reuses
+the computed changes for the action until the selection changes or it rebuilds
+visible placements after a layout, group, shape or visibility update.
 The list shows membership and highlights all selected rows. The inspector
 offers a name field for a group, stacking order actions
 (Bring to front, Bring forward, Send backward and Send to back, also bound to

@@ -709,6 +709,49 @@ private slots:
         QVERIFY(client.error().isEmpty());
     }
 
+    void arrangeSkipsHiddenItems()
+    {
+        for (int i = 0; i < 4; ++i) {
+            add(i);
+        }
+        start();
+        const Layout::Target a{"virtual:0", {}}, b{"virtual:1", {}}, c{"virtual:2", {}}, d{"virtual:3", {}};
+        const QString group = QUuid::createUuid().toString(QUuid::Id128);
+        call("layout.restore", {{"devices", QJsonObject{}},
+            {"groups", Layout::groupsToJson({{group, {"Pair", {a, b}}}})},
+            {"hidden", Layout::hiddenToJson({b, d})}});
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        LayoutEditor editor;
+        editor.setClient(&client);
+        QTRY_COMPARE(client.groups().size(), 1);
+        // b follows its group; d is alone, so it neither moves nor takes room.
+        const Placement alone{.3, .3, .2, .2, 0};
+        client.setItems({{a, {.2, .2, .2, .2, 0}}, {b, {.2, .45, .2, .2, 0}},
+                         {c, {.25, .25, .2, .2, 0}}, {d, alone}}, true);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto placed = [&](const Layout::Target &target) {
+            Placement p;
+            Layout::placementFromJson(Layout::geometry(client.layout().value(target.device).toMap()), &p, nullptr);
+            return p;
+        };
+        QVERIFY(editor.canArrange());
+        editor.arrange();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(client.error().isEmpty());
+        QVERIFY(!Layout::overlaps(placed(a), placed(c)));
+        QVERIFY(!Layout::overlaps(placed(b), placed(c)));
+        QVERIFY(qAbs(placed(b).y - placed(a).y - .25) < 1e-9);
+        QVERIFY(qAbs(placed(b).x - placed(a).x) < 1e-9);
+        QCOMPARE(placed(d), alone);
+        QVERIFY(!editor.canArrange());
+
+        // With everything hidden there is nothing to arrange.
+        client.setHidden({a, b, c, d});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!editor.canArrange());
+    }
+
     void windowAndEditor()
     {
         add(0);
