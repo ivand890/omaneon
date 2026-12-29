@@ -1,0 +1,69 @@
+# Maintainer: Ivan Delgado
+pkgname=omaneon
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='RGB lighting engine for Omarchy'
+url='https://github.com/ivand890/omaneon'
+arch=('x86_64')
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'libgcc' 'libstdc++' 'glibc' 'libglvnd' 'libxkbcommon' 'hicolor-icon-theme' 'systemd' 'libpipewire')
+optdepends=('i2c-tools: inspecting I2C buses when debugging GPU lighting'
+            'xdg-desktop-portal: Ambilight monitor capture with a ScreenCast backend')
+install=omaneon.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Placeholder: replaced with the tagged release tarball's SHA-256 when publishing to the AUR.
+# Left as a non-matching hash instead of SKIP so makepkg refuses an unverified archive.
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  mkdir -p build
+  cd build
+  # System libraries need no embedded search path in a distribution package.
+  qmake6 ../omaneon.pro CONFIG+=no_qt_rpath
+  make -j"$(nproc)"
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  mkdir -p build/tests
+  cd build/tests
+  qmake6 ../../tests/omaneon_tests.pro
+  make -j"$(nproc)"
+  local log="$PWD/omaneon-check.log"
+  # Run only the offscreen Qt suite; it uses virtual devices and temporary directories.
+  # Clean build chroots have no session runtime directory, and socket paths must stay short.
+  local runtime status=0
+  runtime=$(mktemp -d /tmp/omaneon-check.XXXXXX)
+  ( set -o pipefail
+    XDG_RUNTIME_DIR="$runtime" QT_QPA_PLATFORM=offscreen ./omaneon_tests | tee "$log" ) || status=$?
+  rm -rf "$runtime"
+  (( status == 0 )) || return "$status"
+  # Reject a silent pass if the runner executed zero tests.
+  local passed
+  passed=$(awk '/^Totals: [0-9]+ passed,/ { sum += $2 } END { print sum + 0 }' "$log")
+  if (( passed == 0 )); then
+    echo 'omaneon_tests reported zero passing tests' >&2
+    return 1
+  fi
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 build/omaneon "$pkgdir/usr/bin/omaneon"
+  install -Dm644 pkgbuild/omaneon.service "$pkgdir/usr/lib/systemd/user/omaneon.service"
+  # Copy whole trees so future shaders, assets and plugin support files ship too.
+  install -d "$pkgdir/usr/share/omaneon"
+  cp -a effects plugins "$pkgdir/usr/share/omaneon/"
+  find "$pkgdir/usr/share/omaneon" -type d -exec chmod 755 {} +
+  find "$pkgdir/usr/share/omaneon" -type f -exec chmod 644 {} +
+  for doc in README.md docs/PLUGIN-API.md docs/EFFECT-API.md; do
+    install -Dm644 "$doc" "$pkgdir/usr/share/doc/omaneon/${doc##*/}"
+  done
+  install -Dm644 THIRD_PARTY_LICENSES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES.md"
+  install -Dm644 pkgbuild/60-omaneon.rules "$pkgdir/usr/lib/udev/rules.d/60-omaneon.rules"
+  install -Dm644 pkgbuild/omaneon-i2c.conf "$pkgdir/usr/lib/modules-load.d/omaneon.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 pkgbuild/omaneon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/omaneon.svg"
+  install -Dm644 pkgbuild/omaneon.desktop "$pkgdir/usr/share/applications/omaneon.desktop"
+}

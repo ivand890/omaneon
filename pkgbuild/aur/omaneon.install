@@ -1,0 +1,31 @@
+post_install() {
+  cat <<'MESSAGE'
+Enable lighting in your graphical session:
+  systemctl --user enable --now omaneon
+i2c-dev loads at next boot, or load it with:
+  sudo modprobe i2c-dev
+Udev rules apply to devices plugged in after installation. To apply now:
+  sudo udevadm control --reload && sudo udevadm trigger
+Stop SignalRGB, OpenRGB and Hypercolor before starting Omaneon.
+MESSAGE
+}
+
+post_upgrade() {
+  post_install
+  echo 'Restart after upgrading: systemctl --user restart omaneon'
+}
+
+pre_remove() {
+  # list-users includes lingering managers as well as users with active sessions.
+  # A manager may disappear during removal; cleanup must never block pacman.
+  if command -v loginctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+    (loginctl list-users --no-legend --no-pager 2>/dev/null || :) |
+      while read -r uid user rest; do
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        [ -n "$user" ] || continue
+        systemctl --user --machine="$user@.host" disable --now omaneon.service >/dev/null 2>&1 || :
+      done
+  fi
+  echo 'Omaneon user services stopped where reachable; user configuration is kept.'
+  return 0
+}

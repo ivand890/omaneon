@@ -1,21 +1,41 @@
 #!/bin/bash
-# Stage package() alone to check the recipe without makepkg or installation.
+# Stage package() alone to check both recipes without makepkg or installation.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 STAGE="$(mktemp -d -t omaneon-package.XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
+
+fail() {
+  echo "package_test: $*" >&2
+  exit 1
+}
+
+cli_version=$(sed -n 's/.*Version = "\([^"]*\)".*/\1/p' "$ROOT/src/cli.h")
+[[ -n "$cli_version" ]] || fail 'Could not read Cli::Version from src/cli.h'
+
+LOCAL_STAGE="$STAGE/local-pkg"
+mkdir -p "$LOCAL_STAGE"
 startdir="$ROOT/pkgbuild"
-pkgdir="$STAGE"
+pkgdir="$LOCAL_STAGE"
 source "$startdir/PKGBUILD"
+[[ "$pkgver" == "$cli_version" ]] || fail "Local PKGBUILD pkgver ($pkgver) differs from Cli::Version ($cli_version)"
 [[ "$install" == omaneon.install ]]
+local_pkgname="$pkgname"
+local_pkgdesc="$pkgdesc"
+local_url="$url"
+local_install="$install"
+local_license=("${license[@]}")
 package
+# Read dependencies after package(), which may extend them, and include the per-architecture arrays.
+local_depends=("${depends[@]}" ${depends_x86_64[@]+"${depends_x86_64[@]}"})
+local_optdepends=("${optdepends[@]}" ${optdepends_x86_64[@]+"${optdepends_x86_64[@]}"})
 check() {
-  cmp "$ROOT/$1" "$STAGE/$2"
+  cmp "$ROOT/$1" "$LOCAL_STAGE/$2"
 }
 check build/omaneon usr/bin/omaneon
 check pkgbuild/omaneon.service usr/lib/systemd/user/omaneon.service
-grep -Fxq 'StateDirectory=omaneon' "$STAGE/usr/lib/systemd/user/omaneon.service"
-grep -Fxq 'StateDirectoryMode=0700' "$STAGE/usr/lib/systemd/user/omaneon.service"
+grep -Fxq 'StateDirectory=omaneon' "$LOCAL_STAGE/usr/lib/systemd/user/omaneon.service"
+grep -Fxq 'StateDirectoryMode=0700' "$LOCAL_STAGE/usr/lib/systemd/user/omaneon.service"
 check pkgbuild/60-omaneon.rules usr/lib/udev/rules.d/60-omaneon.rules
 check pkgbuild/omaneon-i2c.conf usr/lib/modules-load.d/omaneon.conf
 check pkgbuild/omaneon.desktop usr/share/applications/omaneon.desktop
@@ -37,7 +57,7 @@ if command -v pacman >/dev/null && command -v readelf >/dev/null; then
     [[ -n "$path" && -f "$path" ]]
     owner=$(pacman -Qqo "$path")
     found=false
-    for dependency in "${depends[@]}"; do
+    for dependency in "${local_depends[@]}"; do
       if [[ "$dependency" == "$owner" ]]; then found=true; break; fi
     done
     if ! "$found"; then
@@ -47,6 +67,136 @@ if command -v pacman >/dev/null && command -v readelf >/dev/null; then
   done < <(readelf -d "$ROOT/build/omaneon" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
 fi
 echo 'Packaging consistency: expected destinations, permissions, licenses and direct dependencies'
+
+# Verify the AUR release recipe independently of the checkout layout.
+AUR_PKGBUILD="$ROOT/pkgbuild/aur/PKGBUILD"
+AUR_INSTALL="$ROOT/pkgbuild/aur/omaneon.install"
+[[ -f "$AUR_PKGBUILD" ]] || fail 'Missing pkgbuild/aur/PKGBUILD'
+[[ -f "$AUR_INSTALL" ]] || fail 'Missing pkgbuild/aur/omaneon.install'
+cmp "$ROOT/pkgbuild/omaneon.install" "$AUR_INSTALL" || fail 'pkgbuild/aur/omaneon.install differs from pkgbuild/omaneon.install'
+
+if grep -Eq '(_repo|\$\{?startdir|package_test|scan_history_test)' "$AUR_PKGBUILD"; then
+  fail 'AUR PKGBUILD must build only from $srcdir and run only the offscreen Qt suite'
+fi
+
+AUR_RECIPE_DIR="$STAGE/aur-recipe"
+AUR_SRCDIR="$STAGE/aur-src"
+AUR_STAGE="$STAGE/aur-pkg"
+mkdir -p "$AUR_RECIPE_DIR" "$AUR_SRCDIR" "$AUR_STAGE"
+cp "$AUR_PKGBUILD" "$AUR_RECIPE_DIR/PKGBUILD"
+cp "$AUR_INSTALL" "$AUR_RECIPE_DIR/omaneon.install"
+ln -s "$ROOT" "$AUR_SRCDIR/omaneon-$cli_version"
+
+printf '%s\n' "${local_depends[@]}" | LC_ALL=C sort > "$STAGE/local-depends"
+printf '%s\n' "${local_optdepends[@]}" | LC_ALL=C sort > "$STAGE/local-optdepends"
+printf '%s\n' "${local_license[@]}" | LC_ALL=C sort > "$STAGE/local-license"
+
+# Stage and validate the AUR recipe in an isolated bash process so no local PKGBUILD state leaks.
+bash -eu -c '
+  recipe="$1"
+  srcdir="$2"
+  pkgdir="$3"
+  stage="$4"
+  cli_version="$5"
+  local_pkgname="$6"
+  local_pkgdesc="$7"
+  local_url="$8"
+  local_install="$9"
+  startdir="$(dirname -- "$recipe")"
+  source "$recipe"
+  fail() { echo "package_test: $*" >&2; exit 1; }
+  [[ "$pkgname" == "$local_pkgname" ]] || fail "AUR pkgname ($pkgname) differs from local ($local_pkgname)"
+  [[ "$pkgver" == "$cli_version" ]] || fail "AUR PKGBUILD pkgver ($pkgver) differs from Cli::Version ($cli_version)"
+  [[ "$pkgdesc" == "$local_pkgdesc" ]] || fail "AUR pkgdesc differs from local PKGBUILD"
+  [[ "$url" == "$local_url" ]] || fail "AUR url differs from local PKGBUILD"
+  [[ "$install" == "$local_install" ]] || fail "AUR install differs from local PKGBUILD"
+  (( ${#arch[@]} == 1 )) && [[ "${arch[0]}" == x86_64 ]] || fail "AUR arch must be only x86_64"
+  for tool in ${makedepends[@]+"${makedepends[@]}"}; do
+    if [[ "$tool" == gcc || "$tool" == make ]]; then
+      fail "AUR makedepends must not include $tool (provided by base-devel)"
+    fi
+  done
+  expected_source="${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz"
+  (( ${#source[@]} == 1 )) && [[ "${source[0]}" == "$expected_source" ]] || fail "AUR source must be $expected_source"
+  (( ${#sha256sums[@]} == ${#source[@]} )) || fail "AUR sha256sums length must match source"
+  [[ -n "${sha256sums[0]}" && "${sha256sums[0]^^}" != SKIP ]] || fail "AUR sha256sums must be a failing placeholder, not SKIP"
+  declare -F check >/dev/null || fail "AUR PKGBUILD must define check()"
+  package
+  printf "%s\n" "${depends[@]}" ${depends_x86_64[@]+"${depends_x86_64[@]}"} \
+    | LC_ALL=C sort > "$stage/aur-depends"
+  printf "%s\n" "${optdepends[@]}" ${optdepends_x86_64[@]+"${optdepends_x86_64[@]}"} \
+    | LC_ALL=C sort > "$stage/aur-optdepends"
+  printf "%s\n" "${license[@]}" | LC_ALL=C sort > "$stage/aur-license"
+' bash "$AUR_RECIPE_DIR/PKGBUILD" "$AUR_SRCDIR" "$AUR_STAGE" "$STAGE" \
+  "$cli_version" "$local_pkgname" "$local_pkgdesc" "$local_url" "$local_install"
+
+diff -u "$STAGE/local-depends" "$STAGE/aur-depends" || fail 'Runtime depends differ between local and AUR PKGBUILDs'
+diff -u "$STAGE/local-optdepends" "$STAGE/aur-optdepends" || fail 'optdepends differ between local and AUR PKGBUILDs'
+diff -u "$STAGE/local-license" "$STAGE/aur-license" || fail 'license differs between local and AUR PKGBUILDs'
+
+manifest() {
+  (cd "$1" && find . -mindepth 1 -printf '%P\t%y\t%m\n' | LC_ALL=C sort)
+}
+manifest "$LOCAL_STAGE" > "$STAGE/local-manifest"
+manifest "$AUR_STAGE" > "$STAGE/aur-manifest"
+diff -u "$STAGE/local-manifest" "$STAGE/aur-manifest" || fail 'Installed files, paths or modes differ between local and AUR PKGBUILDs'
+diff -rq "$LOCAL_STAGE" "$AUR_STAGE" || fail 'Installed file contents differ between local and AUR PKGBUILDs'
+
+# Exercise AUR check() with fake build/test tools to verify it rejects zero-test runs and failures.
+CHECK_FAKES="$STAGE/check-fakes"
+CHECK_SRCDIR="$STAGE/check-src"
+mkdir -p "$CHECK_FAKES" "$CHECK_SRCDIR/omaneon-$cli_version/tests"
+cat > "$CHECK_FAKES/qmake6" <<'FAKE'
+#!/bin/sh
+[ "$1" = ../../tests/omaneon_tests.pro ] || exit 2
+exit 0
+FAKE
+cat > "$CHECK_FAKES/make" <<'FAKE'
+#!/bin/sh
+cat > ./omaneon_tests <<'RUNNER'
+#!/bin/sh
+[ "${QT_QPA_PLATFORM:-}" = offscreen ] || exit 3
+# Clean build chroots have no session runtime directory, so check() must bring its own.
+[ -d "${XDG_RUNTIME_DIR:-}" ] && [ "$(stat -c %a "$XDG_RUNTIME_DIR")" = 700 ] || exit 4
+printf '%s\n' "$XDG_RUNTIME_DIR" >> "$RUNTIME_LOG"
+case "${FAKE_CHECK_MODE:-pass}" in
+  pass)
+    echo 'Totals: 5 passed, 0 failed, 0 skipped, 0 blacklisted, 10ms'
+    exit 0
+    ;;
+  zero)
+    echo 'Totals: 0 passed, 0 failed, 0 skipped, 0 blacklisted, 0ms'
+    exit 0
+    ;;
+  empty)
+    exit 0
+    ;;
+  fail)
+    echo 'Totals: 4 passed, 1 failed, 0 skipped, 0 blacklisted, 10ms'
+    exit 1
+    ;;
+esac
+RUNNER
+chmod 755 ./omaneon_tests
+FAKE
+chmod 755 "$CHECK_FAKES/qmake6" "$CHECK_FAKES/make"
+run_aur_check() {
+  env -u XDG_RUNTIME_DIR RUNTIME_LOG="$STAGE/runtime-dirs" FAKE_CHECK_MODE="$1" \
+    PATH="$CHECK_FAKES:$PATH" bash -eu -c '
+    srcdir="$2"
+    source "$1"
+    check
+  ' bash "$AUR_RECIPE_DIR/PKGBUILD" "$CHECK_SRCDIR" >/dev/null 2>&1
+}
+run_aur_check pass || fail 'AUR check() should succeed when offscreen tests pass'
+if run_aur_check zero; then fail 'AUR check() must fail when 0 tests pass'; fi
+if run_aur_check empty; then fail 'AUR check() must fail when test output has no Totals'; fi
+if run_aur_check fail; then fail 'AUR check() must fail when omaneon_tests exits non-zero'; fi
+(( $(wc -l < "$STAGE/runtime-dirs") == 4 )) || fail 'AUR check() did not run the test suite'
+while IFS= read -r dir; do
+  [[ ! -e "$dir" ]] || fail "AUR check() left its runtime directory behind: $dir"
+done < "$STAGE/runtime-dirs"
+echo 'AUR recipe consistency: version, metadata, install script, staged files and check() gate'
 
 # Never let install hooks reach the host's service manager during tests.
 FAKES="$STAGE/fakes"
@@ -101,9 +251,9 @@ mv "$FAKES/loginctl" "$FAKES/systemctl"
 PATH="$FAKES" /bin/sh -eu -c '. "$1"; pre_remove' sh "$HOOK"
 diff -r "$STAGE/home-before" "$STAGE/home"
 # Package data must be readable by all users, with no writable group/other files.
-[[ $(stat -c %a "$STAGE/usr/bin/omaneon") == 755 ]]
-[[ -z $(find "$STAGE/usr" -type d ! -perm 755 -print) ]]
-[[ -z $(find "$STAGE/usr" -type f ! -path "$STAGE/usr/bin/omaneon" ! -perm 644 -print) ]]
+[[ $(stat -c %a "$LOCAL_STAGE/usr/bin/omaneon") == 755 ]]
+[[ -z $(find "$LOCAL_STAGE/usr" -type d ! -perm 755 -print) ]]
+[[ -z $(find "$LOCAL_STAGE/usr" -type f ! -path "$LOCAL_STAGE/usr/bin/omaneon" ! -perm 644 -print) ]]
 echo 'Packaging hooks: opt-in install, tolerant multi-user removal, configuration preserved'
 
 # Check lint diagnostics without requiring namcap or rebuilding a package.
