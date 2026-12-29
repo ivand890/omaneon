@@ -25,9 +25,10 @@ local_pkgdesc="$pkgdesc"
 local_url="$url"
 local_install="$install"
 local_license=("${license[@]}")
-local_depends=("${depends[@]}")
-local_optdepends=("${optdepends[@]}")
 package
+# Read dependencies after package(), which may extend them, and include the per-architecture arrays.
+local_depends=("${depends[@]}" ${depends_x86_64[@]+"${depends_x86_64[@]}"})
+local_optdepends=("${optdepends[@]}" ${optdepends_x86_64[@]+"${optdepends_x86_64[@]}"})
 check() {
   cmp "$ROOT/$1" "$LOCAL_STAGE/$2"
 }
@@ -120,10 +121,12 @@ bash -eu -c '
   (( ${#sha256sums[@]} == ${#source[@]} )) || fail "AUR sha256sums length must match source"
   [[ -n "${sha256sums[0]}" && "${sha256sums[0]^^}" != SKIP ]] || fail "AUR sha256sums must be a failing placeholder, not SKIP"
   declare -F check >/dev/null || fail "AUR PKGBUILD must define check()"
-  printf "%s\n" "${depends[@]}" | LC_ALL=C sort > "$stage/aur-depends"
-  printf "%s\n" "${optdepends[@]}" | LC_ALL=C sort > "$stage/aur-optdepends"
-  printf "%s\n" "${license[@]}" | LC_ALL=C sort > "$stage/aur-license"
   package
+  printf "%s\n" "${depends[@]}" ${depends_x86_64[@]+"${depends_x86_64[@]}"} \
+    | LC_ALL=C sort > "$stage/aur-depends"
+  printf "%s\n" "${optdepends[@]}" ${optdepends_x86_64[@]+"${optdepends_x86_64[@]}"} \
+    | LC_ALL=C sort > "$stage/aur-optdepends"
+  printf "%s\n" "${license[@]}" | LC_ALL=C sort > "$stage/aur-license"
 ' bash "$AUR_RECIPE_DIR/PKGBUILD" "$AUR_SRCDIR" "$AUR_STAGE" "$STAGE" \
   "$cli_version" "$local_pkgname" "$local_pkgdesc" "$local_url" "$local_install"
 
@@ -153,6 +156,9 @@ cat > "$CHECK_FAKES/make" <<'FAKE'
 cat > ./omaneon_tests <<'RUNNER'
 #!/bin/sh
 [ "${QT_QPA_PLATFORM:-}" = offscreen ] || exit 3
+# Clean build chroots have no session runtime directory, so check() must bring its own.
+[ -d "${XDG_RUNTIME_DIR:-}" ] && [ "$(stat -c %a "$XDG_RUNTIME_DIR")" = 700 ] || exit 4
+printf '%s\n' "$XDG_RUNTIME_DIR" >> "$RUNTIME_LOG"
 case "${FAKE_CHECK_MODE:-pass}" in
   pass)
     echo 'Totals: 5 passed, 0 failed, 0 skipped, 0 blacklisted, 10ms'
@@ -175,7 +181,8 @@ chmod 755 ./omaneon_tests
 FAKE
 chmod 755 "$CHECK_FAKES/qmake6" "$CHECK_FAKES/make"
 run_aur_check() {
-  FAKE_CHECK_MODE="$1" PATH="$CHECK_FAKES:$PATH" bash -eu -c '
+  env -u XDG_RUNTIME_DIR RUNTIME_LOG="$STAGE/runtime-dirs" FAKE_CHECK_MODE="$1" \
+    PATH="$CHECK_FAKES:$PATH" bash -eu -c '
     srcdir="$2"
     source "$1"
     check
@@ -185,6 +192,10 @@ run_aur_check pass || fail 'AUR check() should succeed when offscreen tests pass
 if run_aur_check zero; then fail 'AUR check() must fail when 0 tests pass'; fi
 if run_aur_check empty; then fail 'AUR check() must fail when test output has no Totals'; fi
 if run_aur_check fail; then fail 'AUR check() must fail when omaneon_tests exits non-zero'; fi
+(( $(wc -l < "$STAGE/runtime-dirs") == 4 )) || fail 'AUR check() did not run the test suite'
+while IFS= read -r dir; do
+  [[ ! -e "$dir" ]] || fail "AUR check() left its runtime directory behind: $dir"
+done < "$STAGE/runtime-dirs"
 echo 'AUR recipe consistency: version, metadata, install script, staged files and check() gate'
 
 # Never let install hooks reach the host's service manager during tests.

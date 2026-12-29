@@ -32,7 +32,13 @@ check() {
   make -j"$(nproc)"
   local log="$PWD/omaneon-check.log"
   # Run only the offscreen Qt suite; it uses virtual devices and temporary directories.
-  ( set -o pipefail; QT_QPA_PLATFORM=offscreen ./omaneon_tests | tee "$log" )
+  # Clean build chroots have no session runtime directory, and socket paths must stay short.
+  local runtime status=0
+  runtime=$(mktemp -d /tmp/omaneon-check.XXXXXX)
+  ( set -o pipefail
+    XDG_RUNTIME_DIR="$runtime" QT_QPA_PLATFORM=offscreen ./omaneon_tests | tee "$log" ) || status=$?
+  rm -rf "$runtime"
+  (( status == 0 )) || return "$status"
   # Reject a silent pass if the runner executed zero tests.
   local passed
   passed=$(awk '/^Totals: [0-9]+ passed,/ { sum += $2 } END { print sum + 0 }' "$log")
