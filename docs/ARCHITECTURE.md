@@ -293,7 +293,29 @@ in the window or when selection changes to a zone (revealing the row), and can
 be toggled by mouse on the row arrow or with `Right`/`Left` on the focused row
 (mirrored in right-to-left layouts). A folded row shows its zone count and a
 text badge when a zone inside is selected, with empty zones marked in text when
-unfolded. The parent row keeps device
+unfolded. The sidebar list header switches between **Devices** (hardware order)
+and **Groups** (user-defined groups first, each with its member count and folded
+members, followed by **Not grouped**) via mouse, `Tab`/arrow/`Space` focus, or
+`G`; the chosen view lives on `LayoutEditor` for the window lifetime and never
+alters selection or layout. In **Groups** view, zone members include their
+controller name (e.g. `Channel 2 · Nollie 8 v2`), clicking a group row selects
+the whole group without unfolding it, clicking a member row isolates that member,
+and selecting a single member unfolds and reveals it while a folded group with a
+partial selection shows the `N selected` badge. Groups containing only empty
+zones can still be selected, renamed and ungrouped from the sidebar. They have
+no canvas outline or movement handles. A split controller's ungrouped
+zones stay folded under its controller row in **Not grouped** (counting only its
+ungrouped zones) so the list stays short; when all of its zones are grouped, the
+controller row still appears in **Not grouped** without a fold arrow so its
+brightness, rejoin and setup controls stay reachable. `m_foldableKeys` tracks
+both views so fold state survives view switches and group renames, and
+`RowModel::sync` applies minimal move operations (longest increasing subsequence)
+instead of resetting the model when group edits, undo or profile apply reorder
+rows, preserving delegate identity, keyboard focus and scroll position. When
+grouping hides the focused row, focus follows it to the group header. Dissolving
+a focused group moves focus to a visible former member. A hidden compact list
+resolves a pending scroll against the current view and selection when it opens.
+Clearing the selection cancels that scroll. The parent row keeps device
 settings available. Selecting a zone exposes its placement and a Zone name
 field (F2 from the canvas). The label includes the plugin name. Enter or
 focus loss commits the edit, Escape cancels it and clearing restores the

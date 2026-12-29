@@ -159,7 +159,13 @@ Selecting any member selects the group. Ctrl+click a member to edit it alone.
 **Ungroup** separates the members. Grouping and ungrouping leave colors and
 placements unchanged. Resetting placements keeps membership. Splitting removes
 the whole device from its group, and rejoining removes its zones. Groups with
-fewer than two members disappear.
+fewer than two members disappear. Switch the sidebar list between **Devices**
+and **Groups** from its header or by pressing `G` (the choice is kept while the
+window is open without changing the selection). The **Groups** view lists groups
+first with their member counts and members folded under them (showing each
+zone's controller, such as `Channel 2 · Nollie 8 v2`), followed by ungrouped
+items under **Not grouped**. Clicking a group row selects the whole group;
+clicking a member row selects only that member.
 
 Click the same spot again to select an item underneath. Use **Bring to front**,
 **Bring forward**, **Send backward** and **Send to back** in the inspector (or
@@ -186,8 +192,9 @@ the active profile. Applying any profile discards those changes.
 | Selection | Ctrl+Click | Select clicked group member |
 | Selection | Ctrl+G | Group selected items |
 | Selection | Ctrl+Shift+G | Ungroup selected groups |
-| Selection | Right | Unfold zones in device list |
-| Selection | Left | Fold zones in device list |
+| Selection | Right | Unfold zones or groups in list |
+| Selection | Left | Fold zones or groups in list |
+| Selection | G | Switch between Devices and Groups list |
 | Selection | Escape | Deselect |
 | View | Ctrl++ | Zoom in |
 | View | Ctrl+- | Zoom out |

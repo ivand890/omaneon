@@ -44,7 +44,7 @@ public:
         return {{RowRole, "row"}};
     }
 
-    // Preserve delegate identity across refreshes and fold/unfold so focus and scroll stay intact.
+    // Preserve delegate identity across refreshes, fold/unfold, and reorders so focus and scroll stay intact.
     void sync(const QVariantList &next)
     {
         if (next == m_rows) {
@@ -55,6 +55,12 @@ public:
         nextOrder.reserve(nextSize);
         for (int i = 0; i < nextSize; ++i) {
             nextOrder.insert(rowKey(next.at(i)), i);
+        }
+        if (nextOrder.size() != nextSize) {
+            beginResetModel();
+            m_rows = next;
+            endResetModel();
+            return;
         }
 
         for (int i = int(m_rows.size()) - 1; i >= 0; --i) {
@@ -71,21 +77,73 @@ public:
             i = first;
         }
 
-        int lastOrder = -1;
-        bool ordered = true;
-        for (const auto &value : std::as_const(m_rows)) {
-            const int pos = nextOrder.value(rowKey(value), -1);
-            if (pos <= lastOrder) {
-                ordered = false;
-                break;
+        const int surviving = int(m_rows.size());
+        if (surviving > 1) {
+            QList<int> order(surviving);
+            bool ordered = true;
+            for (int i = 0; i < surviving; ++i) {
+                order[i] = nextOrder.value(rowKey(m_rows.at(i)));
+                if (i > 0 && order[i] <= order[i - 1]) {
+                    ordered = false;
+                }
             }
-            lastOrder = pos;
-        }
-        if (!ordered) {
-            beginResetModel();
-            m_rows = next;
-            endResetModel();
-            return;
+            if (!ordered) {
+                // Keep the longest increasing subsequence stationary to minimize moves.
+                QList<int> tails;
+                QList<int> tailIdx;
+                QList<int> prev(surviving, -1);
+                for (int i = 0; i < surviving; ++i) {
+                    const auto it = std::lower_bound(tails.begin(), tails.end(), order[i]);
+                    const int pos = int(it - tails.begin());
+                    if (it == tails.end()) {
+                        tails.append(order[i]);
+                        tailIdx.append(i);
+                    } else {
+                        *it = order[i];
+                        tailIdx[pos] = i;
+                    }
+                    if (pos > 0) {
+                        prev[i] = tailIdx[pos - 1];
+                    }
+                }
+                QSet<QString> placed;
+                for (int idx = tailIdx.last(); idx >= 0; idx = prev[idx]) {
+                    placed.insert(rowKey(m_rows.at(idx)));
+                }
+                QList<QString> toMove;
+                for (int i = 0; i < surviving; ++i) {
+                    const auto key = rowKey(m_rows.at(i));
+                    if (!placed.contains(key)) {
+                        toMove.append(key);
+                    }
+                }
+                for (const auto &key : std::as_const(toMove)) {
+                    const int targetOrder = nextOrder.value(key);
+                    int from = -1;
+                    int pos = int(m_rows.size());
+                    for (int i = 0; i < int(m_rows.size()); ++i) {
+                        const auto curKey = rowKey(m_rows.at(i));
+                        if (curKey == key) {
+                            from = i;
+                        } else if (pos == int(m_rows.size()) && placed.contains(curKey)
+                                   && nextOrder.value(curKey) > targetOrder) {
+                            pos = i;
+                        }
+                    }
+                    if (from >= 0) {
+                        if (from < pos - 1) {
+                            beginMoveRows({}, from, from, {}, pos);
+                            m_rows.move(from, pos - 1);
+                            endMoveRows();
+                        } else if (from > pos) {
+                            beginMoveRows({}, from, from, {}, pos);
+                            m_rows.move(from, pos);
+                            endMoveRows();
+                        }
+                        placed.insert(key);
+                    }
+                }
+            }
         }
 
         int i = 0;
@@ -212,9 +270,26 @@ QAbstractItemModel *LayoutEditor::rowModel() const
     return m_rowModel;
 }
 
+void LayoutEditor::setListView(const QString &view)
+{
+    const QString normalized = view == QStringLiteral("groups")
+        ? QStringLiteral("groups") : QStringLiteral("devices");
+    if (m_listView == normalized) {
+        return;
+    }
+    m_listView = normalized;
+    updateRows();
+    emit listViewChanged();
+}
+
 QString LayoutEditor::deviceFoldKey(const QString &id)
 {
     return QStringLiteral("device:") + id;
+}
+
+QString LayoutEditor::groupFoldKey(const QString &id)
+{
+    return QStringLiteral("group:") + id;
 }
 
 QString LayoutEditor::targetRowKey(const Target &target)
@@ -222,6 +297,40 @@ QString LayoutEditor::targetRowKey(const Target &target)
     return target.zone.isEmpty()
         ? deviceFoldKey(target.device)
         : QStringLiteral("zone:") + target.device + QChar(0x1f) + target.zone;
+}
+
+QString LayoutEditor::selectedRowKey() const
+{
+    if (m_selected.isEmpty()) {
+        return {};
+    }
+    const auto group = m_membership.value(m_selected);
+    if (m_listView == QStringLiteral("groups") && !group.isEmpty()) {
+        if (isWholeGroupSelected(group, m_selection) || isFolded(groupFoldKey(group))) {
+            return groupFoldKey(group);
+        }
+    } else if (!selectedZone().isEmpty() && isFolded(deviceFoldKey(selected()))) {
+        return deviceFoldKey(selected());
+    }
+    return targetRowKey(m_selected);
+}
+
+bool LayoutEditor::isWholeGroupSelected(const QString &groupId, const QList<Target> &selection) const
+{
+    const auto group = m_groups.value(groupId);
+    if (group.members.isEmpty()) {
+        return false;
+    }
+    int present = 0;
+    for (const auto &member : group.members) {
+        if (m_placements.contains(member) || m_inactive.contains(member)) {
+            ++present;
+            if (!selection.contains(member)) {
+                return false;
+            }
+        }
+    }
+    return present > 0;
 }
 
 bool LayoutEditor::isFolded(const QString &key) const
@@ -288,6 +397,34 @@ void LayoutEditor::select(const QString &id, const QString &zone)
         const auto mods = QGuiApplication::keyboardModifiers();
         selectTarget({id, zone}, mods & Qt::ShiftModifier, mods & Qt::ControlModifier);
     }
+}
+
+void LayoutEditor::selectMember(const QString &id, const QString &zone)
+{
+    if (zone.isEmpty() || m_placements.contains({id, zone})) {
+        const auto mods = QGuiApplication::keyboardModifiers();
+        selectTarget({id, zone}, mods & Qt::ShiftModifier, true);
+    }
+}
+
+void LayoutEditor::selectGroup(const QString &groupId)
+{
+    const auto group = m_groups.value(groupId);
+    if (group.members.isEmpty()) {
+        return;
+    }
+    Target primary;
+    for (const auto &member : group.members) {
+        if (m_placements.contains(member)) {
+            primary = member;
+            break;
+        }
+    }
+    if (primary.isEmpty()) {
+        primary = group.members.first();
+    }
+    const auto mods = QGuiApplication::keyboardModifiers();
+    selectTarget(primary, mods & Qt::ShiftModifier, false);
 }
 
 QList<LayoutEditor::Target> LayoutEditor::members(const Target &target) const
@@ -468,21 +605,21 @@ void LayoutEditor::selectTarget(const Target &target, bool toggle, bool single)
     setSelection(selection, remove ? selection.value(selection.size() - 1) : target);
 }
 
-void LayoutEditor::setSelection(QList<Target> targets, Target primary)
+bool LayoutEditor::setSelection(QList<Target> targets, Target primary)
 {
-    // An empty zone stays in its group but cannot take keyboard focus.
+    // An all-empty group still needs a primary member for rename and ungroup.
     if (m_inactive.contains(primary) || (targets.isEmpty() && !primary.isEmpty())) {
         const auto active = std::find_if(targets.cbegin(), targets.cend(),
             [this](const Target &t) { return m_placements.contains(t); });
-        if (active == targets.cend()) {
+        if (active != targets.cend()) {
+            primary = *active;
+        } else if (targets.size() < 2 || targets != members(primary)) {
             primary = {primary.device, {}};
             targets = {primary};
-        } else {
-            primary = *active;
         }
     }
     if (m_selected == primary && m_selection == targets) {
-        return;
+        return false;
     }
     if (m_gesture != Gesture::Idle && m_gesture != Gesture::Pan) {
         mouseUngrabEvent();
@@ -493,26 +630,47 @@ void LayoutEditor::setSelection(QList<Target> targets, Target primary)
     m_selection = targets;
     m_selected = primary;
     m_selectedPlaced = m_entries.contains(selected());
-    for (const auto &target : std::as_const(m_selection)) {
-        if (!target.zone.isEmpty()
-            && (!previousSelection.contains(target)
-                || (target == m_selected && !(previousPrimary == m_selected)))) {
-            unfoldForTarget(target);
+    if (m_listView == QStringLiteral("groups")) {
+        for (const auto &target : std::as_const(m_selection)) {
+            const auto groupId = m_membership.value(target);
+            if (!groupId.isEmpty()) {
+                // Keep whole-group selections folded; unfold when isolating or picking a single member.
+                if (!isWholeGroupSelected(groupId, m_selection)
+                    && (!previousSelection.contains(target)
+                        || (target == m_selected && !(previousPrimary == m_selected))
+                        || isWholeGroupSelected(groupId, previousSelection))) {
+                    const auto key = groupFoldKey(groupId);
+                    if (m_foldableKeys.contains(key)) {
+                        m_expanded.insert(key);
+                    }
+                }
+            } else if (!target.zone.isEmpty()
+                       && (!previousSelection.contains(target)
+                           || (target == m_selected && !(previousPrimary == m_selected)))) {
+                unfoldForTarget(target);
+            }
+        }
+    } else {
+        for (const auto &target : std::as_const(m_selection)) {
+            if (!target.zone.isEmpty()
+                && (!previousSelection.contains(target)
+                    || (target == m_selected && !(previousPrimary == m_selected)))) {
+                unfoldForTarget(target);
+            }
         }
     }
     updateRows();
     updateHover(m_pointer);
     emit selectedChanged();
-    if (!m_selected.isEmpty()) {
-        emit revealRequested(targetRowKey(m_selected));
-    }
     emit changed();
+    return true;
 }
 
 void LayoutEditor::updateRows()
 {
+    const auto &baseRows = m_listView == QStringLiteral("groups") ? m_groupBaseRows : m_deviceBaseRows;
     QHash<QString, int> selectedChildren;
-    for (const auto &value : std::as_const(m_baseRows)) {
+    for (const auto &value : baseRows) {
         const auto row = value.toMap();
         const auto parentKey = row.value("parentFoldKey").toString();
         if (parentKey.isEmpty()) {
@@ -525,22 +683,33 @@ void LayoutEditor::updateRows()
     }
 
     QVariantList rows;
-    rows.reserve(m_baseRows.size());
-    for (const auto &value : std::as_const(m_baseRows)) {
+    rows.reserve(baseRows.size());
+    for (const auto &value : baseRows) {
         auto row = value.toMap();
         const auto parentKey = row.value("parentFoldKey").toString();
         if (!parentKey.isEmpty() && !m_expanded.contains(parentKey)) {
             continue;
         }
-        const Target target{row.value("id").toString(), row.value("zone").toString()};
+        const auto kind = row.value("kind").toString();
         const auto foldKey = row.value("foldKey").toString();
         const bool foldable = !foldKey.isEmpty();
         const int selectedCount = foldable ? selectedChildren.value(foldKey) : 0;
-        row.insert("selected", m_selection.contains(target));
-        row.insert("group", m_groups.value(m_membership.value(target)).name);
+        bool selected = false;
+        QString group;
+        if (kind == QStringLiteral("group")) {
+            selected = isWholeGroupSelected(row.value("groupId").toString(), m_selection);
+        } else if (kind != QStringLiteral("section")) {
+            const Target target{row.value("id").toString(), row.value("zone").toString()};
+            selected = m_selection.contains(target);
+            if (m_listView != QStringLiteral("groups")) {
+                group = m_groups.value(m_membership.value(target)).name;
+            }
+        }
+        row.insert("selected", selected);
+        row.insert("group", group);
         row.insert("folded", foldable && !m_expanded.contains(foldKey));
         row.insert("selectedChildCount", selectedCount);
-        row.insert("hasSelectedChild", selectedCount > 0);
+        row.insert("hasSelectedChild", selectedCount > 0 && !selected);
         rows.append(row);
     }
     if (rows != m_rows) {
@@ -615,7 +784,9 @@ void LayoutEditor::clientChanged()
     m_leds.clear();
     m_zoneNames.clear();
     m_zoned.clear();
-    QVariantList rows;
+    QVariantList deviceRows;
+    QVariantList ungroupedRows;
+    QMap<Target, QVariantMap> targetInfo;
     QSet<QString> foldableKeys;
     QMap<QString, QJsonObject> details;
     for (const auto &value : devices) {
@@ -637,9 +808,9 @@ void LayoutEditor::clientChanged()
             const auto names = entry.value("zoneNames").toMap();
             auto keys = stored.keys() + names.keys();
             keys.removeDuplicates();
-            for (auto it = m_membership.cbegin(); it != m_membership.cend(); ++it) {
-                if (it.key().device == id && !it.key().zone.isEmpty() && !keys.contains(it.key().zone)) {
-                    keys.append(it.key().zone);
+            for (auto mit = m_membership.cbegin(); mit != m_membership.cend(); ++mit) {
+                if (mit.key().device == id && !mit.key().zone.isEmpty() && !keys.contains(mit.key().zone)) {
+                    keys.append(mit.key().zone);
                 }
             }
             keys.sort();
@@ -651,15 +822,25 @@ void LayoutEditor::clientChanged()
         if (detailed ? !zones.isEmpty() : !stored.isEmpty()) {
             m_zoned.insert(id);
         }
-        const qsizetype deviceRowIndex = rows.size();
-        rows.append(QVariantMap{{"rowKey", targetRowKey({id, {}})}, {"id", id}, {"zone", ""},
-                                {"name", entry.value("name", id)}, {"connected", connected},
-                                {"state", device.value("state").toString()},
-                                {"error", device.value("error").toString()},
-                                {"foldKey", ""}, {"foldable", false}, {"childCount", 0},
-                                {"parentFoldKey", ""}});
+        const auto rawDeviceName = entry.value("name", id);
+        const auto devState = device.value("state").toString();
+        const auto devError = device.value("error").toString();
+        const QVariantMap baseDeviceRow{
+            {"rowKey", targetRowKey({id, {}})}, {"kind", QStringLiteral("device")},
+            {"id", id}, {"zone", QString()}, {"name", rawDeviceName},
+            {"deviceName", rawDeviceName}, {"connected", connected},
+            {"state", devState}, {"error", devError},
+            {"foldKey", QString()}, {"foldable", false}, {"childCount", 0},
+            {"parentFoldKey", QString()}};
+        const qsizetype deviceRowIndex = deviceRows.size();
+        deviceRows.append(baseDeviceRow);
+        targetInfo.insert({id, {}}, baseDeviceRow);
+
         Placement whole;
         if (!Layout::placementFromJson(Layout::geometry(entry), &whole, nullptr)) {
+            if (!m_membership.contains({id, {}})) {
+                ungroupedRows.append(baseDeviceRow);
+            }
             continue;
         }
         if (!split) {
@@ -668,18 +849,22 @@ void LayoutEditor::clientChanged()
             for (const auto &led : device.value("leds").toArray()) {
                 m_leds[key].append(Layout::ledPoint(device, led.toObject(), whole));
             }
+            if (!m_membership.contains(key)) {
+                ungroupedRows.append(baseDeviceRow);
+            }
             continue;
         }
         QString foldKey;
         if (!zones.isEmpty()) {
             foldKey = deviceFoldKey(id);
             foldableKeys.insert(foldKey);
-            auto deviceRow = rows[deviceRowIndex].toMap();
+            auto deviceRow = deviceRows[deviceRowIndex].toMap();
             deviceRow.insert("foldKey", foldKey);
             deviceRow.insert("foldable", true);
             deviceRow.insert("childCount", int(zones.size()));
-            rows[deviceRowIndex] = deviceRow;
+            deviceRows[deviceRowIndex] = deviceRow;
         }
+        QVariantList ungroupedZones;
         for (const auto &value : zones) {
             const auto zone = value.toObject();
             const Target key{id, zone.value("id").toString()};
@@ -687,12 +872,19 @@ void LayoutEditor::clientChanged()
             const auto indices = zone.value("leds").toArray();
             // Without the device its LEDs are unknown, but a saved placement still shows.
             const bool empty = indices.isEmpty() && (detailed || !stored.contains(key.zone));
-            rows.append(QVariantMap{{"rowKey", targetRowKey(key)}, {"id", id}, {"zone", key.zone},
-                                    {"name", name},
-                                    {"customName", entry.value("customZoneNames").toMap().value(key.zone)},
-                                    {"connected", connected}, {"empty", empty},
-                                    {"foldKey", ""}, {"foldable", false}, {"childCount", 0},
-                                    {"parentFoldKey", foldKey}});
+            const QVariantMap zoneRow{
+                {"rowKey", targetRowKey(key)}, {"kind", QStringLiteral("zone")},
+                {"id", id}, {"zone", key.zone}, {"name", name},
+                {"customName", entry.value("customZoneNames").toMap().value(key.zone)},
+                {"deviceName", rawDeviceName}, {"connected", connected},
+                {"state", devState}, {"error", devError}, {"empty", empty},
+                {"foldKey", QString()}, {"foldable", false}, {"childCount", 0},
+                {"parentFoldKey", foldKey}};
+            deviceRows.append(zoneRow);
+            targetInfo.insert(key, zoneRow);
+            if (!m_membership.contains(key)) {
+                ungroupedZones.append(zoneRow);
+            }
             if (empty && !m_membership.contains(key)) {
                 continue;
             }
@@ -722,13 +914,90 @@ void LayoutEditor::clientChanged()
                 }
             }
         }
+        // Keep a split controller's ungrouped zones folded under its device row so the
+        // Not grouped section stays compact; when all zones are grouped, keep the controller
+        // row without an arrow so its brightness, rejoin and setup controls stay reachable.
+        auto controllerRow = baseDeviceRow;
+        if (!ungroupedZones.isEmpty()) {
+            controllerRow.insert("foldKey", foldKey);
+            controllerRow.insert("foldable", true);
+            controllerRow.insert("childCount", int(ungroupedZones.size()));
+        }
+        ungroupedRows.append(controllerRow);
+        for (const auto &zoneRow : std::as_const(ungroupedZones)) {
+            ungroupedRows.append(zoneRow);
+        }
     }
+
+    QVariantList groupRows;
+    auto groupIds = m_groups.keys();
+    std::sort(groupIds.begin(), groupIds.end(), [this](const QString &a, const QString &b) {
+        const int cmp = QString::compare(m_groups.value(a).name, m_groups.value(b).name,
+                                         Qt::CaseInsensitive);
+        return cmp != 0 ? cmp < 0 : a < b;
+    });
+    for (const auto &groupId : std::as_const(groupIds)) {
+        const auto &group = m_groups.value(groupId);
+        const auto foldKey = groupFoldKey(groupId);
+        if (!group.members.isEmpty()) {
+            foldableKeys.insert(foldKey);
+        }
+        // Keep member identities on folded headers so focus can follow a removed row.
+        QStringList memberKeys;
+        for (const auto &member : group.members) {
+            memberKeys.append(targetRowKey(member));
+        }
+        groupRows.append(QVariantMap{
+            {"memberKeys", memberKeys},
+            {"rowKey", foldKey}, {"kind", QStringLiteral("group")},
+            {"groupId", groupId}, {"id", QString()}, {"zone", QString()},
+            {"name", group.name}, {"connected", true},
+            {"foldKey", group.members.isEmpty() ? QString() : foldKey},
+            {"foldable", !group.members.isEmpty()},
+            {"childCount", int(group.members.size())},
+            {"parentFoldKey", QString()}});
+        for (const auto &member : group.members) {
+            auto info = targetInfo.value(member);
+            if (info.isEmpty()) {
+                info = QVariantMap{
+                    {"id", member.device}, {"zone", member.zone},
+                    {"name", member.zone.isEmpty() ? member.device : member.zone},
+                    {"deviceName", member.device}, {"connected", false},
+                    {"state", QString()}, {"error", QString()}, {"empty", false}};
+            }
+            groupRows.append(QVariantMap{
+                {"rowKey", targetRowKey(member)}, {"kind", QStringLiteral("member")},
+                {"groupId", groupId}, {"id", member.device}, {"zone", member.zone},
+                {"name", info.value("name")}, {"customName", info.value("customName")},
+                {"deviceName", info.value("deviceName")},
+                {"connected", info.value("connected", false)},
+                {"state", info.value("state")}, {"error", info.value("error")},
+                {"empty", info.value("empty", false)},
+                {"foldKey", QString()}, {"foldable", false}, {"childCount", 0},
+                {"parentFoldKey", foldKey}});
+        }
+    }
+    if (!ungroupedRows.isEmpty()) {
+        groupRows.append(QVariantMap{
+            {"rowKey", QStringLiteral("section:ungrouped")},
+            {"kind", QStringLiteral("section")},
+            {"id", QString()}, {"zone", QString()}, {"name", QString()},
+            {"foldKey", QString()}, {"foldable", false}, {"childCount", 0},
+            {"parentFoldKey", QString()}});
+        for (const auto &row : std::as_const(ungroupedRows)) {
+            groupRows.append(row);
+        }
+    }
+
+    // Keep foldable keys from both views so fold state survives view switches.
     m_foldableKeys = foldableKeys;
     if (!entries.isEmpty()) {
-        // Forget expanded state once a device rejoins so a later undo/profile/CLI split starts folded.
+        // Forget expanded state once a device rejoins or a group dissolves so a later
+        // undo/profile/CLI restore starts folded.
         m_expanded.intersect(m_foldableKeys);
     }
-    m_baseRows = rows;
+    m_deviceBaseRows = deviceRows;
+    m_groupBaseRows = groupRows;
     updateRows();
     updateHover(m_pointer);
     if (previousHover != hoverName()) {
@@ -743,7 +1012,7 @@ void LayoutEditor::clientChanged()
     if (previousMembership != m_membership) {
         for (const auto &t : m_selection) {
             // A change to another group must not undo the isolation of a member.
-            if (m_groups.value(m_membership.value(t)).members
+            if (m_membership.contains(t) && m_groups.value(m_membership.value(t)).members
                 != previousGroups.value(previousMembership.value(t)).members) {
                 for (const auto &member : members(t)) {
                     if (!remaining.contains(member)) {
@@ -756,10 +1025,12 @@ void LayoutEditor::clientChanged()
     if (remaining != m_selection || m_inactive.contains(m_selected)) {
         if (remaining.isEmpty() && entries.contains(selected())) {
             setSelected(selected());
-        } else {
-            setSelection(remaining, remaining.contains(m_selected) ? m_selected : remaining.value(0));
+            return;
         }
-        return;
+        // Renaming an all-empty group keeps its selection but still updates the inspector.
+        if (setSelection(remaining, remaining.contains(m_selected) ? m_selected : remaining.value(0))) {
+            return;
+        }
     }
     m_selectedPlaced = entries.contains(selected());
     emit changed();
@@ -992,7 +1263,7 @@ void LayoutEditor::edit(const QString &field, double value)
 
 void LayoutEditor::manipulate(const QString &operation, double x, double y, bool snap)
 {
-    if (!std::isfinite(x) || !std::isfinite(y)) {
+    if (!m_placements.contains(m_selected) || !std::isfinite(x) || !std::isfinite(y)) {
         return;
     }
     if (selectionCount() > 1 && m_client) {
@@ -1048,7 +1319,7 @@ void LayoutEditor::paint(QPainter *painter)
         painter->drawText(pill, Qt::AlignCenter, elided);
     };
     const auto selection = selectionBox();
-    if (selectionCount() > 1) {
+    if (selectionCount() > 1 && m_placements.contains(m_selected)) {
         const QRectF rect(pixel({selection.x, selection.y}),
                           pixel({selection.x + selection.width, selection.y + selection.height}));
         painter->setBrush(Qt::NoBrush);
