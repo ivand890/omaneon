@@ -668,6 +668,18 @@
     "other": "%n selected"
   },
   "%1 · %2 · %3": "%1 · %2 · %3",
-  "Unfold zones in device list": "Unfold zones in device list",
-  "Fold zones in device list": "Fold zones in device list"
+  "Unfold zones or groups in list": "Unfold zones or groups in list",
+  "Fold zones or groups in list": "Fold zones or groups in list",
+  "Switch between Devices and Groups list": "Switch between Devices and Groups list",
+  "Groups": "Groups",
+  "List view": "List view",
+  "Not grouped": "Not grouped",
+  "No groups yet": "No groups yet",
+  "Select items on the canvas with Shift+Click or by dragging, then press Ctrl+G or click Group.": "Select items on the canvas with Shift+Click or by dragging, then press Ctrl+G or click Group.",
+  "Show members for %1": "Show members for %1",
+  "Hide members for %1": "Hide members for %1",
+  "%n members": {
+    "one": "%n member",
+    "other": "%n members"
+  }
 }

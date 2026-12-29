@@ -29,6 +29,9 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
     Q_PROPERTY(QAbstractItemModel *rowModel READ rowModel CONSTANT)
+    Q_PROPERTY(QString listView READ listView WRITE setListView NOTIFY listViewChanged)
+    Q_PROPERTY(int deviceCount READ deviceCount NOTIFY changed)
+    Q_PROPERTY(int groupCount READ groupCount NOTIFY changed)
     Q_PROPERTY(QVariantMap placement READ placement NOTIFY changed)
     Q_PROPERTY(bool absent READ absent NOTIFY changed)
     Q_PROPERTY(QColor accent MEMBER m_accent NOTIFY changed)
@@ -69,10 +72,16 @@ public:
     Q_INVOKABLE void extend(bool skip);
     QVariantList rows() const { return m_rows; }
     QAbstractItemModel *rowModel() const;
+    QString listView() const { return m_listView; }
+    void setListView(const QString &view);
+    int deviceCount() const { return m_entries.size(); }
+    int groupCount() const { return m_groups.size(); }
     Q_INVOKABLE bool isFolded(const QString &key) const;
     Q_INVOKABLE void setFolded(const QString &key, bool folded);
     Q_INVOKABLE void toggleFolded(const QString &key);
     Q_INVOKABLE void select(const QString &id, const QString &zone);
+    Q_INVOKABLE void selectMember(const QString &id, const QString &zone);
+    Q_INVOKABLE void selectGroup(const QString &groupId);
     Q_INVOKABLE void toggleSplit();
     Q_INVOKABLE void resetSelection();
     void setSelected(const QString &id);
@@ -93,6 +102,7 @@ signals:
     void changed();
     void selectedChanged();
     void rowsChanged();
+    void listViewChanged();
     void revealRequested(const QString &rowKey);
     void viewChanged();
     void hoverChanged();
@@ -110,7 +120,9 @@ private:
     using Target = Layout::Target;
     class RowModel;
     static QString deviceFoldKey(const QString &id);
+    static QString groupFoldKey(const QString &id);
     static QString targetRowKey(const Target &target);
+    bool isWholeGroupSelected(const QString &groupId, const QList<Target> &selection) const;
     void unfoldForTarget(const Target &target);
     void selectTarget(const Target &target, bool toggle = false, bool single = false);
     void setSelection(QList<Target> targets, Target primary);
@@ -141,7 +153,9 @@ private:
     Layout::Groups m_groups;
     Layout::Order m_order;
     QMap<Target, QString> m_membership;
-    QVariantList m_baseRows;
+    QVariantList m_deviceBaseRows;
+    QVariantList m_groupBaseRows;
+    QString m_listView = QStringLiteral("devices");
     bool m_selectedPlaced = false;
     QColor m_accent = Qt::cyan;
     bool m_compact = false;

@@ -5796,6 +5796,28 @@ export function Shutdown() {}
         QCOMPARE(editor->selected(), QString("virtual:0"));
         QVERIFY(editor->selectedZone().isEmpty());
 
+        // A selection made while the list is hidden is revealed once its tab opens.
+        clickItem("compactTabDevices");
+        flick->setProperty("contentY", 0.0);
+        clickItem("compactTabEffects");
+        editor->select("virtual:5", "ch4");
+        QTest::qWait(200);
+        clickItem("compactTabDevices");
+        auto *hiddenZone = findItem(window->contentItem(), "lightsZone-virtual:5-ch4");
+        QVERIFY(hiddenZone);
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const auto scrollRect = scroll->mapRectToScene(scroll->boundingRect());
+            const auto zoneRect = hiddenZone->mapRectToScene(hiddenZone->boundingRect());
+            return zoneRect.top() >= scrollRect.top() - 1.0
+                && zoneRect.bottom() <= scrollRect.bottom() + 1.0;
+        })(), 2000);
+        // The reveal happens once: the user can then scroll away and refreshes leave the list alone.
+        QTest::qWait(200);
+        flick->setProperty("contentY", 0.0);
+        QTest::qWait(200);
+        QCOMPARE(flick->property("contentY").toReal(), 0.0);
+        clickItem("lightsDevice-virtual:0");
+
         // 9. Right-to-left layout: arrow and keyboard mirror cleanly.
         window->resize(1160, 800);
         QGuiApplication::setLayoutDirection(Qt::RightToLeft);
@@ -5818,6 +5840,578 @@ export function Shutdown() {}
         QTest::keyClick(window, Qt::Key_Right);
         QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
         QCOMPARE(fold0Content->property("text").toString(), QString("◂"));
+
+        for (const auto &warning : warnings) {
+            qDebug().noquote() << warning.toString();
+        }
+        QVERIFY(warnings.isEmpty());
+    }
+
+    void windowGroupsSidebarView()
+    {
+        QTemporaryDir runtime("/tmp/omg.XXXXXX");
+        QTemporaryDir plugins;
+        write(plugins.filePath("virtual.js"), R"JS(
+// Source: original virtual test plugin for Omaneon Groups sidebar view tests; no external protocol.
+export function Name() { return "Nollie 8 v2"; }
+export function Publisher() { return "Omaneon"; }
+export function Type() { return "virtual"; }
+export function Size() { return [2, 8]; }
+export function LedNames() {
+    const names = [];
+    for (let ch = 1; ch <= 8; ++ch) {
+        if (ch <= 4) {
+            names.push("Ch" + ch + " LED 1", "Ch" + ch + " LED 2");
+        }
+    }
+    return names;
+}
+export function LedPositions() {
+    const pos = [];
+    for (let ch = 0; ch < 4; ++ch) {
+        pos.push([0, ch], [1, ch]);
+    }
+    return pos;
+}
+export function Zones() {
+    const zones = [];
+    let index = 0;
+    for (let ch = 1; ch <= 8; ++ch) {
+        const leds = ch <= 4 ? [index++, index++] : [];
+        const positions = ch <= 4 ? [[0, 0], [1, 0]] : [];
+        zones.push({
+            id: "ch" + ch,
+            name: "Channel " + ch,
+            size: [ch <= 4 ? 2 : 1, 1],
+            leds,
+            positions
+        });
+    }
+    return zones;
+}
+let role = 0;
+export function Initialize() {
+    const reply = device.read(1, 0);
+    role = reply.length > 0 ? reply[0] : 0;
+    const names = [
+        "Nollie 8 v2",
+        "MSI MPG Z690 CARBON WIFI (Mystic Light)",
+        "ASUS Aura GPU (NVIDIA, ENE)",
+        "Aula F75",
+        "Logitech G502 HERO",
+        "Logitech G733"
+    ];
+    device.name = names[role] || "Nollie 8 v2";
+}
+export function Render() {}
+export function Shutdown() {}
+)JS");
+
+        VirtualEnumerator enumerator(6);
+        for (int i = 0; i < 6; ++i) {
+            QVERIFY(enumerator.queueReadReply(QString("virtual:%1").arg(i), QByteArray(1, char(i))));
+        }
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+        QTRY_COMPARE(call(socket, "devices.list")["result"].toArray().size(), 6);
+        QVERIFY(call(socket, "effect.set", {{"id", "rainbow"}}).contains("result"));
+
+        // Split virtual:0 and virtual:1; give distinct placements so canvas clicks hit reliably.
+        QVERIFY(call(socket, "layout.split", {{"id", "virtual:0"}}).contains("result"));
+        QVERIFY(call(socket, "layout.split", {{"id", "virtual:1"}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch1"},
+            {"placement", Layout::json({0.05, 0.08, 0.24, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch2"},
+            {"placement", Layout::json({0.05, 0.28, 0.24, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch3"},
+            {"placement", Layout::json({0.05, 0.48, 0.24, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:0"}, {"zone", "ch4"},
+            {"placement", Layout::json({0.05, 0.68, 0.24, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:2"},
+            {"placement", Layout::json({0.38, 0.08, 0.22, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:3"},
+            {"placement", Layout::json({0.68, 0.08, 0.24, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:4"},
+            {"placement", Layout::json({0.68, 0.28, 0.24, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:5"},
+            {"placement", Layout::json({0.68, 0.48, 0.24, 0.14, 0})}}).contains("result"));
+        QVERIFY(call(socket, "layout.restore", {{"devices", QJsonObject{
+            {"virtual:0", QJsonObject{{"customZoneNames", QJsonObject{{"ch1", "Top fan"}}}}}
+        }}}).contains("result"));
+
+        QVERIFY(QDir(runtime.path()).mkpath("theme"));
+        write(runtime.filePath("theme/colors.toml"),
+            "mode = \"dark\"\naccent = \"#7aa2f7\"\nselection = \"#292e42\"\nmuted = \"#414868\"\n"
+            "background = \"#1a1b26\"\nlighter_background = \"#24283b\"\nforeground = \"#c0caf5\"\n"
+            "dark_foreground = \"#565f89\"\nred = \"#f7768e\"\nyellow = \"#e0af68\"\n");
+        Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+        Translator translator(runtime.filePath("language"), runtime.path());
+        qApp->installTranslator(&translator);
+        const auto removeTranslator = qScopeGuard([&] { qApp->removeTranslator(&translator); });
+        const auto restoreLtr = qScopeGuard([] { QGuiApplication::setLayoutDirection(Qt::LeftToRight); });
+
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(50);
+
+        QQmlApplicationEngine engine;
+        connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+        QList<QQmlError> warnings;
+        connect(&engine, &QQmlEngine::warnings, this,
+                [&](const QList<QQmlError> &errors) { warnings.append(errors); });
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1160, 800);
+
+        auto *editor = window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(editor);
+        QTRY_COMPARE_WITH_TIMEOUT(client.devices().size(), 6, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!client.previewImage().isNull(), 10000);
+        QTRY_COMPARE(editor->rows().size(), 6);
+
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = findItem(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+        const auto clickItem = [&](const QString &name) {
+            auto *target = findItem(window->contentItem(), name);
+            QVERIFY2(target, qPrintable("Missing item: " + name));
+            QTRY_VERIFY2(target->isVisible(), qPrintable("Hidden item: " + name));
+            const auto pt = target->mapToScene(target->boundingRect().center()).toPoint();
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
+        };
+        const QString shotDir = qEnvironmentVariable("OMANEON_GROUPS_SHOT_DIR");
+        const auto grabShot = [&](const QString &name) {
+            if (shotDir.isEmpty()) {
+                return;
+            }
+            QVERIFY(QDir().mkpath(shotDir));
+            QTest::mouseMove(window, {1, 1});
+            QTest::qWait(140);
+            QVERIFY(window->grabWindow().save(QDir(shotDir).filePath(name)));
+        };
+
+        QSignalSpy resetSpy(editor->rowModel(), &QAbstractItemModel::modelReset);
+
+        // 1. Default view is Devices; switch to Groups by mouse -> shows empty-groups hint
+        // without changing selection, and lists every device under "Not grouped".
+        QCOMPARE(editor->listView(), QString("devices"));
+        editor->setSelected("virtual:2");
+        QCOMPARE(editor->selected(), QString("virtual:2"));
+        auto *viewDevices = findItem(window->contentItem(), "lightsViewDevices");
+        auto *viewGroups = findItem(window->contentItem(), "lightsViewGroups");
+        auto *emptyGroups = findItem(window->contentItem(), "lightsGroupsEmpty");
+        QVERIFY(viewDevices && viewGroups && emptyGroups);
+        QVERIFY(viewDevices->property("active").toBool());
+        QVERIFY(!viewGroups->property("active").toBool());
+        QVERIFY(!emptyGroups->isVisible());
+
+        auto *viewDevicesAcc = QAccessible::queryAccessibleInterface(viewDevices);
+        auto *viewGroupsAcc = QAccessible::queryAccessibleInterface(viewGroups);
+        QVERIFY(viewDevicesAcc && viewGroupsAcc);
+        QVERIFY(viewDevicesAcc->state().checked);
+        QVERIFY(!viewGroupsAcc->state().checked);
+
+        clickItem("lightsViewGroups");
+        QCOMPARE(editor->listView(), QString("groups"));
+        QCOMPARE(editor->selected(), QString("virtual:2"));
+        QVERIFY(!viewDevices->property("active").toBool());
+        QVERIFY(viewGroups->property("active").toBool());
+        QVERIFY(!viewDevicesAcc->state().checked);
+        QVERIFY(viewGroupsAcc->state().checked);
+        QVERIFY(emptyGroups->isVisible());
+        auto *emptyAcc = QAccessible::queryAccessibleInterface(emptyGroups);
+        QVERIFY(emptyAcc && emptyAcc->text(QAccessible::Name).contains("No groups yet"));
+        QVERIFY(findItem(window->contentItem(), "lightsSection-ungrouped"));
+        grabShot("groups-empty-1160x800.png");
+
+        // 2. Keyboard switching: G shortcut (disabled when help overlay open), Tab/Space/Arrows.
+        QTest::keyClick(window, Qt::Key_G);
+        QCOMPARE(editor->listView(), QString("devices"));
+        QCOMPARE(editor->selected(), QString("virtual:2"));
+        QTest::keyClick(window, Qt::Key_G);
+        QCOMPARE(editor->listView(), QString("groups"));
+
+        QTest::keyClick(window, Qt::Key_Question);
+        QTRY_VERIFY(window->property("helpVisible").toBool());
+        QTest::keyClick(window, Qt::Key_G);
+        QCOMPARE(editor->listView(), QString("groups"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
+
+        viewDevices->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(window, Qt::Key_Space);
+        QCOMPARE(editor->listView(), QString("devices"));
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(editor->listView(), QString("groups"));
+        QVERIFY(viewGroups->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Left);
+        QCOMPARE(editor->listView(), QString("devices"));
+        QVERIFY(viewDevices->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(editor->listView(), QString("groups"));
+
+        // 3. Create groups covering split zones (including an empty zone), a fully-grouped
+        // split controller, and whole devices (including one that gets unplugged).
+        const QString coolerId = QStringLiteral("00000000000000000000000000000001");
+        const QString deskId = QStringLiteral("00000000000000000000000000000002");
+        const QString boardId = QStringLiteral("00000000000000000000000000000003");
+        Layout::Groups initialGroups;
+        initialGroups.insert(coolerId, {"Cooler", {
+            {"virtual:0", "ch1"}, {"virtual:0", "ch2"}, {"virtual:0", "ch3"}, {"virtual:0", "ch5"}
+        }});
+        initialGroups.insert(deskId, {"Desk", {
+            {"virtual:3", {}}, {"virtual:4", {}}, {"virtual:5", {}}
+        }});
+        QList<Layout::Target> allBoardZones;
+        for (int ch = 1; ch <= 8; ++ch) {
+            allBoardZones.append({"virtual:1", QString("ch%1").arg(ch)});
+        }
+        initialGroups.insert(boardId, {"Board", allBoardZones});
+        QVERIFY(call(socket, "layout.restore", {
+            {"devices", QJsonObject{}},
+            {"groups", Layout::groupsToJson(initialGroups)}
+        }).contains("result"));
+        QTRY_COMPARE(editor->groupCount(), 3);
+        QVERIFY(!emptyGroups->isVisible());
+
+        // Unplug virtual:5 so Desk contains a disconnected member.
+        enumerator.removeEndpoint("virtual:5");
+        QTRY_COMPARE(client.devices().size(), 5);
+        QTRY_VERIFY(([&] {
+            for (const auto &rowVal : editor->rows()) {
+                const auto row = rowVal.toMap();
+                if (row["groupId"].toString() == deskId) {
+                    return true;
+                }
+            }
+            return false;
+        })());
+
+        // Verify groups start folded, sorted alphabetically (Board, Cooler, Desk),
+        // and split controllers behave as documented in "Not grouped".
+        editor->setSelected({});
+        auto *boardRow = findItem(window->contentItem(), "lightsGroup-" + boardId);
+        auto *coolerRow = findItem(window->contentItem(), "lightsGroup-" + coolerId);
+        auto *deskRow = findItem(window->contentItem(), "lightsGroup-" + deskId);
+        auto *dev0Row = findItem(window->contentItem(), "lightsDevice-virtual:0");
+        auto *dev1Row = findItem(window->contentItem(), "lightsDevice-virtual:1");
+        auto *fold0 = findItem(window->contentItem(), "lightsFold-virtual:0");
+        auto *count0 = findItem(window->contentItem(), "lightsFoldCount-virtual:0");
+        auto *fold1 = findItem(window->contentItem(), "lightsFold-virtual:1");
+        QVERIFY(boardRow && coolerRow && deskRow && dev0Row && dev1Row && fold0 && count0 && fold1);
+        QVERIFY(boardRow->mapToScene({0, 0}).y() < coolerRow->mapToScene({0, 0}).y());
+        QVERIFY(coolerRow->mapToScene({0, 0}).y() < deskRow->mapToScene({0, 0}).y());
+        QVERIFY(fold0->isVisible());
+        QCOMPARE(count0->property("text").toString(), QString("4 zones"));
+        // virtual:1 has all 8 zones in Board -> still in "Not grouped", no fold arrow.
+        QVERIFY(!fold1->isVisible());
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+        QVERIFY(!findItem(window->contentItem(), "lightsDevice-virtual:3"));
+        grabShot("groups-folded-1160x800.png");
+
+        // Verify every device or zone appears exactly once across unfolded Groups view.
+        for (const auto &key : {QString("group:") + boardId, QString("group:") + coolerId,
+                                QString("group:") + deskId, QString("device:virtual:0")}) {
+            editor->setFolded(key, false);
+        }
+        QSet<QString> seenTargets;
+        for (const auto &rowVal : editor->rows()) {
+            const auto row = rowVal.toMap();
+            const auto kind = row["kind"].toString();
+            if (kind == "group" || kind == "section") {
+                continue;
+            }
+            const QString id = row["id"].toString();
+            const QString zone = row["zone"].toString();
+            const QString key = id + "|" + zone;
+            QVERIFY2(!seenTargets.contains(key), qPrintable("Duplicate target in Groups view: " + key));
+            seenTargets.insert(key);
+        }
+        // Expected: 8 zones of virtual:0 + controller virtual:0 + 8 zones of virtual:1
+        // + controller virtual:1 + virtual:2 + virtual:3 + virtual:4 + virtual:5 = 22.
+        QCOMPARE(seenTargets.size(), 22);
+
+        // Verify zone member labels include controller name, empty zone is marked & disabled,
+        // and disconnected member is marked "Not connected".
+        auto *ch1Member = findItem(window->contentItem(), "lightsZone-virtual:0-ch1");
+        auto *ch2Member = findItem(window->contentItem(), "lightsZone-virtual:0-ch2");
+        auto *ch5Member = findItem(window->contentItem(), "lightsZone-virtual:0-ch5");
+        auto *dev5Member = findItem(window->contentItem(), "lightsDevice-virtual:5");
+        QVERIFY(ch1Member && ch2Member && ch5Member && dev5Member);
+        QCOMPARE(ch1Member->property("label").toString(), QString("Top fan · Nollie 8 v2"));
+        QCOMPARE(ch2Member->property("label").toString(), QString("Channel 2 · Nollie 8 v2"));
+        QVERIFY(!ch5Member->isEnabled());
+        auto *ch5Acc = QAccessible::queryAccessibleInterface(ch5Member);
+        QVERIFY(ch5Acc && ch5Acc->text(QAccessible::Name).contains("(empty)"));
+        auto *dev5Acc = QAccessible::queryAccessibleInterface(dev5Member);
+        QVERIFY(dev5Acc && dev5Acc->text(QAccessible::Name).contains("Not connected"));
+
+        // Capture unfolded Cooler & Desk in LTR (with Board folded so both fit cleanly).
+        editor->setFolded("group:" + boardId, true);
+        editor->setFolded("device:virtual:0", true);
+        grabShot("groups-unfolded-1160x800.png");
+
+        // 4. Fold state survives view switches (both directions).
+        editor->setFolded("group:" + deskId, true);
+        editor->setFolded("device:virtual:0", false);
+        // Now Cooler and device:virtual:0 are unfolded; Board and Desk are folded.
+        editor->setListView("devices");
+        QVERIFY(!editor->isFolded("device:virtual:0"));
+        QVERIFY(editor->isFolded("device:virtual:1"));
+        // Trigger clientChanged() while in Devices view.
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:2"},
+            {"placement", Layout::json({0.42, 0.15, 0.2, 0.15, 0})}}).contains("result"));
+        QTest::qWait(120);
+        editor->setListView("groups");
+        QVERIFY(!editor->isFolded("group:" + coolerId));
+        QVERIFY(editor->isFolded("group:" + boardId));
+        QVERIFY(!editor->isFolded("device:virtual:0"));
+        editor->setFolded("device:virtual:0", true);
+        editor->setFolded("group:" + coolerId, true);
+        QTest::qWait(60);
+
+        // 5. Clicking a group row selects the whole group without unfolding it;
+        // inspector can rename and move it.
+        coolerRow = findItem(window->contentItem(), "lightsGroup-" + coolerId);
+        auto *coolerFoldBtn = findItem(window->contentItem(), "lightsFoldGroup-" + coolerId);
+        QVERIFY(coolerRow && coolerFoldBtn);
+        auto *coolerFoldAcc = QAccessible::queryAccessibleInterface(coolerFoldBtn);
+        QVERIFY(coolerFoldAcc);
+        QCOMPARE(coolerFoldAcc->text(QAccessible::Name), QString("Show members for Cooler"));
+
+        clickItem("lightsGroup-" + coolerId);
+        QCOMPARE(editor->selectionCount(), 4);
+        QCOMPARE(editor->groupName(), QString("Cooler"));
+        QVERIFY(editor->isFolded("group:" + coolerId));
+        QVERIFY(coolerRow->property("selected").toBool());
+        auto *groupField = findItem(window->contentItem(), "groupName");
+        QVERIFY(groupField && groupField->isVisible());
+        QCOMPARE(groupField->property("text").toString(), QString("Cooler"));
+        grabShot("groups-whole-selected-1160x800.png");
+
+        // Pressing G while typing in groupName must NOT switch listView.
+        groupField->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_G);
+        QCOMPARE(editor->listView(), QString("groups"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        editor->forceActiveFocus();
+
+        // 6. Clicking a member row selects only that member; folding shows "1 selected" badge.
+        clickItem("lightsFoldGroup-" + coolerId);
+        QVERIFY(!editor->isFolded("group:" + coolerId));
+        QCOMPARE(coolerFoldAcc->text(QAccessible::Name), QString("Hide members for Cooler"));
+        QTest::qWait(60);
+        clickItem("lightsZone-virtual:0-ch2");
+        QCOMPARE(editor->selectionCount(), 1);
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QCOMPARE(editor->selectedZone(), QString("ch2"));
+        QVERIFY(!coolerRow->property("selected").toBool());
+        clickItem("lightsFoldGroup-" + coolerId);
+        QVERIFY(editor->isFolded("group:" + coolerId));
+        QCOMPARE(editor->selectionCount(), 1);
+        auto *coolerBadge = findItem(window->contentItem(), "lightsFoldSelectedGroup-" + coolerId);
+        QVERIFY(coolerBadge && coolerBadge->isVisible());
+        auto *coolerAcc = QAccessible::queryAccessibleInterface(coolerRow);
+        QVERIFY(coolerAcc);
+        QVERIFY(coolerAcc->text(QAccessible::Name).contains("4 members"));
+        QVERIFY(coolerAcc->text(QAccessible::Name).contains("1 selected"));
+        grabShot("groups-member-selected-1160x800.png");
+
+        // 7. Selecting a group on the canvas highlights its group row and scrolls to it
+        // without unfolding; pressing I isolates one member, unfolding and revealing it.
+        editor->setSelected({});
+        editor->setFolded("group:" + deskId, false);
+        editor->setFolded("device:virtual:0", false);
+        auto *scroll = findItem(window->contentItem(), "lightsDevicesScroll");
+        QVERIFY(scroll);
+        auto *flick = scroll->property("contentItem").value<QQuickItem *>();
+        QVERIFY(flick);
+        QTRY_VERIFY(flick->property("contentHeight").toReal() > flick->property("height").toReal() + 60.0);
+        flick->setProperty("contentY", flick->property("contentHeight").toReal() - flick->property("height").toReal());
+        QVERIFY(flick->property("contentY").toReal() > 50.0);
+
+        const auto canvasCh2 = editor->mapToScene(QPointF(editor->width() * 0.17, editor->height() * 0.35)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, canvasCh2);
+        QCOMPARE(editor->groupName(), QString("Cooler"));
+        QVERIFY(editor->isFolded("group:" + coolerId));
+        QVERIFY(coolerRow->property("selected").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            const auto scrollRect = scroll->mapRectToScene(scroll->boundingRect());
+            const auto rowRect = coolerRow->mapRectToScene(coolerRow->boundingRect());
+            return rowRect.top() >= scrollRect.top() - 1.0
+                && rowRect.bottom() <= scrollRect.bottom() + 1.0;
+        })(), 2000);
+
+        // Press I on canvas -> isolates primary member, unfolding Cooler and revealing it.
+        editor->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_I);
+        QCOMPARE(editor->selectionCount(), 1);
+        QVERIFY(!editor->isFolded("group:" + coolerId));
+        QVERIFY(findItem(window->contentItem(), "lightsZone-virtual:0-ch2"));
+        editor->setFolded("group:" + coolerId, true);
+
+        // 8. Group changes (rename reorder, ungroup, undo, profile apply) preserve
+        // scroll position, keyboard focus, and delegate identity (zero model resets!).
+        QVERIFY(resetSpy.isEmpty());
+        editor->setSelected({});
+        editor->setFolded("group:" + deskId, true);
+        editor->setFolded("group:" + boardId, false);
+        editor->setFolded("device:virtual:0", false);
+        QTRY_VERIFY(flick->property("contentHeight").toReal() > flick->property("height").toReal() + 120.0);
+        auto *dev2Row = findItem(window->contentItem(), "lightsDevice-virtual:2");
+        QVERIFY(dev2Row);
+        QPointer<QQuickItem> dev2Ptr = dev2Row;
+        dev2Row->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(dev2Ptr->hasActiveFocus());
+        const qreal targetScrollY = 48.0;
+        flick->setProperty("contentY", targetScrollY);
+        QTest::qWait(60);
+        const qreal savedScrollY = flick->property("contentY").toReal();
+        QVERIFY(savedScrollY > 10.0);
+
+        // Save profile with current 3 groups.
+        client.profile("save", "GroupsState");
+        QTRY_VERIFY(!client.profileBusy());
+
+        // Rename Desk -> "AAA Desk" so it reorders above Board and Cooler.
+        auto reordered = client.groups();
+        reordered[deskId].name = QStringLiteral("AAA Desk");
+        client.setGroups(reordered);
+        QTRY_VERIFY(([&] {
+            auto *d = findItem(window->contentItem(), "lightsGroup-" + deskId);
+            auto *b = findItem(window->contentItem(), "lightsGroup-" + boardId);
+            return d && b && d->mapToScene({0, 0}).y() < b->mapToScene({0, 0}).y();
+        })());
+        QVERIFY(resetSpy.isEmpty());
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:2"), dev2Ptr.data());
+        QVERIFY(dev2Ptr->hasActiveFocus());
+        QCOMPARE(flick->property("contentY").toReal(), savedScrollY);
+
+        // Undo rename -> reorders Desk back below Cooler without losing focus/scroll.
+        client.undoLayout();
+        QTRY_VERIFY(([&] {
+            auto *d = findItem(window->contentItem(), "lightsGroup-" + deskId);
+            auto *c = findItem(window->contentItem(), "lightsGroup-" + coolerId);
+            return d && c && d->mapToScene({0, 0}).y() > c->mapToScene({0, 0}).y();
+        })());
+        QVERIFY(resetSpy.isEmpty());
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:2"), dev2Ptr.data());
+        QVERIFY(dev2Ptr->hasActiveFocus());
+        QCOMPARE(flick->property("contentY").toReal(), savedScrollY);
+
+        // Apply saved profile after removing Desk -> restores Desk without losing focus/scroll.
+        auto withoutDesk = client.groups();
+        withoutDesk.remove(deskId);
+        client.setGroups(withoutDesk);
+        QTRY_COMPARE(editor->groupCount(), 2);
+        QVERIFY(resetSpy.isEmpty());
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:2"), dev2Ptr.data());
+        QVERIFY(dev2Ptr->hasActiveFocus());
+        QCOMPARE(flick->property("contentY").toReal(), savedScrollY);
+
+        client.profile("apply", "GroupsState");
+        QTRY_VERIFY(!client.profileBusy() && editor->groupCount() == 3);
+        QVERIFY(resetSpy.isEmpty());
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:2"), dev2Ptr.data());
+        QVERIFY(dev2Ptr->hasActiveFocus());
+        QCOMPARE(flick->property("contentY").toReal(), savedScrollY);
+
+        // Focus an unfolded member inside Desk, ungroup Desk -> member moves to "Not grouped"
+        // keeping its delegate and keyboard focus!
+        editor->setFolded("group:" + deskId, false);
+        auto *dev3Row = findItem(window->contentItem(), "lightsDevice-virtual:3");
+        QVERIFY(dev3Row);
+        QPointer<QQuickItem> dev3Ptr = dev3Row;
+        dev3Row->forceActiveFocus(Qt::TabFocusReason);
+        QVERIFY(dev3Ptr->hasActiveFocus());
+        auto dissolvedDesk = client.groups();
+        dissolvedDesk.remove(deskId);
+        client.setGroups(dissolvedDesk);
+        QTRY_COMPARE(editor->groupCount(), 2);
+        QVERIFY(resetSpy.isEmpty());
+        QCOMPARE(findItem(window->contentItem(), "lightsDevice-virtual:3"), dev3Ptr.data());
+        QVERIFY(dev3Ptr->hasActiveFocus());
+
+        // Restore all 3 groups for compact & RTL checks.
+        client.undoLayout();
+        QTRY_COMPARE(editor->groupCount(), 3);
+        editor->setFolded("group:" + boardId, true);
+        editor->setFolded("device:virtual:0", true);
+        editor->setFolded("group:" + coolerId, true);
+        QTest::qWait(60);
+
+        // 9. Compact layout (640 x 460): switch visible, arrow stays on devices tab,
+        // clicking group row switches to inspector and selects whole group.
+        window->resize(640, 460);
+        QTest::qWait(120);
+        clickItem("compactTabDevices");
+        QTest::qWait(100);
+        QCOMPARE(window->property("compactTab").toString(), QString("devices"));
+        QVERIFY(viewDevices->isVisible() && viewGroups->isVisible());
+        grabShot("groups-compact-640x460.png");
+
+        clickItem("lightsFoldGroup-" + coolerId);
+        QCOMPARE(window->property("compactTab").toString(), QString("devices"));
+        QVERIFY(!editor->isFolded("group:" + coolerId));
+        clickItem("lightsFoldGroup-" + coolerId);
+        QCOMPARE(window->property("compactTab").toString(), QString("devices"));
+        QVERIFY(editor->isFolded("group:" + coolerId));
+
+        clickItem("lightsGroup-" + coolerId);
+        QCOMPARE(window->property("compactTab").toString(), QString("inspector"));
+        QCOMPARE(editor->selectionCount(), 4);
+        QCOMPARE(editor->groupName(), QString("Cooler"));
+
+        // 10. Right-to-left layout: view switch, fold arrow, indentation and keyboard mirror cleanly.
+        window->resize(1160, 800);
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        QTest::qWait(120);
+        auto *rtlCooler = findItem(window->contentItem(), "lightsGroup-" + coolerId);
+        auto *rtlCoolerFold = findItem(window->contentItem(), "lightsFoldGroup-" + coolerId);
+        QVERIFY(rtlCooler && rtlCoolerFold && rtlCoolerFold->isVisible());
+        auto *rtlFoldContent = rtlCoolerFold->property("contentItem").value<QQuickItem *>();
+        QVERIFY(rtlFoldContent);
+        QCOMPARE(rtlFoldContent->property("text").toString(), QString("◂"));
+        const auto rtlCoolerRect = rtlCooler->mapRectToScene(rtlCooler->boundingRect());
+        const auto rtlFoldRect = rtlCoolerFold->mapRectToScene(rtlCoolerFold->boundingRect());
+        QVERIFY(rtlFoldRect.center().x() > rtlCoolerRect.center().x());
+
+        rtlCooler->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(window, Qt::Key_Left);
+        auto *rtlMember = findItem(window->contentItem(), "lightsZone-virtual:0-ch1");
+        QVERIFY(rtlMember && rtlMember->isVisible());
+        QCOMPARE(rtlFoldContent->property("text").toString(), QString("▾"));
+        QTest::qWait(60);
+        QVERIFY(rtlMember->mapRectToScene(rtlMember->boundingRect()).right() < rtlCoolerRect.right() - 8.0);
+        grabShot("groups-rtl-1160x800.png");
+        QTest::keyClick(window, Qt::Key_Right);
+        QVERIFY(!findItem(window->contentItem(), "lightsZone-virtual:0-ch1"));
+
+        // In RTL, view switch mirrors arrows too (Right -> Devices, Left -> Groups).
+        viewGroups->forceActiveFocus(Qt::TabFocusReason);
+        QTest::keyClick(window, Qt::Key_Right);
+        QCOMPARE(editor->listView(), QString("devices"));
+        QTest::keyClick(window, Qt::Key_Left);
+        QCOMPARE(editor->listView(), QString("groups"));
 
         for (const auto &warning : warnings) {
             qDebug().noquote() << warning.toString();
