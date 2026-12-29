@@ -5,6 +5,7 @@
 #include "devicemanager.h"
 #include "effectrenderer.h"
 #include "layout.h"
+#include "shape.h"
 #include "settings.h"
 #include "profiles.h"
 #include "outputcorrection.h"
@@ -51,6 +52,7 @@ private:
     friend class ProductTests;
     friend class AudioTests;
     friend class ScreenTests;
+    friend class ShapeTests;
     struct Result {
         QJsonValue value = QJsonObject{};
         QString code;
@@ -95,6 +97,17 @@ private:
     QJsonObject currentState(const QString &active) const;
     QJsonObject currentLayout() const;
     QJsonObject layoutState(const QJsonObject &names, const QJsonObject &zoneNames) const;
+    static QJsonObject buildLayoutState(const Layout &layout, const QJsonObject &names,
+                                        const QJsonObject &zoneNames,
+                                        const QJsonObject &customZoneNames,
+                                        const QMap<QString, Shape> &deviceShapes,
+                                        const QMap<QString, QMap<QString, Shape>> &zoneShapes);
+    static QJsonObject zoneShapesJson(const QMap<QString, Shape> &shapes);
+    bool commitLayout(Layout candidateLayout, const QJsonObject &names,
+                      const QJsonObject &zoneNames, const QJsonObject &customZoneNames,
+                      const QMap<QString, Shape> &deviceShapes,
+                      const QMap<QString, QMap<QString, Shape>> &zoneShapes);
+    QJsonObject deviceLayoutJson(const QString &id, const QJsonArray &devices) const;
     QJsonObject profileStatus() const;
     QJsonObject snapshot(const QString &name) const;
     Result profileCommand(const QString &action, const QJsonObject &params);
@@ -157,5 +170,7 @@ private:
     int m_renderSamples = 0;
     Layout m_layout;
     QJsonObject m_customZoneNames;
+    QMap<QString, Shape> m_deviceShapes;
+    QMap<QString, QMap<QString, Shape>> m_zoneShapes;
     FrameSource m_frameSource;
 };

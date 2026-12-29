@@ -84,6 +84,7 @@ service with `systemctl --user restart omaneon`.
 | `omaneon theme [--json]` | Read the active Omarchy palette |
 | `omaneon layout [id] [field=value ...] [--json]` | Read layout or set x, y, width, height, rotation |
 | `omaneon layout <id> --zone <zone-id> --name "Top fans" [--json]` | Name a zone or pass `--name ""` to restore the plugin name |
+| `omaneon layout shape [id] [--zone <zone-id>] [line \| ring \| frame \| matrix \| --clear] [--columns <n>] [--zigzag] [--reverse] [--json]` | Show, set or clear the LED shape of a zone or of a device without zones |
 | `omaneon layout reset [id] [--json]` | Reset one placement or all remembered placements |
 | `omaneon profile [list] [--json]` | List profiles and mark the active one and unsaved changes |
 | `omaneon profile save <name> [--replace] [--json]` | Save the current setup and make it active |
@@ -106,6 +107,14 @@ From the CLI, split with `omaneon layout split <id>`, list zones with
 rejoin with `omaneon layout rejoin <id>`.
 Use `omaneon layout <id> --zone ch3 --name "Top fans"` to label a channel,
 even if it has no LEDs. Its ID stays `ch3`. Pass `--name ""` to clear the label.
+To match a fan, strip frame or LED matrix, set its shape with
+`omaneon layout shape <id> --zone ch1 ring [--reverse]`,
+`omaneon layout shape <id> --zone ch2 frame [--reverse]`, or
+`omaneon layout shape <id> --zone ch3 matrix --columns 4 [--zigzag] [--reverse]`,
+and clear it back to the default line with `line` or `--clear` (omit `--zone`
+for a device without zones). Choosing `ring` also adjusts the placement around
+its center so it is round on the 320 × 200 canvas. Shapes describe hardware and
+stay separate from lighting profiles.
 Daemon commands normally exit 0 on success, 3 when unavailable, 1 on request
 failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 
