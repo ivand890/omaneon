@@ -11,6 +11,7 @@
 #include "theme.h"
 #include "translator.h"
 #include "virtualenumerator.h"
+#include <QAccessible>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -1394,28 +1395,45 @@ private slots:
     {
         QFile readme(QFINDTESTDATA("../README.md"));
         QVERIFY(readme.open(QIODevice::ReadOnly));
-        const auto text = readme.readAll();
-        QFile qml(QFINDTESTDATA("../src/Main.qml"));
+        const auto text = QString::fromUtf8(readme.readAll());
+        QFile qml(QFINDTESTDATA("../src/ShortcutsOverlay.qml"));
         QVERIFY(qml.open(QIODevice::ReadOnly));
-        const auto source = qml.readAll();
-        const auto first = source.indexOf("\"Canvas: Tab");
-        QVERIFY(first >= 0);
-        const auto last = source.indexOf("lineHeight:", first);
-        QVERIFY(last > first);
-        const auto overlay = QString::fromUtf8(source.mid(first, last - first));
-        const QRegularExpression strings(QStringLiteral("\"([^\"]*)\""));
-        auto matches = strings.globalMatch(overlay);
-        QString help;
+        const auto source = QString::fromUtf8(qml.readAll());
+        QFile catalogFile(QFINDTESTDATA("../src/i18n/en.json"));
+        QVERIFY(catalogFile.open(QIODevice::ReadOnly));
+        const auto catalog = QJsonDocument::fromJson(catalogFile.readAll()).object();
+
+        const QRegularExpression entryRe(QStringLiteral(
+            "\\{section:\\s*qsTr\\(\"([^\"]+)\"\\),\\s*keys:\\s*qsTr\\(\"([^\"]+)\"\\),\\s*action:\\s*qsTr\\(\"([^\"]+)\"\\)\\}"));
+        auto matches = entryRe.globalMatch(source);
+        QSet<QString> overlayRows;
+        QSet<QString> sections;
         while (matches.hasNext()) {
-            help += matches.next().captured(1);
+            const auto m = matches.next();
+            const QString section = m.captured(1);
+            const QString keys = m.captured(2);
+            const QString action = m.captured(3);
+            sections.insert(section);
+            const QString row = QStringLiteral("| %1 | %2 | %3 |").arg(section, keys, action);
+            QVERIFY2(text.contains(row), qPrintable("Missing from README: " + row));
+            overlayRows.insert(row);
+            QVERIFY2(catalog.contains(section), qPrintable("Missing section in en.json: " + section));
+            QVERIFY2(catalog.contains(keys), qPrintable("Missing keys in en.json: " + keys));
+            QVERIFY2(catalog.contains(action), qPrintable("Missing action in en.json: " + action));
         }
-        help.replace(QStringLiteral("\\n"), QStringLiteral("\n"));
-        help.remove(QStringLiteral("Canvas: "));
-        const auto actions = help.split(QRegularExpression(QStringLiteral("[;\n]")), Qt::SkipEmptyParts);
-        QVERIFY(!actions.isEmpty());
-        for (const auto &action : actions) {
-            const auto key = action.section(QStringLiteral(" — "), 0, 0).trimmed().toUtf8();
-            QVERIFY2(text.contains(QByteArray("| ") + key + " |"), key.constData());
+        QVERIFY(overlayRows.size() >= 40);
+        for (const auto &required : {QString("Selection"), QString("View"), QString("Arrange"),
+                                     QString("Effects"), QString("General")}) {
+            QVERIFY2(sections.contains(required), qPrintable("Missing section: " + required));
+        }
+        const auto headerPos = text.indexOf(QStringLiteral("| Section | Shortcut | Action |"));
+        QVERIFY(headerPos >= 0);
+        const auto tableEnd = text.indexOf(QStringLiteral("\n\n"), headerPos);
+        QVERIFY(tableEnd > headerPos);
+        const auto lines = text.mid(headerPos, tableEnd - headerPos).split('\n', Qt::SkipEmptyParts);
+        QVERIFY(lines.size() > 2);
+        for (int i = 2; i < lines.size(); ++i) {
+            QVERIFY2(overlayRows.contains(lines[i]), qPrintable("README row missing from overlay: " + lines[i]));
         }
     }
 
@@ -2719,8 +2737,14 @@ private:
             window->resize(640, 460);
             window->setProperty("helpVisible", true);
             QTest::qWait(100);
-            auto *help = item("shortcutHelpLabel");
-            QVERIFY(help->property("contentHeight").toReal() <= help->height());
+            auto *help = item("shortcutHelp");
+            auto *search = item("shortcutSearch");
+            auto *list = item("shortcutList");
+            QVERIFY(help && help->isVisible());
+            QVERIFY(window->contentItem()->boundingRect().contains(help->mapRectToScene(help->boundingRect())));
+            QVERIFY(search && search->hasActiveFocus());
+            QVERIFY(list && list->isVisible() && list->property("count").toInt() > 0);
+            QVERIFY(list->height() > 0 && list->property("contentHeight").toReal() > list->height());
             QCOMPARE(warnings.size(), 0);
             return;
         }
@@ -3980,17 +4004,20 @@ export function Shutdown() {}
 
         auto *toggle = findItem(window->contentItem(), "themeToggle");
         auto *help = findItem(window->contentItem(), "shortcutHelp");
-        auto *helpLabel = findItem(window->contentItem(), "shortcutHelpLabel");
+        auto *helpTitle = findItem(window->contentItem(), "shortcutHelpTitle");
+        auto *helpSearch = findItem(window->contentItem(), "shortcutSearch");
         QVERIFY(toggle);
         QVERIFY(help);
-        QVERIFY(helpLabel);
+        QVERIFY(helpTitle);
+        QVERIFY(helpSearch);
 
         // Dark palette checks on the open window.
         QVERIFY(!theme.light());
         QCOMPARE(window->property("color").value<QColor>(), QColor("#1a1b26"));
         QCOMPARE(window->grabWindow().pixelColor(10, 10), QColor("#1a1b26"));
         QCOMPARE(help->property("color").value<QColor>(), QColor("#24283b"));
-        QCOMPARE(helpLabel->property("color").value<QColor>(), QColor("#a9b1d6"));
+        QCOMPARE(helpTitle->property("color").value<QColor>(), QColor("#a9b1d6"));
+        QCOMPARE(helpSearch->property("color").value<QColor>(), QColor("#a9b1d6"));
         QVERIFY(toggle->property("checked").toBool());
         auto *toggleBg = toggle->property("background").value<QQuickItem *>();
         auto *toggleText = toggle->property("contentItem").value<QQuickItem *>();
@@ -4007,8 +4034,9 @@ export function Shutdown() {}
         QTest::qWait(150);
         QCOMPARE(window->grabWindow().pixelColor(10, 10), QColor("#eff1f5"));
         QCOMPARE(help->property("color").value<QColor>(), QColor("#e3e4e8"));
-        QCOMPARE(helpLabel->property("color").value<QColor>(), QColor("#4c4f69"));
-        QVERIFY(wcagContrast(helpLabel->property("color").value<QColor>(),
+        QCOMPARE(helpTitle->property("color").value<QColor>(), QColor("#4c4f69"));
+        QCOMPARE(helpSearch->property("color").value<QColor>(), QColor("#4c4f69"));
+        QVERIFY(wcagContrast(helpTitle->property("color").value<QColor>(),
                              help->property("color").value<QColor>()) >= 4.5);
         QCOMPARE(toggleBg->property("color").value<QColor>(), QColor("#1e66f5"));
         QCOMPARE(toggleText->property("color").value<QColor>(), QColor("white"));
@@ -5111,6 +5139,282 @@ export function Shutdown() {}
         QVERIFY(warnings.isEmpty());
     }
 
+private slots:
+    void shortcutsOverlay()
+    {
+        const auto previousDirection = QGuiApplication::layoutDirection();
+        const auto restoreDirection = qScopeGuard([&] {
+            QGuiApplication::setLayoutDirection(previousDirection);
+        });
+
+        QTemporaryDir runtime("/tmp/omsh.XXXXXX");
+        QTemporaryDir plugins;
+        QVERIFY(QFile::copy(QFINDTESTDATA("../plugins/virtual.js"), plugins.filePath("virtual.js")));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {plugins.path()});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+
+        Theme theme(runtime.path(), nullptr, "/nonexistent/hyprctl");
+        QVERIFY(QFile::copy(QFINDTESTDATA("../src/i18n/en.json"), runtime.filePath("en.json")));
+        Translator translator(runtime.filePath("language"), runtime.path());
+        DaemonClient client(runtime.filePath("daemon.sock"));
+        client.startMonitoring(100);
+
+        QQmlApplicationEngine engine;
+        bool quitTriggered = false;
+        connect(&engine, &QQmlEngine::quit, this, [&] { quitTriggered = true; });
+        QList<QQmlError> warnings;
+        connect(&engine, &QQmlEngine::warnings, this,
+                [&](const QList<QQmlError> &errors) { warnings.append(errors); });
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("daemonClient", &client);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1100, 720);
+        QTRY_COMPARE(client.devices().size(), 1);
+        QTRY_COMPARE(client.effects().size(), 7);
+        QTRY_VERIFY(!client.preview().isEmpty());
+
+        std::function<QQuickItem *(QQuickItem *, const QString &)> findItem =
+            [&](QQuickItem *item, const QString &name) -> QQuickItem * {
+            if (item->objectName() == name) {
+                return item;
+            }
+            for (auto *child : item->childItems()) {
+                if (auto *found = findItem(child, name)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        };
+
+        auto *editor = findItem(window->contentItem(), "layoutEditor");
+        auto *button = findItem(window->contentItem(), "shortcutsButton");
+        auto *help = findItem(window->contentItem(), "shortcutHelp");
+        auto *search = findItem(window->contentItem(), "shortcutSearch");
+        auto *list = findItem(window->contentItem(), "shortcutList");
+        auto *noResults = findItem(window->contentItem(), "shortcutNoResults");
+        auto *scroll = findItem(window->contentItem(), "shortcutHelpScroll");
+        QVERIFY(editor && button && help && search && list && noResults && scroll);
+
+        const QString shotDir = qEnvironmentVariable("OMANEON_SHORTCUTS_SHOT_DIR");
+        const auto grabShot = [&](const QString &name) {
+            if (shotDir.isEmpty()) {
+                return;
+            }
+            QVERIFY(QDir().mkpath(shotDir));
+            QTest::qWait(120);
+            QVERIFY(window->grabWindow().save(QDir(shotDir).filePath(name)));
+        };
+
+        // Open with Shift+? from the canvas; search field receives focus immediately.
+        editor->forceActiveFocus();
+        QVERIFY(editor->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Question, Qt::ShiftModifier);
+        QTRY_VERIFY(window->property("helpVisible").toBool());
+        QVERIFY(help->isVisible());
+        QVERIFY(search->hasActiveFocus());
+        QVERIFY(list->isVisible());
+        QVERIFY(!noResults->isVisible());
+        const int totalCount = list->property("count").toInt();
+        QVERIFY2(totalCount >= 40, qPrintable(QString("Expected >= 40 rows, got %1").arg(totalCount)));
+        QCOMPARE(list->property("currentIndex").toInt(), 0);
+        grabShot("shortcuts-1100x720.png");
+
+        // Verify two aligned columns, accessible names, and no horizontal cutoff in LTR.
+        auto *row0 = findItem(list, "shortcutRow-0");
+        auto *keys0 = findItem(list, "shortcutKeys-0");
+        auto *action0 = findItem(list, "shortcutAction-0");
+        auto *keys1 = findItem(list, "shortcutKeys-1");
+        auto *action1 = findItem(list, "shortcutAction-1");
+        QVERIFY(row0 && keys0 && action0 && keys1 && action1);
+        const auto row0Rect = row0->mapRectToScene(row0->boundingRect());
+        const auto keys0Rect = keys0->mapRectToScene(keys0->boundingRect());
+        const auto action0Rect = action0->mapRectToScene(action0->boundingRect());
+        const auto keys1Rect = keys1->mapRectToScene(keys1->boundingRect());
+        const auto action1Rect = action1->mapRectToScene(action1->boundingRect());
+        QVERIFY(keys0Rect.right() < action0Rect.left());
+        QCOMPARE(keys0Rect.left(), keys1Rect.left());
+        QCOMPARE(action0Rect.left(), action1Rect.left());
+        QVERIFY(row0Rect.contains(keys0Rect.adjusted(0, 0, -0.5, -0.5)));
+        QVERIFY(row0Rect.contains(action0Rect.adjusted(0, 0, -0.5, -0.5)));
+        QVERIFY(keys0->property("contentWidth").toReal() <= keys0->width() + 0.5);
+        QVERIFY(action0->property("contentWidth").toReal() <= action0->width() + 0.5);
+        auto *acc0 = QAccessible::queryAccessibleInterface(row0);
+        QVERIFY(acc0);
+        QVERIFY(acc0->text(QAccessible::Name).contains("Tab"));
+        QVERIFY(acc0->text(QAccessible::Name).contains("Cycle"));
+
+        // Up and Down move the highlighted row and scroll the list to keep it in view.
+        const qreal startY = list->property("contentY").toReal();
+        for (int i = 0; i < 20; ++i) {
+            QTest::keyClick(window, Qt::Key_Down);
+        }
+        QCOMPARE(list->property("currentIndex").toInt(), 20);
+        QVERIFY(list->property("contentY").toReal() > startY);
+        auto *currentItem = list->property("currentItem").value<QQuickItem *>();
+        QVERIFY(currentItem);
+        const auto listScene = list->mapRectToScene(list->boundingRect());
+        const auto curScene = currentItem->mapRectToScene(currentItem->boundingRect());
+        QVERIFY(curScene.top() >= listScene.top() - 1.0 && curScene.bottom() <= listScene.bottom() + 1.0);
+        for (int i = 0; i < 20; ++i) {
+            QTest::keyClick(window, Qt::Key_Up);
+        }
+        QCOMPARE(list->property("currentIndex").toInt(), 0);
+        QCOMPARE(list->property("contentY").toReal(), 0.0);
+
+        // Filter by action (case-insensitive).
+        const auto typeText = [&](const QString &text) {
+            for (const QChar ch : text) {
+                QTest::keyClick(window, ch.toLatin1());
+            }
+        };
+        typeText("ROTATE");
+        QCOMPARE(search->property("text").toString(), QString("ROTATE"));
+        const int rotateCount = list->property("count").toInt();
+        QVERIFY(rotateCount >= 4 && rotateCount < totalCount);
+        QCOMPARE(list->property("currentIndex").toInt(), 0);
+        grabShot("shortcuts-1100x720-filtered.png");
+
+        // Filter by key chord (case-insensitive).
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText("ctrl+g");
+        QCOMPARE(list->property("count").toInt(), 1);
+        auto *matchedKeys = findItem(list, "shortcutKeys-0");
+        auto *matchedAction = findItem(list, "shortcutAction-0");
+        QVERIFY(matchedKeys && matchedAction);
+        QCOMPARE(matchedKeys->property("text").toString(), QString("Ctrl+G"));
+        QVERIFY(matchedAction->property("text").toString().contains("Group"));
+
+        // Filter by section name.
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText("effects");
+        QCOMPARE(list->property("count").toInt(), 3);
+
+        // Typing 'q' or '?' in search filters text without quitting or closing the overlay.
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Q);
+        QCOMPARE(search->property("text").toString(), QString("q"));
+        QVERIFY(window->property("helpVisible").toBool());
+        QVERIFY(!quitTriggered);
+        QVERIFY(list->property("count").toInt() >= 1);
+        // Clicking a row highlights it and does not run the action (e.g. Quit).
+        auto *qRow = findItem(list, "shortcutRow-0");
+        QVERIFY(qRow);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          qRow->mapToScene(qRow->boundingRect().center()).toPoint());
+        QVERIFY(!quitTriggered);
+        QVERIFY(window->property("helpVisible").toBool());
+        QVERIFY(search->hasActiveFocus());
+
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Question, Qt::ShiftModifier);
+        QCOMPARE(search->property("text").toString(), QString("?"));
+        QVERIFY(window->property("helpVisible").toBool());
+        QCOMPARE(list->property("count").toInt(), 1);
+
+        // Search without results displays the empty state.
+        QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+        typeText("zzznomatch");
+        QCOMPARE(list->property("count").toInt(), 0);
+        QVERIFY(!scroll->isVisible());
+        QVERIFY(noResults->isVisible());
+        QVERIFY(!noResults->property("text").toString().isEmpty());
+
+        // Tab stays inside the modal, and undo cannot edit the canvas behind it.
+        auto *close = findItem(window->contentItem(), "shortcutHelpClose");
+        QVERIFY(close);
+        client.setPlacement("virtual:0", {{"x", 0.2}, {"y", 0.2}, {"width", 0.3}, {"height", 0.2}, {"rotation", 0}});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto moved = client.layout();
+        QTest::keyClick(window, Qt::Key_Tab);
+        QVERIFY(close->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QVERIFY(search->hasActiveFocus());
+        QTest::qWait(50);
+        QCOMPARE(client.layout(), moved);
+
+        // Escape closes and returns focus to the canvas.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
+        QVERIFY(!help->isVisible());
+        QTRY_VERIFY(editor->hasActiveFocus());
+
+        // Open via Shortcuts button from another focused control (effectList), then close by clicking outside.
+        auto *effects = findItem(window->contentItem(), "effectList");
+        QVERIFY(effects);
+        effects->forceActiveFocus();
+        QVERIFY(effects->hasActiveFocus());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          button->mapToScene(button->boundingRect().center()).toPoint());
+        QTRY_VERIFY(window->property("helpVisible").toBool());
+        QVERIFY(search->hasActiveFocus());
+        QVERIFY(search->property("text").toString().isEmpty());
+        QCOMPARE(list->property("count").toInt(), totalCount);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, QPoint(8, 8));
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
+        QTRY_VERIFY(effects->hasActiveFocus());
+
+        // No mouse button may reach the canvas behind and take the focus from the search field.
+        window->resize(1800, 1000);
+        const auto canvasEdge = editor->mapToScene({editor->width() / 2, 20}).toPoint();
+        window->setProperty("helpVisible", true);
+        QTRY_VERIFY(search->hasActiveFocus());
+        QTest::mouseClick(window, Qt::MiddleButton, Qt::NoModifier,
+                          help->mapToScene({help->width() / 2, 4}).toPoint());
+        QVERIFY(search->hasActiveFocus());
+        QVERIFY(!help->mapRectToScene(help->boundingRect()).contains(canvasEdge));
+        QTest::mouseClick(window, Qt::MiddleButton, Qt::NoModifier, canvasEdge);
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
+        QTRY_VERIFY(effects->hasActiveFocus());
+
+        // Compact window (640 x 460): fits inside window with two aligned columns.
+        window->resize(640, 460);
+        QTest::keyClick(window, Qt::Key_Question);
+        QTRY_VERIFY(window->property("helpVisible").toBool());
+        QTest::qWait(100);
+        QVERIFY(window->contentItem()->boundingRect().contains(help->mapRectToScene(help->boundingRect())));
+        QVERIFY(search->hasActiveFocus());
+        auto *compactKeys = findItem(list, "shortcutKeys-0");
+        auto *compactAction = findItem(list, "shortcutAction-0");
+        QVERIFY(compactKeys && compactAction);
+        QVERIFY(compactKeys->mapRectToScene(compactKeys->boundingRect()).right()
+                < compactAction->mapRectToScene(compactAction->boundingRect()).left());
+        grabShot("shortcuts-640x460.png");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
+
+        // Right-to-left layout: keys column mirrors to the right of the action column.
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        window->resize(1100, 720);
+        QTest::qWait(100);
+        QTest::keyClick(window, Qt::Key_Question, Qt::ShiftModifier);
+        QTRY_VERIFY(window->property("helpVisible").toBool());
+        QTest::qWait(100);
+        auto *rtlKeys = findItem(list, "shortcutKeys-0");
+        auto *rtlAction = findItem(list, "shortcutAction-0");
+        QVERIFY(rtlKeys && rtlAction);
+        QVERIFY(rtlKeys->mapRectToScene(rtlKeys->boundingRect()).left()
+                > rtlAction->mapRectToScene(rtlAction->boundingRect()).right());
+        QCOMPARE(rtlKeys->property("effectiveHorizontalAlignment").toInt(), int(Qt::AlignRight));
+        QCOMPARE(rtlAction->property("effectiveHorizontalAlignment").toInt(), int(Qt::AlignRight));
+        grabShot("shortcuts-1100x720-rtl.png");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!window->property("helpVisible").toBool());
+
+        QVERIFY(!quitTriggered);
+        for (const auto &warning : warnings) {
+            qDebug().noquote() << warning.toString();
+        }
+        QVERIFY(warnings.isEmpty());
+    }
+
+private:
     void checkWorkspaceControls(QQuickWindow *window, DaemonClient &client)
     {
         auto *editor = window->findChild<LayoutEditor *>("layoutEditor");

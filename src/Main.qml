@@ -77,7 +77,7 @@ ApplicationWindow {
         onActivated: profiles.openMenu()
     }
     Shortcut {
-        sequence: "?"
+        sequences: ["?", "Shift+?"]
         enabled: !win.typing && !profiles.menuVisible
         onActivated: win.helpVisible = !win.helpVisible
     }
@@ -98,12 +98,12 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+Z"
-        enabled: !win.editing && !profiles.menuVisible
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible
         onActivated: daemonClient.undoLayout()
     }
     Shortcut {
         sequence: "Ctrl+Shift+Z"
-        enabled: !win.editing && !profiles.menuVisible
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible
         onActivated: daemonClient.redoLayout()
     }
     Shortcut {
@@ -233,6 +233,7 @@ ApplicationWindow {
                     Button {
                         objectName: "shortcutsButton"
                         flat: true
+                        focusPolicy: Qt.TabFocus
                         topInset: 0
                         bottomInset: 0
                         leftInset: 0
@@ -1122,79 +1123,10 @@ ApplicationWindow {
         }
 
         // Shortcuts overlay
-        Rectangle {
-            anchors.fill: parent
-            color: Qt.alpha(theme.background, 0.72)
-            visible: win.helpVisible
-            MouseArea {
-                anchors.fill: parent
-                onClicked: win.helpVisible = false
-            }
-            Rectangle {
-                objectName: "shortcutHelp"
-                anchors.centerIn: parent
-                width: Math.min(510, parent.width - 24)
-                height: Math.min(410, parent.height - 24)
-                radius: Math.max(6, theme.radius)
-                color: theme.surface
-                border.width: 1
-                border.color: theme.accent
-                MouseArea {
-                    anchors.fill: parent
-                }
-                ColumnLayout {
-                    anchors.fill: parent
-                    anchors.margins: 18
-                    spacing: 10
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Label {
-                            text: qsTr("Keyboard shortcuts")
-                            color: theme.foreground
-                            font.pixelSize: 16
-                            font.bold: true
-                            Layout.fillWidth: true
-                        }
-                        Button {
-                            flat: true
-                            text: qsTr("Close")
-                            Accessible.name: qsTr("Close")
-                            onClicked: win.helpVisible = false
-                        }
-                    }
-                    Label {
-                        objectName: "shortcutHelpLabel"
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        verticalAlignment: Text.AlignVCenter
-                        wrapMode: Text.Wrap
-                        color: theme.foreground
-                        text: qsTr("Canvas: Tab / Shift+Tab — Cycle devices and zones\n"
-                            + "Shift+click — Toggle selection; Drag empty canvas — Select area\n"
-                            + "N — Add next item; Shift+N — Replace last with next\n"
-                            + "Ctrl+click or I — Select one member\n"
-                            + "Ctrl+G — Group; Ctrl+Shift+G — Ungroup\n"
-                            + "Ctrl+Tab — Leave canvas for controls\n"
-                            + "Wheel or Ctrl++ / Ctrl+- — Zoom view\n"
-                            + "Ctrl+Arrows — Pan view; F — Fit all\n"
-                            + "Middle drag or Space+drag — Pan view\n"
-                            + "Ctrl+wheel — Scale selection\n"
-                            + "S — Split or rejoin; F2 — Rename zone\n"
-                            + "Arrows — Move (Shift: ×5, Alt: fine)\n"
-                            + "+ / - — Scale; [ / ] — Rotate (Alt: 1°)\n"
-                            + "W / H — Shrink width / height (Shift: grow)\n"
-                            + "0 — Reset; Escape — Deselect\n"
-                            + "Ctrl+Z — Undo; Ctrl+Shift+Z — Redo\n"
-                            + "Drag handles — Resize / rotate\n"
-                            + "Alt — Disable snapping; Shift — Lock aspect ratio\n"
-                            + "J / K — Next / previous effect; Enter — Apply effect\n"
-                            + "Ctrl+P — Open profiles\n"
-                            + "? — Show shortcuts; Q — Quit")
-                        lineHeight: 1.0
-                        font.pixelSize: 12
-                    }
-                }
-            }
+        ShortcutsOverlay {
+            open: win.helpVisible
+            compact: win.compact
+            onCloseRequested: win.helpVisible = false
         }
     }
 }

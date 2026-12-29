@@ -206,9 +206,10 @@ on release. Undo records group changes alongside affected device entries.
 
 ## Window
 
-The Qt Quick window (`Main.qml`, `ProfileMenu.qml`, `InspectorPanel.qml`, `DevicesPage.qml`,
-`ParameterControl.qml`, `OutputControls.qml`, `ModelTextField.qml` and
-`PanelScrollView.qml`) separates day-to-day lighting control from rarely changed
+The Qt Quick window (`Main.qml`, `ProfileMenu.qml`, `ShortcutsOverlay.qml`,
+`InspectorPanel.qml`, `DevicesPage.qml`, `ParameterControl.qml`,
+`OutputControls.qml`, `ModelTextField.qml` and `PanelScrollView.qml`) separates
+day-to-day lighting control from rarely changed
 hardware setup across two pages switched from the header (`Lights` and `Devices`).
 Warnings (competing RGB programs and daemon errors) sit in banners directly below
 the header.
