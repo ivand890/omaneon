@@ -2,7 +2,9 @@
 #include "profiles.h"
 #include <QRegularExpression>
 #include <QObject>
+#include <algorithm>
 #include <cmath>
+#include <utility>
 #include <set>
 #include <QtMath>
 
@@ -522,6 +524,229 @@ Layout::Items Layout::rotateItems(Items items, double degrees, bool snap,
         p = constrained(p, false, !it.key().zone.isEmpty());
     }
     return items;
+}
+
+namespace {
+struct ArrangeObject {
+    Layout::Order members;
+    QRectF box;
+    QString controller;
+    int band = 0;
+    bool selected = false;
+};
+
+QList<ArrangeObject> arrangeObjects(const Layout::Items &items, const Layout::Groups &groups,
+                                   const Layout::Order &participants, const Layout::Order &selection,
+                                   const Layout::Filter &isRing)
+{
+    const std::set<Layout::Target> visible(participants.begin(), participants.end());
+    const std::set<Layout::Target> selected(selection.begin(), selection.end());
+    std::set<Layout::Target> grouped;
+    QList<ArrangeObject> objects;
+    const auto add = [&](const Layout::Order &members) {
+        ArrangeObject object;
+        bool active = false;
+        for (const auto &target : members) {
+            if (!items.contains(target)) {
+                continue;
+            }
+            active |= visible.count(target) != 0;
+            object.selected |= selected.count(target) != 0;
+            object.members.append(target);
+            auto p = items.value(target);
+            if (isRing && isRing(target)) {
+                p.rotation = 0;
+            }
+            object.box |= Layout::polygon(p).boundingRect();
+        }
+        // Empty zones travel with a visible group but cannot start an object.
+        if (active) {
+            if (members.size() == 1 && !members.first().zone.isEmpty()) {
+                object.controller = members.first().device;
+            }
+            objects.append(object);
+        }
+    };
+    for (const auto &group : groups) {
+        grouped.insert(group.members.begin(), group.members.end());
+        add(group.members);
+    }
+    for (const auto &target : visible) {
+        if (!grouped.count(target)) {
+            add({target});
+        }
+    }
+    return objects;
+}
+
+void readingOrder(QList<ArrangeObject> &objects)
+{
+    std::stable_sort(objects.begin(), objects.end(), [](const auto &a, const auto &b) {
+        return a.box.center().y() < b.box.center().y();
+    });
+    // Every object in a packed row contains its centerline, even after a JSON round trip.
+    for (int first = 0; first < objects.size();) {
+        const double y = objects[first].box.center().y();
+        int end = first;
+        while (end < objects.size() && objects[end].box.top() <= y) {
+            objects[end++].band = first;
+        }
+        std::stable_sort(objects.begin() + first, objects.begin() + end, [](const auto &a, const auto &b) {
+            return a.box.center().x() < b.box.center().x();
+        });
+        first = end;
+    }
+
+    // Gather a controller's ungrouped zones at its first occurrence in reading order.
+    QMap<QString, QList<ArrangeObject>> zones;
+    for (const auto &object : std::as_const(objects)) {
+        if (!object.controller.isEmpty()) {
+            zones[object.controller].append(object);
+        }
+    }
+    QList<ArrangeObject> ordered;
+    for (const auto &object : std::as_const(objects)) {
+        if (object.controller.isEmpty()) {
+            ordered.append(object);
+        } else {
+            ordered.append(zones.take(object.controller));
+        }
+    }
+    // Keep row boundaries in place when a zone moves past unrelated objects.
+    for (int i = 0; i < ordered.size(); ++i) {
+        ordered[i].band = objects[i].band;
+    }
+    objects = ordered;
+}
+
+struct Row {
+    int first = 0;
+    double width = 0;
+    double height = 0;
+    double totalHeight = 0;
+    double cost = 0;
+};
+
+// For each prefix keep the shortest stack of rows that fits. Checking possible
+// last rows avoids unnecessary shrinking when a greedy wrap separates tall items.
+QList<Row> packRows(const QList<ArrangeObject> &objects, double scale, QPointF gap, bool keepBands)
+{
+    // A row that just fit before scaling may come back a few ulps wider.
+    const double extent = scale == 1 ? 1 + 1e-12 : 1;
+    QList<Row> rows(objects.size() + 1);
+    for (int end = 1; end <= objects.size(); ++end) {
+        Row &best = rows[end];
+        best.totalHeight = 2;
+        double width = 0;
+        double height = 0;
+        for (int i = end - 1; i >= 0; --i) {
+            if (keepBands && objects[i].band != objects[end - 1].band) {
+                break;
+            }
+            width += objects[i].box.width() * scale + (i == end - 1 ? 0 : gap.x());
+            if (width > extent) {
+                break;
+            }
+            height = qMax(height, objects[i].box.height() * scale);
+            const double total = rows[i].totalHeight + height + (i ? gap.y() : 0);
+            // Prefer even row widths among equally tall arrangements.
+            const double cost = rows[i].cost + width * width;
+            if (total < best.totalHeight || (total == best.totalHeight && cost < best.cost)) {
+                best = {i, width, height, total, cost};
+            }
+        }
+        if (best.totalHeight > extent) {
+            return {};
+        }
+    }
+    return rows;
+}
+}
+
+Layout::Items Layout::arrange(const Items &items, const Groups &groups, const Order &participants,
+                              const Order &selection, const Filter &isRing)
+{
+    auto objects = arrangeObjects(items, groups, participants, selection, isRing);
+    if (objects.isEmpty()) {
+        return items;
+    }
+    const auto selected = [](const ArrangeObject &o) { return o.selected; };
+    const bool local = std::count_if(objects.cbegin(), objects.cend(), selected) >= 2;
+    if (local) {
+        objects.removeIf(std::not_fn(selected));
+    }
+    readingOrder(objects);
+
+    QRectF bounds;
+    double minimum = 0;
+    for (const auto &object : std::as_const(objects)) {
+        bounds |= object.box;
+        for (const auto &target : object.members) {
+            const auto p = items.value(target);
+            const double limit = target.zone.isEmpty() ? MinDeviceSize : MinZoneSize;
+            minimum = qMax(minimum, limit / qMin(p.width, p.height));
+        }
+    }
+
+    double scale = 1;
+    QPointF gap(10. / 320, 10. / 200);
+    // Only reduce the gutter if the minimum sizes rule out the preferred gap.
+    if (packRows(objects, minimum, gap, false).isEmpty()) {
+        gap /= 5;
+    }
+    auto rows = packRows(objects, scale, gap, true);
+    if (rows.isEmpty()) {
+        rows = packRows(objects, scale, gap, false);
+    }
+    if (rows.isEmpty()) {
+        scale = minimum;
+        rows = packRows(objects, scale, gap, false);
+        if (rows.isEmpty()) {
+            return items;
+        }
+        double high = 1;
+        for (int i = 0; i < 40; ++i) {
+            const double mid = (scale + high) / 2;
+            auto trial = packRows(objects, mid, gap, false);
+            if (trial.isEmpty()) {
+                high = mid;
+            } else {
+                rows = trial;
+                scale = mid;
+            }
+        }
+    }
+
+    double width = 0;
+    for (int end = objects.size(); end > 0; end = rows[end].first) {
+        width = qMax(width, rows[end].width);
+    }
+    const double height = rows.last().totalHeight;
+    const auto center = local ? bounds.center() : QPointF(.5, .5);
+    const double cx = width >= 1 ? .5 : qBound(width / 2, center.x(), 1 - width / 2);
+    const double top = height >= 1 ? 0 : qBound(0., center.y() - height / 2, 1 - height);
+    Items result = items;
+    for (int end = objects.size(); end > 0; end = rows[end].first) {
+        const auto &row = rows[end];
+        double x = cx - row.width / 2;
+        const double y = top + row.totalHeight - row.height / 2;
+        for (int i = row.first; i < end; ++i) {
+            const auto &object = objects[i];
+            const auto delta = QPointF(x, y) - QPointF(object.box.left(), object.box.center().y()) * scale;
+            for (const auto &target : object.members) {
+                const auto p = items.value(target);
+                const auto pos = QPointF(p.x, p.y) * scale + delta;
+                // Retain exact stored values (including automatic placements) for roundoff-only moves.
+                if (scale != 1 || std::abs(pos.x() - p.x) > 1e-10 || std::abs(pos.y() - p.y) > 1e-10) {
+                    const double limit = target.zone.isEmpty() ? MinDeviceSize : MinZoneSize;
+                    result[target] = {pos.x(), pos.y(), qMax(limit, p.width * scale),
+                                      qMax(limit, p.height * scale), p.rotation};
+                }
+            }
+            x += object.box.width() * scale + gap.x();
+        }
+    }
+    return result;
 }
 
 QJsonObject Layout::toJson() const

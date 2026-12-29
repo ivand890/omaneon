@@ -30,6 +30,7 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(bool canToggleVisibility READ canToggleVisibility NOTIFY changed)
     Q_PROPERTY(bool selectionAllHidden READ selectionAllHidden NOTIFY changed)
     Q_PROPERTY(bool selectionAnyHidden READ selectionAnyHidden NOTIFY changed)
+    Q_PROPERTY(bool canArrange READ canArrange NOTIFY changed)
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(bool canShape READ canShape NOTIFY changed)
@@ -88,6 +89,8 @@ public:
     Q_INVOKABLE void setSelectionHidden(bool hidden);
     Q_INVOKABLE void toggleRowVisibility(const QString &rowKey);
     Q_INVOKABLE void showAll();
+    bool canArrange() const;
+    Q_INVOKABLE void arrange();
     Q_INVOKABLE void renameGroup(const QString &name);
     Q_INVOKABLE void isolate();
     Q_INVOKABLE void extend(bool skip);
@@ -184,6 +187,7 @@ private:
     Layout::Order reordered(Layout::OrderAction action) const;
     bool canReorder(Layout::OrderAction action) const;
     void reorder(Layout::OrderAction action);
+    Layout::Items arrangeChanges() const;
     void clientChanged();
     QPointer<Translator> m_translator;
     DaemonClient *m_client = nullptr;

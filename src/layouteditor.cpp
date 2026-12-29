@@ -799,6 +799,40 @@ void LayoutEditor::showAll()
     }
 }
 
+Layout::Items LayoutEditor::arrangeChanges() const
+{
+    if (m_visible.isEmpty()) {
+        return {};
+    }
+    Layout::Items all = m_placements;
+    all.insert(m_inactive);
+    const auto arranged = Layout::arrange(all, m_groups, m_visible.keys(), m_selection,
+        [this](const Target &target) { return isRing(target); });
+    Layout::Items changes;
+    for (auto it = arranged.cbegin(); it != arranged.cend(); ++it) {
+        if (!(it.value() == all.value(it.key()))) {
+            changes.insert(it.key(), it.value());
+        }
+    }
+    return changes;
+}
+
+bool LayoutEditor::canArrange() const
+{
+    return m_gesture != Gesture::Drag && !arrangeChanges().isEmpty();
+}
+
+void LayoutEditor::arrange()
+{
+    if (!m_client || m_gesture != Gesture::Idle) {
+        return;
+    }
+    const auto changes = arrangeChanges();
+    if (!changes.isEmpty()) {
+        m_client->setItems(changes, true);
+    }
+}
+
 QString LayoutEditor::customZoneName() const
 {
     return m_entries.value(selected()).toMap().value("customZoneNames").toMap().value(selectedZone()).toString();
@@ -1056,7 +1090,8 @@ Placement LayoutEditor::selectionBox() const
 
 void LayoutEditor::clientChanged()
 {
-    if (m_gesture == Gesture::Drag && m_client && !m_client->layoutDragging()) {
+    const bool endedDrag = m_gesture == Gesture::Drag && m_client && !m_client->layoutDragging();
+    if (endedDrag) {
         // The client ended the drag, for example to reset the device or apply a profile.
         m_gesture = Gesture::Idle;
         m_clicked = {};
@@ -1071,6 +1106,9 @@ void LayoutEditor::clientChanged()
     const auto &hidden = m_client ? m_client->hidden() : empty;
     if (entries == m_entries && devices == m_devices && groups == m_groups
         && order == m_order && hidden == m_hidden) {
+        if (endedDrag) {
+            emit changed();
+        }
         return;
     }
     const auto previousHover = hoverName();
@@ -2185,6 +2223,7 @@ void LayoutEditor::mouseReleaseEvent(QMouseEvent *event)
     if (gesture == Gesture::Drag && m_client) {
         m_client->endLayoutDrag();
         m_clicked = {};
+        emit changed();
     } else if (gesture == Gesture::Rectangle) {
         if (QLineF(m_press, event->position()).length() >= 3) {
             const auto rect = QRectF(normalized(m_press), normalized(event->position())).normalized();
@@ -2264,6 +2303,7 @@ void LayoutEditor::wheelEvent(QWheelEvent *event)
 void LayoutEditor::mouseUngrabEvent()
 {
     // Qt also releases the grab after a completed click. Keep its cycle position.
+    const bool wasDrag = m_gesture == Gesture::Drag;
     if (m_gesture != Gesture::Idle) {
         m_clicked = {};
         update();
@@ -2271,6 +2311,10 @@ void LayoutEditor::mouseUngrabEvent()
     m_gesture = Gesture::Idle;
     if (m_client) {
         m_client->cancelLayoutDrag();
+    }
+    if (wasDrag) {
+        // A drag back to its origin leaves no placement change to refresh the button.
+        emit changed();
     }
 }
 

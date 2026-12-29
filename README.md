@@ -190,6 +190,14 @@ Hidden items stay lit and move with their group. Press `Shift+V` or click
 **Show all** to bring everything back. Zoom and pan affect only the window.
 **Fit** includes the canvas and visible overhanging devices. Press `?` for shortcuts.
 
+Click **Arrange** or press `A` on the canvas to put devices and zones in rows.
+Select two or more objects to arrange just those around their current center.
+A group counts as one object and moves together. Arrange preserves rotations,
+names and splits, keeps zones of the same controller together and shrinks
+everything it moves by the same factor only when needed to fit. Hidden items
+stay in place unless they move with their group. Press
+`Ctrl+Z` to undo the whole arrangement.
+
 Open **Profiles** in the header to save the current setup, rename, duplicate
 or delete a profile. Use the arrow keys to select a profile and Enter to apply
 it. When the header shows **Unsaved**, choose **Update** to keep changes in
@@ -243,6 +251,7 @@ the active profile. Applying any profile discards those changes.
 | Arrange | Shift | Lock aspect ratio |
 | Arrange | S | Split into zones or rejoin |
 | Arrange | F2 | Rename selected zone |
+| Arrange | A | Arrange canvas or selection |
 | Arrange | 0 | Reset selected placements |
 | Arrange | Double-click | Reset selected placements |
 | Arrange | Ctrl+Z | Undo |

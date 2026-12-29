@@ -92,6 +92,8 @@ public:
     static Items scaleItems(Items items, double factor, QPointF anchor);
     static Items rotateItems(Items items, double degrees, bool snap,
                              const QPointF *customPivot = nullptr);
+    static Items arrange(const Items &items, const Groups &groups, const Order &participants,
+                         const Order &selection = {}, const Filter &isRing = {});
     QMap<QString, Placement> placements;
     QMap<QString, ZoneLayout> zones;
     QJsonObject toJson() const;

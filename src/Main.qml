@@ -1515,6 +1515,14 @@ ApplicationWindow {
                                     case Qt.Key_N: editor.extend(shift); break
                                     case Qt.Key_I: editor.isolate(); break
                                     case Qt.Key_F: editor.fit(); break
+                                    case Qt.Key_A:
+                                        if (alt || shift || (event.modifiers & Qt.MetaModifier)
+                                                || win.typing || win.helpVisible || profiles.menuVisible) {
+                                            event.accepted = false
+                                            break
+                                        }
+                                        if (!event.isAutoRepeat) editor.arrange()
+                                        break
                                     case Qt.Key_F2:
                                         if (editor.selectionCount === 1 && editor.selectedZone) {
                                             if (win.compact) win.compactTab = "inspector"
@@ -1558,7 +1566,7 @@ ApplicationWindow {
                         }
                     }
 
-                    // Canvas bottom bar: contextual hint, render info, and Reset all
+                    // Keep the canvas actions visible when the hint and render timing elide.
                     Rectangle {
                         objectName: "canvasBar"
                         Layout.fillWidth: true
@@ -1575,7 +1583,7 @@ ApplicationWindow {
                             anchors.fill: parent
                             anchors.leftMargin: win.compact ? 10 : 14
                             anchors.rightMargin: win.compact ? 10 : 14
-                            spacing: 10
+                            spacing: win.compact ? 6 : 8
                             Label {
                                 visible: !win.compact
                                 text: editor.selected.length === 0
@@ -1594,6 +1602,7 @@ ApplicationWindow {
                                 color: theme.secondaryText
                                 font.pixelSize: win.compact ? 11 : 12
                                 Layout.fillWidth: win.compact
+                                Layout.minimumWidth: 0
                                 elide: Text.ElideRight
                             }
                             component CanvasButton: Button {
@@ -1604,18 +1613,20 @@ ApplicationWindow {
                                 rightInset: 0
                                 topPadding: 3
                                 bottomPadding: 3
-                                leftPadding: 10
-                                rightPadding: 10
+                                leftPadding: win.compact ? 8 : 10
+                                rightPadding: win.compact ? 8 : 10
                                 Accessible.name: text
                                 background: Rectangle {
                                     radius: Math.max(4, theme.radius)
-                                    color: parent.hovered || parent.visualFocus ? theme.surface : "transparent"
+                                    color: parent.enabled && (parent.hovered || parent.visualFocus)
+                                        ? theme.surface : "transparent"
                                     border.width: 1
                                     border.color: parent.visualFocus ? theme.accent : theme.border
+                                    opacity: parent.enabled ? 1.0 : 0.55
                                 }
                                 contentItem: Label {
                                     text: parent.text
-                                    color: theme.foreground
+                                    color: parent.enabled ? theme.foreground : theme.secondaryText
                                     font.pixelSize: win.compact ? 11 : 12
                                     verticalAlignment: Text.AlignVCenter
                                 }
@@ -1634,6 +1645,15 @@ ApplicationWindow {
                                 text: qsTr("Fit")
                                 onClicked: {
                                     editor.fit()
+                                    editor.forceActiveFocus()
+                                }
+                            }
+                            CanvasButton {
+                                objectName: "arrangeCanvasButton"
+                                text: qsTr("Arrange")
+                                enabled: editor.canArrange
+                                onClicked: {
+                                    editor.arrange()
                                     editor.forceActiveFocus()
                                 }
                             }
