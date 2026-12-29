@@ -258,7 +258,8 @@ placements at press time in normalized canvas coordinates. It snaps the bounding
 box, scale or angle once and limits the common transform against every member's
 size and center limits. Rotation stops at the first boundary crossing. Corner
 drags scale uniformly about the opposite corner. Keyboard scaling and rotation
-use the center of the combined bounds. Multi-item edits use one restore request
+use the center of the visible bounds, falling back to the combined bounds
+when every member is hidden. Multi-item edits use one restore request
 on release. Undo records group changes alongside affected device entries.
 
 Stacking order is stored alongside groups as one bounded bottom-to-top list of
@@ -282,6 +283,24 @@ missing from the canvas keep their slots, including zones a connected plugin no
 longer reports. Restore accepts these remembered zones. Splitting removes
 whole-device entries and rejoining (or resetting a connected split device)
 removes zone entries.
+
+The daemon stores canvas visibility as a set of up to 1024 unique targets
+in `hidden` in `layout.json`, profiles and `layout.restore`. The window requests
+the set with `includeHidden` in `layout.get`. A missing set means all items
+are visible. Each visibility edit records one undo step. Undo and redo apply
+only the changed targets to the latest set received from the daemon, including
+when a split, rejoin or reset removed hidden targets. Unplugging preserves
+the set. Splitting removes the whole device from it, and rejoining removes
+its zones. The newly active items start visible. Restore accepts remembered
+zones that a plugin no longer reports. Invalid saved entries trigger a
+`.bad` backup while valid entries survive.
+
+The sampler ignores visibility. Hidden targets keep their lights, placements
+and stacking slots. The editor filters them out of drawing, marker and label
+placement, clicks, hover, rectangle selection, `Tab` and `N` navigation, Fit
+and stacking actions. Only visible members contribute to the selection box
+and handles. Transforms still move, scale and rotate every member together
+and respect every member's limits.
 
 ## Window
 
@@ -358,6 +377,20 @@ offers a name field for a group, stacking order actions
 (Bring to front, Bring forward, Send backward and Send to back, also bound to
 `Ctrl+Shift+]` / `Ctrl+]` / `Ctrl+[` / `Ctrl+Shift+[` on the canvas) and reset
 for all selected placements.
+
+`V` hides the selection if any member is visible and shows it otherwise.
+A group selection includes stored members the plugin no longer reports.
+`Ctrl+click` or `I` isolates one member. Selection stays active.
+`Shift+V` or **Show all** restores every target.
+The inspector offers **Hide** for multiple items and **Show** when any
+selected item is hidden. In both list views the eye button changes visibility
+without changing selection. Parent rows summarize hidden children even when
+folded. The button on a split controller in **Groups** acts on its ungrouped
+zones. A hidden zone stays listed even if its plugin stops reporting it.
+Empty and missing zones keep their Show button available by mouse and keyboard
+while placement controls stay disabled. The row's accessible name includes its
+hidden status.
+
 Placement resets retain membership. Splitting removes a whole-device member.
 Rejoining (including reset of a connected split device) removes zone members.
 Groups with fewer than two members disappear. Unplugging preserves membership.
@@ -631,8 +664,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` and `includeOrder: true` wrap this result as `{devices, groups?, order?}`. Groups include unplugged automatic members in `devices`. Order alone adds no device entries and retains unplugged targets in `order` |
-| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply `customZoneNames`, `shape` (for devices without zones) or `zoneShapes` (for zoned devices) patches alone or alongside both geometry fields; shape changes commit atomically to `layout.json`. Optional `groups` replaces the complete group map and optional `order` replaces the bottom-to-top stacking order array atomically with the device edits. With `groups` or `order`, `devices` may be empty. Returns `{}` |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices or when `includeHidden` is set) where present. Optional `includeGroups: true`, `includeOrder: true` and `includeHidden: true` wrap this result as `{devices, groups?, order?, hidden?}`. Groups and hidden items include unplugged automatic targets in `devices`. Order alone adds no device entries and retains unplugged targets in `order` |
+| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply `customZoneNames`, `shape` (for devices without zones) or `zoneShapes` (for zoned devices) patches alone or alongside both geometry fields; shape changes commit atomically to `layout.json`. Optional `groups` replaces the complete group map, optional `order` replaces the bottom-to-top stacking order array and optional `hidden` replaces the hidden canvas target set atomically with the device edits. With `groups`, `order` or `hidden`, `devices` may be empty. Returns `{}` |
 | `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, customName?, shape?, size, ledCount, x, y, width, height, rotation, automatic}]}` |
 | `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement, rounded when a zone has shape `ring`) and returns its zone entry |
 | `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
@@ -800,6 +833,9 @@ For stacking, the indicator compares the relative order of known targets,
 including the implicit ID order. Apply restores that sequence in the slots
 held by known targets, leaving newer devices in place. If the merged order
 cannot fit in 1024 entries, the saved order takes priority.
+Visibility comparisons and restores cover only known devices. Applying an
+older profile without `hidden` shows its known devices and leaves newer
+devices' visibility unchanged.
 The daemon validates the saved values and merged layout, writes
 both settings files synchronously and loads the effect before the next frame.
 It retains the previous files for rollback if a write or effect load fails.
@@ -820,8 +856,9 @@ fields are `version`, `activeEffect`, `effects` (effect ID → parameter values)
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
 `{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, shapes?: {deviceId: shape}, zoneShapes?: {deviceId: {zoneId: shape}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
 `zoneNames` remembers plugin labels, including those for temporarily missing
-zones with a saved placement, shape or custom name. A connected device only
-accepts edits to zones it currently reports. `customZoneNames` stores only user
+zones with a saved placement, shape, custom name, group, stacking entry or
+hidden state. A connected device only accepts placement, shape and name edits
+to zones it currently reports. `customZoneNames` stores only user
 overrides, up to 256 per device and 1024 total. `shapes` stores non-default
 shapes for devices without zones (up to 1024), and `zoneShapes` stores
 non-default zone shapes (up to 256 per device and 1024 total). Both records

@@ -5,6 +5,7 @@
 #include <QPointF>
 #include <QPolygonF>
 #include <functional>
+#include <set>
 
 struct Placement
 {
@@ -52,6 +53,7 @@ public:
     };
     using Groups = QMap<QString, Group>;
     using Order = QList<Target>;
+    using Hidden = std::set<Target>;
     enum class OrderAction { Front, Forward, Backward, Back };
     using Items = QMap<Target, Placement>;
     using Overlap = std::function<bool(const Target &, const Target &)>;
@@ -60,8 +62,10 @@ public:
     static constexpr int MaxGroupSize = 256;
     static constexpr int MaxMembers = 1024;
     static constexpr int MaxOrder = 1024;
+    static constexpr int MaxHidden = 1024;
     Groups groups;
     Order order;
+    Hidden hidden;
     static QJsonObject targetToJson(const Target &target);
     static bool targetFromJson(const QJsonValue &value, Target *out);
     static QJsonObject groupsToJson(const Groups &groups);
@@ -72,16 +76,22 @@ public:
     static bool orderFromJson(const QJsonValue &value, Order *out, const Filter &known);
     static void removeTargets(Order &order, const Filter &remove);
     bool loadOrder(const QJsonObject &state);
+    static QJsonArray hiddenToJson(const Hidden &hidden);
+    static bool hiddenFromJson(const QJsonValue &value, Hidden *out, const Filter &known);
+    static void removeTargets(Hidden &hidden, const Filter &remove);
+    bool loadHidden(const QJsonObject &state);
     static bool overlaps(const Placement &a, const Placement &b);
     static Order stackingOrder(const Items &items, const Order &order, bool includeUnavailable = false);
     static Order mergeOrder(const Items &items, Order stack, const Order &next);
     static Order reorder(const Items &items, const Order &order, const QList<Target> &selection,
-                         OrderAction action, const Overlap &overlap = {});
+                         OrderAction action, const Overlap &overlap = {}, const Hidden &hidden = {});
     static Placement bounds(const Items &items);
     static Items moveItems(Items items, QPointF delta, bool snap);
-    static Items resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap);
+    static Items resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap,
+                             const Placement *referenceBox = nullptr);
     static Items scaleItems(Items items, double factor, QPointF anchor);
-    static Items rotateItems(Items items, double degrees, bool snap);
+    static Items rotateItems(Items items, double degrees, bool snap,
+                             const QPointF *customPivot = nullptr);
     QMap<QString, Placement> placements;
     QMap<QString, ZoneLayout> zones;
     QJsonObject toJson() const;

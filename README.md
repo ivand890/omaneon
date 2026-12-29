@@ -121,9 +121,10 @@ failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 Save a setup with `omaneon profile save "Evening light"`. Use
 `omaneon profile apply "Evening light"` in a keybinding to return to it.
 A profile captures the current effect, its parameters and theme links,
-output correction, device placements, split zones, stacking order and groups. Hardware settings
-such as LED counts, custom zone names and remembered values of other effects stay separate.
-Devices added later keep their own placements and correction overrides.
+output correction, device placements, split zones, stacking order, hidden
+canvas items and groups. Hardware settings such as LED counts, custom zone
+names and remembered values of other effects stay separate. Devices added
+later keep their own placements, visibility and correction overrides.
 
 `omaneon profile` marks the active profile with `*`. Edits persist as the
 current setup across restarts. To keep them in the profile, run
@@ -180,9 +181,14 @@ Click the same spot again to select an item underneath. Use **Bring to front**,
 **Bring forward**, **Send backward** and **Send to back** in the inspector (or
 `Ctrl+]` / `Ctrl+[` and `Ctrl+Shift+]` / `Ctrl+Shift+[` on the canvas) to
 reorder overlapping devices, zones, groups or multiple selections without
-changing sampled colors. Double-click to reset
-the selection. Zoom and pan affect only the window.
-Use **Fit** to see the entire canvas and any overhanging devices. Press `?` for shortcuts.
+changing sampled colors. Double-click to reset the selection.
+
+Press `V` to hide the selection on the canvas. Press it again to show the
+selection. The eye button in the list toggles a device, zone, group or single
+member. For multiple items, use **Hide** or **Show** in the inspector.
+Hidden items stay lit and move with their group. Press `Shift+V` or click
+**Show all** to bring everything back. Zoom and pan affect only the window.
+**Fit** includes the canvas and visible overhanging devices. Press `?` for shortcuts.
 
 Open **Profiles** in the header to save the current setup, rename, duplicate
 or delete a profile. Use the arrow keys to select a profile and Enter to apply
@@ -212,6 +218,8 @@ the active profile. Applying any profile discards those changes.
 | View | Middle drag | Pan view |
 | View | Space+Drag | Pan view |
 | View | F | Fit all |
+| View | V | Hide or show selection on canvas |
+| View | Shift+V | Show all on canvas |
 | Arrange | Arrows | Move selection |
 | Arrange | Shift+Arrows | Move selection 5× faster |
 | Arrange | Alt+Arrows | Move selection finely |
@@ -258,7 +266,7 @@ overridden by `OMANEON_CONFIG_DIR`.
 | File | Contents |
 |---|---|
 | `state.json` | Saved effect selection, per-effect values, device parameters and output correction |
-| `layout.json` | Remembered device and zone placements, custom zone names, split state, stacking order and groups |
+| `layout.json` | Remembered device and zone placements, custom zone names, split state, stacking order, hidden canvas items and groups |
 | `profiles/<id>.json` | One named lighting setup per file |
 | `config.json` | Optional host configuration; settings below apply on daemon restart |
 

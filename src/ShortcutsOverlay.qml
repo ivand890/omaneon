@@ -39,6 +39,8 @@ Item {
         {section: qsTr("View"), keys: qsTr("Middle drag"), action: qsTr("Pan view")},
         {section: qsTr("View"), keys: qsTr("Space+Drag"), action: qsTr("Pan view")},
         {section: qsTr("View"), keys: qsTr("F"), action: qsTr("Fit all")},
+        {section: qsTr("View"), keys: qsTr("V"), action: qsTr("Hide or show selection on canvas")},
+        {section: qsTr("View"), keys: qsTr("Shift+V"), action: qsTr("Show all on canvas")},
 
         // Arrange
         {section: qsTr("Arrange"), keys: qsTr("Arrows"), action: qsTr("Move selection")},

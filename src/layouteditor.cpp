@@ -383,6 +383,7 @@ void LayoutEditor::setListView(const QString &view)
     m_listView = normalized;
     updateRows();
     emit listViewChanged();
+    emit changed();
 }
 
 QString LayoutEditor::deviceFoldKey(const QString &id)
@@ -424,16 +425,12 @@ bool LayoutEditor::isWholeGroupSelected(const QString &groupId, const QList<Targ
     if (group.members.isEmpty()) {
         return false;
     }
-    int present = 0;
     for (const auto &member : group.members) {
-        if (m_placements.contains(member) || m_inactive.contains(member)) {
-            ++present;
-            if (!selection.contains(member)) {
-                return false;
-            }
+        if (!selection.contains(member)) {
+            return false;
         }
     }
-    return present > 0;
+    return true;
 }
 
 bool LayoutEditor::isFolded(const QString &key) const
@@ -477,7 +474,10 @@ void LayoutEditor::resetSelection()
 {
     if (m_client && !m_selected.isEmpty()) {
         if (selectionCount() > 1) {
-            m_client->resetItems(m_selection);
+            const auto targets = selectedItems().keys();
+            if (!targets.isEmpty()) {
+                m_client->resetItems(targets);
+            }
         } else {
             m_client->resetPlacement(selected(), selectedZone());
         }
@@ -518,9 +518,12 @@ void LayoutEditor::selectGroup(const QString &groupId)
     }
     Target primary;
     for (const auto &member : group.members) {
-        if (m_placements.contains(member)) {
+        if (isVisibleOnCanvas(member)) {
             primary = member;
             break;
+        }
+        if (primary.isEmpty() && m_placements.contains(member)) {
+            primary = member;
         }
     }
     if (primary.isEmpty()) {
@@ -532,17 +535,13 @@ void LayoutEditor::selectGroup(const QString &groupId)
 
 QList<LayoutEditor::Target> LayoutEditor::members(const Target &target) const
 {
-    QList<Target> result;
+    // Visibility applies to the stored group even when a plugin omits a
+    // member. Only placement operations need the narrower selectedItems().
     const auto group = m_groups.value(m_membership.value(target));
-    for (const auto &member : group.members) {
-        if (m_placements.contains(member) || m_inactive.contains(member)) {
-            result.append(member);
-        }
-    }
     if (group.members.isEmpty() && !target.isEmpty()) {
-        result.append(target);
+        return {target};
     }
-    return result;
+    return group.members;
 }
 
 QString LayoutEditor::groupName() const
@@ -676,7 +675,7 @@ Layout::Order LayoutEditor::reordered(Layout::OrderAction action) const
             return ringOverlaps(second, first, false);
         }
         return Layout::overlaps(first, second);
-    });
+    }, m_hidden);
 }
 
 bool LayoutEditor::canReorder(Layout::OrderAction action) const
@@ -704,6 +703,101 @@ void LayoutEditor::bringToFront() { reorder(Layout::OrderAction::Front); }
 void LayoutEditor::bringForward() { reorder(Layout::OrderAction::Forward); }
 void LayoutEditor::sendBackward() { reorder(Layout::OrderAction::Backward); }
 void LayoutEditor::sendToBack() { reorder(Layout::OrderAction::Back); }
+
+void LayoutEditor::updateVisiblePlacements()
+{
+    m_visible = m_placements;
+    for (const auto &target : m_hidden) {
+        m_visible.remove(target);
+    }
+}
+
+Layout::Items LayoutEditor::visibleSelectedItems() const
+{
+    Layout::Items visible;
+    for (const auto &target : m_selection) {
+        if (isVisibleOnCanvas(target)) {
+            visible.insert(target, m_placements.value(target));
+        }
+    }
+    return visible;
+}
+
+bool LayoutEditor::hasVisibleSelection() const
+{
+    return std::any_of(m_selection.cbegin(), m_selection.cend(),
+                       [this](const Target &t) { return isVisibleOnCanvas(t); });
+}
+
+QList<LayoutEditor::Target> LayoutEditor::visibilityTargetsForSelection() const
+{
+    if (selectionCount() == 1 && selectedZone().isEmpty() && split()) {
+        return m_rowTargets.value(deviceFoldKey(selected()));
+    }
+    return m_selection;
+}
+
+bool LayoutEditor::canToggleVisibility() const
+{
+    return !visibilityTargetsForSelection().isEmpty();
+}
+
+bool LayoutEditor::selectionAllHidden() const
+{
+    const auto targets = visibilityTargetsForSelection();
+    return !targets.isEmpty() && std::all_of(targets.cbegin(), targets.cend(),
+                                             [this](const Target &t) { return isHidden(t); });
+}
+
+bool LayoutEditor::selectionAnyHidden() const
+{
+    const auto targets = visibilityTargetsForSelection();
+    return std::any_of(targets.cbegin(), targets.cend(),
+                       [this](const Target &t) { return isHidden(t); });
+}
+
+void LayoutEditor::applyVisibility(const QList<Target> &targets, std::optional<bool> hide)
+{
+    if (!m_client || targets.isEmpty()) {
+        return;
+    }
+    const bool targetHidden = hide ? *hide
+        : std::any_of(targets.cbegin(), targets.cend(),
+                      [this](const Target &t) { return !isHidden(t); });
+    auto next = m_hidden;
+    for (const auto &target : targets) {
+        if (targetHidden) {
+            next.insert(target);
+        } else {
+            next.erase(target);
+        }
+    }
+    if (next.size() <= Layout::MaxHidden && next != m_hidden) {
+        m_client->setHidden(next);
+    }
+}
+
+void LayoutEditor::toggleSelectionVisibility()
+{
+    applyVisibility(visibilityTargetsForSelection());
+}
+
+void LayoutEditor::setSelectionHidden(bool hidden)
+{
+    applyVisibility(visibilityTargetsForSelection(), hidden);
+}
+
+void LayoutEditor::toggleRowVisibility(const QString &rowKey)
+{
+    applyVisibility(m_rowTargets.value(rowKey));
+}
+
+void LayoutEditor::showAll()
+{
+    if (m_client && !m_hidden.empty()) {
+        m_client->setHidden({});
+    }
+}
 
 QString LayoutEditor::customZoneName() const
 {
@@ -733,7 +827,7 @@ void LayoutEditor::isolate()
 
 void LayoutEditor::extend(bool skip)
 {
-    if (!m_placements.contains(m_selected)) {
+    if (!m_visible.contains(m_selected)) {
         cycle(1);
         return;
     }
@@ -743,10 +837,10 @@ void LayoutEditor::extend(bool skip)
             selection.removeOne(member);
         }
     }
-    auto it = m_placements.upperBound(m_selected);
-    for (int i = 0; i < m_placements.size(); ++i) {
-        if (it == m_placements.end()) {
-            it = m_placements.begin();
+    auto it = m_visible.upperBound(m_selected);
+    for (int i = 0; i < m_visible.size(); ++i) {
+        if (it == m_visible.end()) {
+            it = m_visible.begin();
         }
         if (!m_selection.contains(it.key())) {
             for (const auto &target : members(it.key())) {
@@ -782,12 +876,12 @@ void LayoutEditor::selectTarget(const Target &target, bool toggle, bool single)
 bool LayoutEditor::setSelection(QList<Target> targets, Target primary)
 {
     // An all-empty group still needs a primary member for rename and ungroup.
-    if (m_inactive.contains(primary) || (targets.isEmpty() && !primary.isEmpty())) {
+    if (!m_placements.contains(primary) && m_membership.contains(primary)) {
         const auto active = std::find_if(targets.cbegin(), targets.cend(),
             [this](const Target &t) { return m_placements.contains(t); });
         if (active != targets.cend()) {
             primary = *active;
-        } else if (targets.size() < 2 || targets != members(primary)) {
+        } else if (!isWholeGroupSelected(m_membership.value(primary), targets)) {
             primary = {primary.device, {}};
             targets = {primary};
         }
@@ -844,15 +938,21 @@ void LayoutEditor::updateRows()
 {
     const auto &baseRows = m_listView == QStringLiteral("groups") ? m_groupBaseRows : m_deviceBaseRows;
     QHash<QString, int> selectedChildren;
+    // A folded row controls the same children it summarizes, even in Groups
+    // view where a split controller lists only its ungrouped zones.
+    m_rowTargets.clear();
     for (const auto &value : baseRows) {
         const auto row = value.toMap();
         const auto parentKey = row.value("parentFoldKey").toString();
-        if (parentKey.isEmpty()) {
-            continue;
-        }
         const Target target{row.value("id").toString(), row.value("zone").toString()};
-        if (m_selection.contains(target)) {
-            selectedChildren[parentKey] += 1;
+        if (!parentKey.isEmpty() && m_selection.contains(target)) {
+            ++selectedChildren[parentKey];
+        }
+        if (m_placements.contains(target) || m_membership.contains(target) || isHidden(target)) {
+            m_rowTargets[row.value("rowKey").toString()].append(target);
+            if (!parentKey.isEmpty()) {
+                m_rowTargets[parentKey].append(target);
+            }
         }
     }
 
@@ -879,11 +979,19 @@ void LayoutEditor::updateRows()
                 group = m_groups.value(m_membership.value(target)).name;
             }
         }
+        const auto targets = m_rowTargets.value(row.value("rowKey").toString());
+        const int hiddenCount = std::count_if(targets.begin(), targets.end(),
+            [this](const Target &target) { return isHidden(target); });
         row.insert("selected", selected);
         row.insert("group", group);
         row.insert("folded", foldable && !m_expanded.contains(foldKey));
         row.insert("selectedChildCount", selectedCount);
         row.insert("hasSelectedChild", selectedCount > 0 && !selected);
+        // An empty member still counts towards its group, but its own row
+        // only needs a visibility control to undo an earlier hide.
+        row.insert("canHide", !targets.isEmpty() && (!row.value("empty").toBool() || hiddenCount > 0));
+        row.insert("hidden", hiddenCount > 0 && hiddenCount == targets.size());
+        row.insert("hiddenChildCount", hiddenCount);
         rows.append(row);
     }
     if (rows != m_rows) {
@@ -939,7 +1047,11 @@ Layout::Items LayoutEditor::applyRingTransform(
 
 Placement LayoutEditor::selectionBox() const
 {
-    return selectionCount() > 1 ? Layout::bounds(visualItems(selectedItems())) : current();
+    if (selectionCount() <= 1) {
+        return current();
+    }
+    const auto visible = visibleSelectedItems();
+    return Layout::bounds(visualItems(visible.isEmpty() ? selectedItems() : visible));
 }
 
 void LayoutEditor::clientChanged()
@@ -955,7 +1067,10 @@ void LayoutEditor::clientChanged()
     const auto devices = m_client ? m_client->devices() : QVariantList{};
     const auto groups = m_client ? m_client->groups() : Layout::Groups{};
     const auto order = m_client ? m_client->order() : Layout::Order{};
-    if (entries == m_entries && devices == m_devices && groups == m_groups && order == m_order) {
+    const Layout::Hidden empty;
+    const auto &hidden = m_client ? m_client->hidden() : empty;
+    if (entries == m_entries && devices == m_devices && groups == m_groups
+        && order == m_order && hidden == m_hidden) {
         return;
     }
     const auto previousHover = hoverName();
@@ -963,7 +1078,23 @@ void LayoutEditor::clientChanged()
         m_order = order;
         m_clicked = {};
     }
-    if (entries == m_entries && devices == m_devices && groups == m_groups) {
+    const bool hiddenChanged = m_hidden != hidden;
+    // A hidden zone missing from the device needs its own row until it is shown.
+    const auto needsRow = [this](const Target &target) {
+        return !target.zone.isEmpty() && !m_placements.contains(target) && !m_inactive.contains(target);
+    };
+    const bool rebuildRows = hiddenChanged
+        && (std::any_of(hidden.begin(), hidden.end(), needsRow)
+            || std::any_of(m_hidden.begin(), m_hidden.end(), needsRow));
+    if (hiddenChanged) {
+        m_hidden = hidden;
+        m_clicked = {};
+    }
+    if (!rebuildRows && entries == m_entries && devices == m_devices && groups == m_groups) {
+        if (hiddenChanged) {
+            updateVisiblePlacements();
+            updateRows();
+        }
         updateHover(m_pointer);
         if (previousHover != hoverName()) {
             emit hoverChanged();
@@ -1018,6 +1149,11 @@ void LayoutEditor::clientChanged()
             for (auto mit = m_membership.cbegin(); mit != m_membership.cend(); ++mit) {
                 if (mit.key().device == id && !mit.key().zone.isEmpty() && !keys.contains(mit.key().zone)) {
                     keys.append(mit.key().zone);
+                }
+            }
+            for (const auto &target : std::as_const(m_hidden)) {
+                if (target.device == id && !target.zone.isEmpty() && !keys.contains(target.zone)) {
+                    keys.append(target.zone);
                 }
             }
             keys.sort();
@@ -1083,6 +1219,22 @@ void LayoutEditor::clientChanged()
             }
             continue;
         }
+        const auto reportedCount = zones.size();
+        if (detailed) {
+            const auto names = entry.value("zoneNames").toMap();
+            for (const auto &target : std::as_const(m_hidden)) {
+                if (target.device != id || target.zone.isEmpty()) {
+                    continue;
+                }
+                const auto reported = [&](const QJsonValue &zone) {
+                    return zone.toObject().value("id") == target.zone;
+                };
+                if (std::none_of(zones.constBegin(), zones.constEnd(), reported)) {
+                    zones.append(QJsonObject{{"id", target.zone},
+                        {"name", names.value(target.zone, target.zone).toString()}});
+                }
+            }
+        }
         QString foldKey;
         if (!zones.isEmpty()) {
             foldKey = deviceFoldKey(id);
@@ -1094,8 +1246,8 @@ void LayoutEditor::clientChanged()
             deviceRows[deviceRowIndex] = deviceRow;
         }
         QVariantList ungroupedZones;
-        for (const auto &value : zones) {
-            const auto zone = value.toObject();
+        for (qsizetype i = 0; i < zones.size(); ++i) {
+            const auto zone = zones.at(i).toObject();
             const Target key{id, zone.value("id").toString()};
             const auto name = zone.value("name").toString();
             const auto indices = zone.value("leds").toArray();
@@ -1114,7 +1266,8 @@ void LayoutEditor::clientChanged()
             if (!m_membership.contains(key)) {
                 ungroupedZones.append(zoneRow);
             }
-            if (empty && !m_membership.contains(key)) {
+            // A missing member has no geometry the connected plugin will accept.
+            if (i >= reportedCount || (empty && !m_membership.contains(key))) {
                 continue;
             }
             const auto seed = Layout::zonePlacementFromWhole(device, zone, whole);
@@ -1238,6 +1391,7 @@ void LayoutEditor::clientChanged()
     }
     m_deviceBaseRows = deviceRows;
     m_groupBaseRows = groupRows;
+    updateVisiblePlacements();
     updateRows();
     updateHover(m_pointer);
     if (previousHover != hoverName()) {
@@ -1246,6 +1400,7 @@ void LayoutEditor::clientChanged()
     auto remaining = m_selection;
     remaining.removeIf([&](const Target &t) {
         return !m_placements.contains(t) && !m_inactive.contains(t)
+            && !isWholeGroupSelected(m_membership.value(t), m_selection)
             && (selectionCount() > 1 || !t.zone.isEmpty()
             || (m_selectedPlaced && !entries.contains(t.device)));
     });
@@ -1262,7 +1417,7 @@ void LayoutEditor::clientChanged()
             }
         }
     }
-    if (remaining != m_selection || m_inactive.contains(m_selected)) {
+    if (remaining != m_selection || (m_membership.contains(m_selected) && !m_placements.contains(m_selected))) {
         if (remaining.isEmpty() && entries.contains(selected())) {
             setSelected(selected());
             return;
@@ -1370,19 +1525,19 @@ QList<QPointF> LayoutEditor::handlesFor(const Placement &p) const
 
 void LayoutEditor::cycle(int direction)
 {
-    if (!m_placements.isEmpty()) {
-        auto it = m_placements.lowerBound(m_selected);
+    if (!m_visible.isEmpty()) {
+        auto it = m_visible.lowerBound(m_selected);
         if (direction < 0) {
-            if (it == m_placements.begin()) {
-                it = m_placements.end();
+            if (it == m_visible.begin()) {
+                it = m_visible.end();
             }
             --it;
         } else {
-            if (it != m_placements.end() && it.key() == m_selected) {
+            if (it != m_visible.end() && it.key() == m_selected) {
                 ++it;
             }
-            if (it == m_placements.end()) {
-                it = m_placements.begin();
+            if (it == m_visible.end()) {
+                it = m_visible.begin();
             }
         }
         const auto target = it.key();
@@ -1444,7 +1599,7 @@ void LayoutEditor::fit()
         return;
     }
     QRectF bounds(0, 0, 1, 1);
-    for (auto it = m_placements.cbegin(); it != m_placements.cend(); ++it) {
+    for (auto it = m_visible.cbegin(); it != m_visible.cend(); ++it) {
         const auto &p = it.value();
         bounds |= isRing(it.key())
             ? QRectF(p.x, p.y, p.width, p.height)
@@ -1472,7 +1627,7 @@ QList<LayoutEditor::Target> LayoutEditor::hits(QPointF point) const
 {
     QList<Target> result;
     const auto local = normalized(point);
-    for (const auto &target : Layout::stackingOrder(m_placements, m_order)) {
+    for (const auto &target : Layout::stackingOrder(m_visible, m_order)) {
         const auto &p = m_placements.value(target);
         bool hit = false;
         if (isRing(target)) {
@@ -1561,10 +1716,11 @@ void LayoutEditor::manipulate(const QString &operation, double x, double y, bool
             }), true);
         } else if (operation == "rotate") {
             m_client->setItems(applyRingTransform(items, [&](Layout::Items next) {
-                return Layout::rotateItems(std::move(next), x, snap);
+                const auto pivot = Layout::map(selectionBox(), {.5, .5});
+                return Layout::rotateItems(std::move(next), x, snap, &pivot);
             }), true);
         } else if (operation == "scale") {
-            const auto anchor = Layout::map(Layout::bounds(visualItems(items)), {.5, .5});
+            const auto anchor = Layout::map(selectionBox(), {.5, .5});
             m_client->setItems(applyRingTransform(items, [&](Layout::Items next) {
                 return Layout::scaleItems(std::move(next), x, anchor);
             }), true);
@@ -1602,6 +1758,9 @@ void LayoutEditor::paint(QPainter *painter)
     // A label pinned to the canvas edge can land on the direction arrow.
     QList<QRectF> markers;
     for (const auto &target : std::as_const(m_selection)) {
+        if (!isVisibleOnCanvas(target)) {
+            continue;
+        }
         const auto dots = m_leds.value(target);
         if (!dots.isEmpty() && m_entries.value(target.device).toMap().value("connected", true).toBool()) {
             const auto first = pixel(dots.first());
@@ -1634,8 +1793,10 @@ void LayoutEditor::paint(QPainter *painter)
         painter->setPen(Qt::white);
         painter->drawText(pill, Qt::AlignCenter, elided);
     };
+    const auto visibleCount = std::count_if(m_selection.cbegin(), m_selection.cend(),
+        [this](const Target &target) { return isVisibleOnCanvas(target); });
     const auto selection = selectionBox();
-    if (selectionCount() > 1 && m_placements.contains(m_selected)) {
+    if (selectionCount() > 1 && visibleCount) {
         const QRectF rect(pixel({selection.x, selection.y}),
                           pixel({selection.x + selection.width, selection.y + selection.height}));
         painter->setBrush(Qt::NoBrush);
@@ -1644,7 +1805,7 @@ void LayoutEditor::paint(QPainter *painter)
         painter->setPen(QPen(Qt::white, 1, Qt::DashLine));
         painter->drawRect(rect);
     }
-    auto ids = Layout::stackingOrder(m_placements, m_order);
+    auto ids = Layout::stackingOrder(m_visible, m_order);
     // Keep the selection above overlapping boxes while preserving its own stacking order.
     QList<Target> selectedTargets;
     ids.removeIf([&](const Target &target) {
@@ -1764,7 +1925,7 @@ void LayoutEditor::paint(QPainter *painter)
                 firstLeds.append({dots, sampleColor(dots.first())});
             }
         }
-        if ((selectionCount() <= 1 || !m_compact)
+        if ((visibleCount <= 1 || !m_compact)
             && (selected ? box.intersects(boundingRect()) : !m_compact && boundingRect().contains(box.center()))) {
             const auto center = box.intersected(boundingRect()).center();
             double yOffset = -22.0;
@@ -1787,7 +1948,7 @@ void LayoutEditor::paint(QPainter *painter)
             }
         }
     }
-    if (m_placements.contains(m_selected)) {
+    if (visibleCount) {
         drawHandles(painter, selection);
     }
     for (const auto &led : std::as_const(firstLeds)) {
@@ -1890,7 +2051,7 @@ void LayoutEditor::mousePressEvent(QMouseEvent *event)
     const bool single = event->modifiers() & Qt::ControlModifier;
     const bool toggle = event->modifiers() & Qt::ShiftModifier;
     const bool adding = toggle && !hits.isEmpty() && !hits.contains(m_selected);
-    if (m_placements.contains(m_selected) && !single && !adding) {
+    if (hasVisibleSelection() && !single && !adding) {
         const auto cur = selectionBox();
         // Keep the center draggable even when the handles of a thin strip overlap.
         const auto center = pixel(Layout::map(cur, {0.5, 0.5}));
@@ -1944,7 +2105,7 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         update();
         return;
     }
-    if (m_gesture == Gesture::Idle || !m_placements.contains(m_selected) || !m_client) {
+    if (m_gesture == Gesture::Idle || !hasVisibleSelection() || !m_client) {
         return;
     }
     if (m_gesture == Gesture::Press) {
@@ -1971,7 +2132,7 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
             const double angle = std::remainder(qRadiansToDegrees(std::atan2(b.y(), b.x())
                                                 - std::atan2(a.y(), a.x())), 360.);
             m_client->setItems(applyRingTransform(m_origins, [&](Layout::Items next) {
-                return Layout::rotateItems(std::move(next), angle, snap);
+                return Layout::rotateItems(std::move(next), angle, snap, &center);
             }), false);
             return;
         }
@@ -1993,7 +2154,7 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
             }), false);
         } else {
             m_client->setItems(applyRingTransform(m_origins, [&](Layout::Items next) {
-                return Layout::resizeItems(std::move(next), m_edges, point - m_start, snap);
+                return Layout::resizeItems(std::move(next), m_edges, point - m_start, snap, &m_origin);
             }), false);
         }
         return;
@@ -2029,7 +2190,7 @@ void LayoutEditor::mouseReleaseEvent(QMouseEvent *event)
             const auto rect = QRectF(normalized(m_press), normalized(event->position())).normalized();
             QPolygonF area(rect);
             QList<Target> selection;
-            for (auto it = m_placements.cbegin(); it != m_placements.cend(); ++it) {
+            for (auto it = m_visible.cbegin(); it != m_visible.cend(); ++it) {
                 bool intersects = false;
                 if (isRing(it.key())) {
                     const auto &p = it.value();
@@ -2053,11 +2214,13 @@ void LayoutEditor::mouseReleaseEvent(QMouseEvent *event)
                     }
                 }
             }
-            setSelection(selection, selection.value(0));
+            const auto primary = std::find_if(selection.cbegin(), selection.cend(),
+                [this](const Target &target) { return isVisibleOnCanvas(target); });
+            setSelection(selection, primary == selection.cend() ? Target{} : *primary);
         }
         update();
     } else if (gesture == Gesture::Press) {
-        if (!m_next.isEmpty() && m_placements.contains(m_next)) {
+        if (isVisibleOnCanvas(m_next)) {
             selectTarget(m_next);
         }
         const auto under = hits(m_press);
@@ -2089,7 +2252,7 @@ void LayoutEditor::wheelEvent(QWheelEvent *event)
         return;
     }
     if (event->modifiers() & Qt::ControlModifier) {
-        if (!m_selected.isEmpty()) {
+        if (hasVisibleSelection()) {
             manipulate("scale", delta > 0 ? 1.05 : 1 / 1.05, 0, false);
         }
     } else {

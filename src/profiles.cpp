@@ -130,7 +130,8 @@ bool validProfile(const QJsonObject &profile, Layout *geometry = nullptr)
         || !Layout::fromJson(layout.value("placements").toObject(), &parsed, nullptr)
         || !Layout::zonesFromJson(layout.value("zones").toObject(), &parsed.zones, nullptr)
         || !parsed.loadGroups(layout)
-        || !parsed.loadOrder(layout)) {
+        || !parsed.loadOrder(layout)
+        || !parsed.loadHidden(layout)) {
         return false;
     }
     for (const QString field : {"placements", "zones", "names", "zoneNames"}) {
@@ -197,6 +198,11 @@ Profiles::Profiles() : m_directory(HostConfig::directory() + "/profiles")
         auto layout = profile.value("layout").toObject();
         layout.insert("placements", geometry.toJson());
         layout.insert("zones", geometry.zonesToJson());
+        if (!geometry.hidden.empty()) {
+            layout.insert("hidden", Layout::hiddenToJson(geometry.hidden));
+        } else {
+            layout.remove("hidden");
+        }
         profile.insert("layout", layout);
         m_profiles.insert(entry.completeBaseName(), profile);
     }
@@ -282,6 +288,13 @@ bool Profiles::matches(const QJsonObject &profile, const QJsonObject &output,
         }
     }
     if (relevant != geometry.value("groups").toObject()) {
+        return false;
+    }
+    Layout::Hidden currentHidden, savedHidden;
+    const auto accept = [&](const Layout::Target &target) { return known.contains(target.device); };
+    Layout::hiddenFromJson(layout.value("hidden"), &currentHidden, accept);
+    Layout::hiddenFromJson(geometry.value("hidden"), &savedHidden, accept);
+    if (currentHidden != savedHidden) {
         return false;
     }
     if (geometry.value("order") == layout.value("order")) {
@@ -383,5 +396,18 @@ void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObj
         }
         layout->insert("names", names);
         layout->insert("order", Layout::orderToJson(order));
+    }
+    // Validate the merged set as a whole before committing the profile.
+    // Silently truncating it could reveal devices added after the snapshot.
+    auto hidden = saved.value("hidden").toArray();
+    for (const auto &entry : layout->value("hidden").toArray()) {
+        if (!known.contains(entry.toObject().value("id"))) {
+            hidden.append(entry);
+        }
+    }
+    if (hidden.isEmpty()) {
+        layout->remove("hidden");
+    } else {
+        layout->insert("hidden", hidden);
     }
 }
