@@ -355,6 +355,85 @@ private slots:
         QCOMPARE(Layout::arrange(squeezed, {}, tight.keys()), squeezed);
     }
 
+    void hiddenSelectionLimitsScope()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}}, c{"c", {}}, d{"d", {}};
+        Layout::Items items{{a, {.1, .1, .2, .2}}, {b, {.2, .2, .2, .2}},
+                            {c, {.1, .1, .2, .2}}, {d, {.3, .3, .2, .2}}};
+        QCOMPARE(Layout::arrange(items, {}, {a, c}, {a, b}), items);
+        QCOMPARE(Layout::arrange(items, {}, {a, c}, {b, d}), items);
+        const Layout::Groups groups{{"pair", {"Pair", {b, d}}}};
+        QCOMPARE(Layout::arrange(items, groups, {a, c}, {a, b, d}), items);
+        QVERIFY(Layout::arrange(items, groups, {a, c}, {b, d}) != items);
+
+        // The single eligible item can still be brought back onto the canvas.
+        items[a].x = -.05;
+        auto expected = items;
+        expected[a].x = 0;
+        QCOMPARE(Layout::arrange(items, {}, {a, c}, {a, b}), expected);
+    }
+
+    void minimumScaleRoundTrip()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}};
+        const Layout::Items items{{a, {0, .88, .2, .04}},
+                                  {b, {-.16875000000000007, -.75, 1.7375, 2}}};
+        const auto once = Layout::arrange(items, {}, items.keys());
+        Layout restored;
+        const auto bytes = QJsonDocument(QJsonObject{{"a", Layout::json(once[a])},
+                                                     {"b", Layout::json(once[b])}}).toJson();
+        QVERIFY(Layout::fromJson(QJsonDocument::fromJson(bytes).object(), &restored, nullptr));
+        const Layout::Items reload{{a, restored.placements["a"]}, {b, restored.placements["b"]}};
+        QCOMPARE(Layout::arrange(reload, {}, reload.keys()), reload);
+        QCOMPARE(rectGapPx(visualRectPx(once[a], false), visualRectPx(once[b], false)), 10.);
+    }
+
+    void rotatedStripClearance()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}};
+        const Placement strip{.025, .49, .95, .02, 45};
+        Layout::Items items{{a, strip}, {b, strip}};
+        const auto once = Layout::arrange(items, {}, items.keys());
+        QVERIFY(!Layout::overlaps(once[a], once[b]));
+        QCOMPARE(once[a].width, strip.width);
+        QCOMPARE(once[b].width, strip.width);
+        QCOMPARE(Layout::arrange(once, {}, items.keys()), once);
+        items[a].x = -.025;
+        items[b].x = .075;
+        QCOMPARE(Layout::arrange(items, {}, items.keys()), items);
+    }
+
+    void fillRowsWhenOrderCannotFit()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}}, c{"c", {}}, d{"d", {}}, e{"e", {}};
+        const Layout::Items items{{a, {.1, .27, .54, .46}}, {b, {.2, .27, .54, .46}},
+                                  {c, {.4, .27, .37, .46}}, {d, {.5, .27, .37, .46}},
+                                  {e, {.8, .49, .02, .02}}};
+        const auto once = Layout::arrange(items, {}, items.keys());
+        QVERIFY(once[a].y < once[b].y);
+        QCOMPARE(once[a].y, once[c].y);
+        QCOMPARE(once[b].y, once[d].y);
+        QCOMPARE(once[e].y + .01, once[d].y + .23);
+        for (const auto &pair : {qMakePair(a, c), qMakePair(b, d), qMakePair(d, e)}) {
+            QCOMPARE(rectGapPx(visualRectPx(once[pair.first], false),
+                               visualRectPx(once[pair.second], false)), 10.);
+        }
+        QCOMPARE(Layout::arrange(once, {}, items.keys()), once);
+    }
+
+    void avoidControllerRowBreak()
+    {
+        const Layout::Target c{"c", {}}, z1{"ctrl", "1"}, z2{"ctrl", "2"}, d{"d", {}};
+        const Layout::Items items{{c, {.1, .1, .2, .1}}, {z1, {.4, .1, .2, .1}},
+                                  {z2, {.1, .5, .2, .1}}, {d, {.4, .5, .2, .1}}};
+        const auto once = Layout::arrange(items, {}, items.keys());
+        QCOMPARE(once[z1].y, once[z2].y);
+        QVERIFY(once[z1].x < once[z2].x);
+        QVERIFY(once[c].y < once[z1].y || once[c].x < once[z1].x);
+        QVERIFY(once[d].y > once[z2].y || once[d].x > once[z2].x);
+        QCOMPARE(Layout::arrange(once, {}, items.keys()), once);
+    }
+
     void randomizedRows()
     {
         using T = Layout::Target;
@@ -436,6 +515,73 @@ private slots:
                 }
                 occupied.append(box);
             }
+        }
+
+        // Exercise the paths that cannot shrink freely. Each fixture has a
+        // known full-size solution, so returning the input is not sufficient.
+        const T a{"a", {}}, b{"b", {}}, c{"c", {}}, d{"d", {}}, e{"e", {}};
+        const T z1{"ctrl", "1"}, z2{"ctrl", "2"};
+        for (int sample = 0; sample < 300; ++sample) {
+            const auto context = QString("Constrained sample %1").arg(sample);
+            Layout::Items items;
+            const bool strips = sample % 3 == 0;
+            double expectedGap = 10;
+            if (strips) {
+                const double w = .93 + .05 * unit(rng);
+                const double angle = 35 + 20 * unit(rng) + 90 * (rng() % 4);
+                const Placement p{.5 - w / 2, .49, w, .02, angle};
+                items = {{a, p}, {b, p}};
+            } else if (sample % 3 == 1) {
+                const double w = .52 + .04 * unit(rng);
+                const double h = .44 + .03 * unit(rng);
+                const double v = .33 + .035 * unit(rng);
+                // The last strip shares a row with a wide and a narrow device.
+                if (w + v + .02 + 2 * 10. / 320 > 1) {
+                    expectedGap = 2;
+                }
+                items = {{a, {.1, .5 - h / 2, w, h}}, {b, {.2, .5 - h / 2, w, h}},
+                         {c, {.4, .5 - h / 2, v, h}}, {d, {.5, .5 - h / 2, v, h}},
+                         {e, {.8, .49, .02, .02}}};
+            } else {
+                const double w = .23 + .07 * unit(rng);
+                items = {{a, {.1, .1, w, .1}}, {z1, {.5, .1, w, .1}},
+                         {z2, {.1, .5, w, .1}}, {b, {.5, .5, w, .1}}};
+            }
+            const auto once = Layout::arrange(items, {}, items.keys());
+            QVERIFY2(once != items, qPrintable(context));
+            Layout::Items restored;
+            for (const auto &t : items.keys()) {
+                const auto &p = once[t];
+                const auto bytes = QJsonDocument(Layout::json(p)).toJson(QJsonDocument::Compact);
+                QVERIFY2(Layout::placementFromJson(QJsonDocument::fromJson(bytes).object(),
+                    &restored[t], nullptr, !t.zone.isEmpty()), qPrintable(context));
+                QCOMPARE(p.width, items[t].width);
+                QCOMPARE(p.height, items[t].height);
+                QCOMPARE(p.rotation, items[t].rotation);
+                const auto box = visualRectPx(p, false);
+                QVERIFY2(QRectF(-1e-6, -1e-6, 320.000002, 200.000002).contains(box), qPrintable(context));
+                for (const auto &other : items.keys()) {
+                    if (other < t) {
+                        QVERIFY2(!Layout::overlaps(p, once[other]), qPrintable(context));
+                        if (!strips) {
+                            QVERIFY2(rectGapPx(box, visualRectPx(once[other], false)) >= expectedGap - 1e-6,
+                                     qPrintable(context));
+                        }
+                    }
+                }
+            }
+            if (strips) {
+                // Project the two parallel strips onto their common normal in pixel space.
+                const double angle = qDegreesToRadians(once[a].rotation);
+                const double x = std::sin(angle), y = -std::cos(angle);
+                const double offset = (once[b].x - once[a].x) * x + (once[b].y - once[a].y) * y;
+                const double gap = (std::abs(offset) - once[a].height) / std::hypot(x / 320, y / 200);
+                QVERIFY2(gap >= 9.9, qPrintable(context));
+            } else if (items.contains(z1)) {
+                QCOMPARE(once[z1].y, once[z2].y);
+            }
+            QCOMPARE(Layout::arrange(once, {}, once.keys()), once);
+            QCOMPARE(Layout::arrange(restored, {}, restored.keys()), restored);
         }
     }
 };

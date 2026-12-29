@@ -1536,6 +1536,46 @@ private slots:
         QVERIFY(warnings.isEmpty());
     }
 
+    void arrangeCache()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}}, c{"c", {}}, empty{"ctrl", "empty"};
+        LayoutEditor editor;
+        editor.m_placements = {{a, {.1, .1, .2, .32, 45}}, {b, {.1, .1, .2, .2}},
+                               {c, {.1, .1, .2, .2}}};
+        editor.updateVisiblePlacements();
+        const auto initial = editor.arrangeChanges();
+        QVERIFY(!initial.isEmpty());
+        editor.setListView("groups");
+        QVERIFY(editor.canArrange());
+        QVERIFY(editor.arrangeChanges().isSharedWith(initial));
+
+        editor.setSelection({a, b}, a);
+        QVERIFY(!editor.arrangeChanges().contains(c));
+        editor.m_hidden.insert(b);
+        editor.updateVisiblePlacements();
+        QVERIFY(!editor.canArrange());
+        editor.setSelection({}, {});
+        QVERIFY(editor.canArrange());
+        const auto beforeRing = editor.arrangeChanges();
+        editor.m_shapes.insert(a, {Shape::Kind::Ring});
+        editor.updateVisiblePlacements();
+        QVERIFY(editor.arrangeChanges() != beforeRing);
+        editor.m_groups.insert("pair", {"Pair", {a, empty}});
+        editor.m_inactive.insert(empty, {.4, .4, .1, .1});
+        editor.updateVisiblePlacements();
+        const auto grouped = editor.arrangeChanges();
+        QVERIFY(grouped.contains(empty));
+        editor.m_inactive[empty].x += .1;
+        editor.updateVisiblePlacements();
+        QVERIFY(editor.arrangeChanges() != grouped);
+        editor.m_groups.clear();
+        editor.updateVisiblePlacements();
+        QVERIFY(!editor.arrangeChanges().contains(empty));
+        editor.m_placements[c].width = .3;
+        editor.updateVisiblePlacements();
+        QCOMPARE(editor.arrangeChanges().value(c).width, .3);
+    }
+
     void arrangeAfterPendingShape()
     {
         addVirtual(0);

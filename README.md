@@ -192,11 +192,13 @@ Hidden items stay lit and move with their group. Press `Shift+V` or click
 
 Click **Arrange** or press `A` on the canvas to put devices and zones in rows.
 Select two or more objects to arrange just those around their current center.
-A group counts as one object and moves together. Arrange preserves rotations,
-names and splits, keeps zones of the same controller together and shrinks
-everything it moves by the same factor only when needed to fit. Hidden items
-stay in place unless they move with their group. Press
-`Ctrl+Z` to undo the whole arrangement.
+Hidden items count toward the selection but stay in place unless they move
+with a visible group. A group counts as one object and moves together.
+Arrange preserves rotations, names and splits, keeps zones of the same
+controller in one row when possible and shrinks everything it moves by the
+same factor only when needed to fit. If the current order cannot fit, a later
+item can fill a gap in an earlier row. Press `Ctrl+Z` to undo the whole
+arrangement.
 
 Open **Profiles** in the header to save the current setup, rename, duplicate
 or delete a profile. Use the arrow keys to select a profile and Enter to apply

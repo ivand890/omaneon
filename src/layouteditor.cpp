@@ -706,6 +706,8 @@ void LayoutEditor::sendToBack() { reorder(Layout::OrderAction::Back); }
 
 void LayoutEditor::updateVisiblePlacements()
 {
+    // All changes to geometry, inactive zones, groups, shapes and visibility flow through here.
+    m_arrangeChanges.reset();
     m_visible = m_placements;
     for (const auto &target : m_hidden) {
         m_visible.remove(target);
@@ -804,6 +806,9 @@ Layout::Items LayoutEditor::arrangeChanges() const
     if (m_visible.isEmpty()) {
         return {};
     }
+    if (m_arrangeChanges) {
+        return *m_arrangeChanges;
+    }
     Layout::Items all = m_placements;
     all.insert(m_inactive);
     const auto arranged = Layout::arrange(all, m_groups, m_visible.keys(), m_selection,
@@ -814,6 +819,7 @@ Layout::Items LayoutEditor::arrangeChanges() const
             changes.insert(it.key(), it.value());
         }
     }
+    m_arrangeChanges = changes;
     return changes;
 }
 
@@ -929,6 +935,7 @@ bool LayoutEditor::setSelection(QList<Target> targets, Target primary)
     const auto previousSelection = m_selection;
     const auto previousPrimary = m_selected;
     m_clicked = {};
+    m_arrangeChanges.reset();
     m_selection = targets;
     m_selected = primary;
     m_selectedPlaced = m_entries.contains(selected());

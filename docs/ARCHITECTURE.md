@@ -304,20 +304,30 @@ and respect every member's limits.
 
 `Layout::arrange` treats each group as one object, including its inactive
 members. Other objects are whole devices or individual split zones. Saved
-placements shown while unplugged participate. Empty zones only move with an
-visible group, and so do hidden items. Selecting at least two objects limits the operation to those
-objects and keeps their combined center as close as possible to its original
-position. Otherwise the result is centered on the canvas.
+placements shown while unplugged participate. Selecting at least two distinct
+objects limits the operation to that selection, even when some are hidden.
+Only visible objects take part. Empty zones and hidden members travel with
+a participating group. The result stays as close as possible to the original
+center of the participating selection, or uses the canvas center for a
+whole-canvas arrangement.
 
 The packer uses rotated polygon bounds, or the unrotated box for a ring whose
 angle sets the first LED. It reads rows from top to bottom and left to right,
-gathering each controller's ungrouped zones together. It tries the existing
-rows first, then checks alternative breaks in that order before reducing all
-sizes and offsets within groups by one common factor. A 10-pixel gap on the
-320 × 200 canvas drops to 2 pixels if minimum sizes require it. If even that
-cannot fit, placements stay unchanged. Objects in each row share a vertical
-center so the next run recovers the same rows. Roundoff alone never turns an
-automatic placement into an explicit one.
+gathering each controller's ungrouped zones together. It prefers full-size
+rows that keep those zones side by side, preserving existing row breaks
+where possible. It checks alternative breaks in reading order before reducing
+all sizes and offsets within groups by one common factor. The minimum and
+full-size checks allow the same rounding error. A 10-pixel gap on the
+320 × 200 canvas drops to 2 pixels if minimum sizes require it.
+
+If no ordered layout fits, the packer tries filling space at each row break
+with a later object. For two independent rectangles whose bounds still
+cannot fit, it tests a bounded set of horizontal and vertical offsets against
+the actual outlines in pixels. A pair already inside the canvas with enough
+clearance stays in place. If no candidate fits, placements stay unchanged.
+Objects in each packed row share a vertical center so the next run recovers
+the same rows. Roundoff alone never turns an automatic placement into an
+explicit one.
 
 ## Window
 
@@ -393,7 +403,9 @@ flattening selected groups, and Ctrl+Shift+G dissolves the selected groups.
 The `Arrange` button and canvas key `A` send only changed placements through
 `DaemonClient::setItems` in one atomic write and one undo step. This preserves
 stacking order, groups, names, split state, shapes, selection and the view.
-The button is disabled when there are no changes to make.
+The button is disabled when there are no changes to make. The editor reuses
+the computed changes for the action until the selection changes or it rebuilds
+visible placements after a layout, group, shape or visibility update.
 The list shows membership and highlights all selected rows. The inspector
 offers a name field for a group, stacking order actions
 (Bring to front, Bring forward, Send backward and Send to back, also bound to

@@ -533,6 +533,7 @@ struct ArrangeObject {
     QString controller;
     int band = 0;
     bool selected = false;
+    bool active = false;
 };
 
 QList<ArrangeObject> arrangeObjects(const Layout::Items &items, const Layout::Groups &groups,
@@ -545,12 +546,11 @@ QList<ArrangeObject> arrangeObjects(const Layout::Items &items, const Layout::Gr
     QList<ArrangeObject> objects;
     const auto add = [&](const Layout::Order &members) {
         ArrangeObject object;
-        bool active = false;
         for (const auto &target : members) {
             if (!items.contains(target)) {
                 continue;
             }
-            active |= visible.count(target) != 0;
+            object.active |= visible.count(target) != 0;
             object.selected |= selected.count(target) != 0;
             object.members.append(target);
             auto p = items.value(target);
@@ -559,8 +559,7 @@ QList<ArrangeObject> arrangeObjects(const Layout::Items &items, const Layout::Gr
             }
             object.box |= Layout::polygon(p).boundingRect();
         }
-        // Empty zones travel with a visible group but cannot start an object.
-        if (active) {
+        if (object.active || object.selected) {
             if (members.size() == 1 && !members.first().zone.isEmpty()) {
                 object.controller = members.first().device;
             }
@@ -571,9 +570,9 @@ QList<ArrangeObject> arrangeObjects(const Layout::Items &items, const Layout::Gr
         grouped.insert(group.members.begin(), group.members.end());
         add(group.members);
     }
-    for (const auto &target : visible) {
-        if (!grouped.count(target)) {
-            add({target});
+    for (auto it = items.cbegin(); it != items.cend(); ++it) {
+        if (!grouped.count(it.key()) && (visible.count(it.key()) || selected.count(it.key()))) {
+            add({it.key()});
         }
     }
     return objects;
@@ -627,15 +626,40 @@ struct Row {
     double cost = 0;
 };
 
+constexpr double FitExtent = 1 + 1e-12;
+
+bool sameController(const ArrangeObject &a, const ArrangeObject &b)
+{
+    return !a.controller.isEmpty() && a.controller == b.controller;
+}
+
 // For each prefix keep the shortest stack of rows that fits. Checking possible
 // last rows avoids unnecessary shrinking when a greedy wrap separates tall items.
-QList<Row> packRows(const QList<ArrangeObject> &objects, double scale, QPointF gap, bool keepBands)
+QList<Row> packRows(const QList<ArrangeObject> &objects, double scale, QPointF gap, bool keepBands,
+                    bool keepZones = false, double extent = FitExtent)
 {
-    // A row that just fit before scaling may come back a few ulps wider.
-    const double extent = scale == 1 ? 1 + 1e-12 : 1;
     QList<Row> rows(objects.size() + 1);
+    // An oversized controller must wrap, but other controllers may still fit intact.
+    if (keepZones) {
+        for (int first = 0; first < objects.size();) {
+            int end = first + 1;
+            double width = objects[first].box.width() * scale;
+            while (end < objects.size() && sameController(objects[first], objects[end])) {
+                width += objects[end++].box.width() * scale + gap.x();
+            }
+            if (width <= extent) {
+                for (int i = first + 1; i < end; ++i) {
+                    rows[i].totalHeight = 2;
+                }
+            }
+            first = end;
+        }
+    }
     for (int end = 1; end <= objects.size(); ++end) {
         Row &best = rows[end];
+        if (best.totalHeight > extent) {
+            continue;
+        }
         best.totalHeight = 2;
         double width = 0;
         double height = 0;
@@ -661,19 +685,132 @@ QList<Row> packRows(const QList<ArrangeObject> &objects, double scale, QPointF g
     }
     return rows;
 }
+
+// Only relax reading order when even the smallest ordered layout cannot fit.
+// Leave controller runs intact so readingOrder will recover the new order.
+QList<ArrangeObject> fillRows(QList<ArrangeObject> objects, double scale, QPointF gap)
+{
+    // Pull at most one later object across each break. The ordered packer
+    // can then choose the best breaks without disturbing the rest of the row.
+    double top = 0;
+    for (int first = 0; first < objects.size();) {
+        int end = first + 1;
+        double width = objects[first].box.width() * scale;
+        const auto fits = [&](int j) {
+            return width + gap.x() + objects[j].box.width() * scale <= FitExtent;
+        };
+        while (end < objects.size() && fits(end)) {
+            width += gap.x() + objects[end++].box.width() * scale;
+        }
+        if (end < objects.size() && !sameController(objects[end - 1], objects[end])) {
+            for (int j = end + 1; j < objects.size(); ++j) {
+                if (fits(j) && !sameController(objects[j - 1], objects[j])
+                    && (j + 1 == objects.size() || !sameController(objects[j], objects[j + 1]))) {
+                    objects.move(j, end++);
+                    break;
+                }
+            }
+        }
+        for (int i = first; i < end; ++i) {
+            objects[i].band = first;
+        }
+        first = end;
+        // Gaps alone bound the number of lookaheads even for thousands of tiny zones.
+        top += gap.y();
+        if (top >= 1) {
+            break;
+        }
+    }
+    return objects;
+}
+
+bool outlinesFit(const Placement &a, const Placement &b, double gap)
+{
+    const QRectF canvas(0, 0, 1, 1);
+    auto pa = Layout::polygon(a);
+    auto pb = Layout::polygon(b);
+    if (!canvas.contains(pa.boundingRect()) || !canvas.contains(pb.boundingRect())
+        || Layout::overlaps(a, b)) {
+        return false;
+    }
+    // For disjoint polygons the minimum distance runs from a vertex to an
+    // edge. Measure in pixels since rotation takes place in normalized space.
+    for (auto *polygon : {&pa, &pb}) {
+        for (auto &p : *polygon) {
+            p = {320 * p.x(), 200 * p.y()};
+        }
+    }
+    const auto clear = [gap](const QPolygonF &points, const QPolygonF &edges) {
+        for (const auto &p : points) {
+            for (int i = 0; i < edges.size(); ++i) {
+                const auto v = edges[(i + 1) % edges.size()] - edges[i];
+                const auto d = p - edges[i];
+                const double t = qBound(0., QPointF::dotProduct(d, v) / QPointF::dotProduct(v, v), 1.);
+                const auto delta = d - t * v;
+                if (QPointF::dotProduct(delta, delta) < gap * gap) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    return clear(pa, pb) && clear(pb, pa);
+}
+
+// Two long rotated strips can share most of their bounding boxes. Limit the
+// search to pairs of independent rectangles and a fixed set of translations.
+Layout::Items packOutlines(const QList<ArrangeObject> &objects, const Layout::Items &items,
+                           const Layout::Filter &isRing, QPointF center)
+{
+    if (objects.size() != 2 || objects[0].members.size() != 1 || objects[1].members.size() != 1) {
+        return items;
+    }
+    const auto &a = objects[0].members.first();
+    const auto &b = objects[1].members.first();
+    auto p = items.value(a);
+    auto q = items.value(b);
+    if ((isRing && (isRing(a) || isRing(b))) || outlinesFit(p, q, 2)) {
+        return items;
+    }
+    const auto size = objects[0].box.size().expandedTo(objects[1].box.size());
+    if (size.width() > 1 || size.height() > 1) {
+        return items;
+    }
+    for (double gap : {10., 2.}) {
+        for (int step = 1; step <= 32; ++step) {
+            const double fraction = step / 64.;
+            for (const auto &d : {QPointF((1 - size.width()) * fraction, 0),
+                                  QPointF(0, (1 - size.height()) * fraction)}) {
+                const auto margin = QPointF(size.width(), size.height()) / 2 + d;
+                const double x = qBound(margin.x(), center.x(), 1 - margin.x());
+                const double y = qBound(margin.y(), center.y(), 1 - margin.y());
+                p.x = x - d.x() - p.width / 2;
+                p.y = y - d.y() - p.height / 2;
+                q.x = x + d.x() - q.width / 2;
+                q.y = y + d.y() - q.height / 2;
+                if (outlinesFit(p, q, gap)) {
+                    auto result = items;
+                    result[a] = p;
+                    result[b] = q;
+                    return result;
+                }
+            }
+        }
+    }
+    return items;
+}
 }
 
 Layout::Items Layout::arrange(const Items &items, const Groups &groups, const Order &participants,
                               const Order &selection, const Filter &isRing)
 {
     auto objects = arrangeObjects(items, groups, participants, selection, isRing);
-    if (objects.isEmpty()) {
-        return items;
-    }
+    // Hidden selections still determine scope. Only active objects take up space.
     const auto selected = [](const ArrangeObject &o) { return o.selected; };
     const bool local = std::count_if(objects.cbegin(), objects.cend(), selected) >= 2;
-    if (local) {
-        objects.removeIf(std::not_fn(selected));
+    objects.removeIf([local](const ArrangeObject &o) { return !o.active || (local && !o.selected); });
+    if (objects.isEmpty()) {
+        return items;
     }
     readingOrder(objects);
 
@@ -689,30 +826,62 @@ Layout::Items Layout::arrange(const Items &items, const Groups &groups, const Or
     }
 
     double scale = 1;
-    QPointF gap(10. / 320, 10. / 200);
-    // Only reduce the gutter if the minimum sizes rule out the preferred gap.
-    if (packRows(objects, minimum, gap, false).isEmpty()) {
-        gap /= 5;
+    const auto center = local ? bounds.center() : QPointF(.5, .5);
+    const QPointF preferred(10. / 320, 10. / 200);
+    QPointF gap;
+    // Recheck both gaps for each new order, just as the next Arrange will.
+    const auto atMinimum = [&](const QList<ArrangeObject> &order) {
+        gap = preferred;
+        auto rows = packRows(order, minimum, gap, false);
+        if (rows.isEmpty()) {
+            gap /= 5;
+            rows = packRows(order, minimum, gap, false);
+        }
+        return rows;
+    };
+    auto smallest = atMinimum(objects);
+    if (smallest.isEmpty() && objects.size() > 2) {
+        for (const auto &spacing : {preferred, preferred / 5}) {
+            auto filled = fillRows(objects, minimum, spacing);
+            smallest = atMinimum(filled);
+            if (!smallest.isEmpty()) {
+                objects = filled;
+                break;
+            }
+        }
     }
-    auto rows = packRows(objects, scale, gap, true);
-    if (rows.isEmpty()) {
-        rows = packRows(objects, scale, gap, false);
+    if (smallest.isEmpty()) {
+        return packOutlines(objects, items, isRing, center);
+    }
+
+    const bool zones = std::adjacent_find(objects.cbegin(), objects.cend(), sameController) != objects.cend();
+    const auto fullSize = [&](bool keepZones) {
+        auto rows = packRows(objects, 1, gap, true, keepZones);
+        return rows.isEmpty() ? packRows(objects, 1, gap, false, keepZones) : rows;
+    };
+    auto rows = fullSize(zones);
+    if (rows.isEmpty() && zones) {
+        rows = fullSize(false);
     }
     if (rows.isEmpty()) {
         scale = minimum;
-        rows = packRows(objects, scale, gap, false);
-        if (rows.isEmpty()) {
-            return items;
-        }
+        rows = smallest;
         double high = 1;
         for (int i = 0; i < 40; ++i) {
             const double mid = (scale + high) / 2;
-            auto trial = packRows(objects, mid, gap, false);
+            // Keep the roundoff allowance in reserve for the next full-size check.
+            auto trial = packRows(objects, mid, gap, false, false, 1);
             if (trial.isEmpty()) {
                 high = mid;
             } else {
                 rows = trial;
                 scale = mid;
+            }
+        }
+        if (zones) {
+            const auto together = packRows(objects, scale, gap, false, true);
+            if (!together.isEmpty()) {
+                rows = together;
             }
         }
     }
@@ -722,7 +891,6 @@ Layout::Items Layout::arrange(const Items &items, const Groups &groups, const Or
         width = qMax(width, rows[end].width);
     }
     const double height = rows.last().totalHeight;
-    const auto center = local ? bounds.center() : QPointF(.5, .5);
     const double cx = width >= 1 ? .5 : qBound(width / 2, center.x(), 1 - width / 2);
     const double top = height >= 1 ? 0 : qBound(0., center.y() - height / 2, 1 - height);
     Items result = items;

@@ -188,6 +188,7 @@ private:
     bool canReorder(Layout::OrderAction action) const;
     void reorder(Layout::OrderAction action);
     Layout::Items arrangeChanges() const;
+    mutable std::optional<Layout::Items> m_arrangeChanges;
     void clientChanged();
     QPointer<Translator> m_translator;
     DaemonClient *m_client = nullptr;
