@@ -97,7 +97,11 @@ QJsonObject Layout::groupsToJson(const Groups &groups)
         for (const auto &target : it->members) {
             members.append(targetToJson(target));
         }
-        result.insert(it.key(), QJsonObject{{"name", it->name}, {"members", members}});
+        QJsonObject entry{{"name", it->name}, {"members", members}};
+        if (it->rotation != 0) {
+            entry.insert("rotation", it->rotation);
+        }
+        result.insert(it.key(), entry);
     }
     return result;
 }
@@ -110,14 +114,18 @@ bool Layout::groupsFromJson(const QJsonValue &value, Groups *out, const Filter &
     std::set<Target> used;
     for (auto it = object.begin(); it != object.end(); ++it) {
         const auto entry = it.value().toObject();
+        const auto rotation = entry.value("rotation");
         Group group{entry.value("name").toString(), {}};
         const auto members = entry.value("members").toArray();
-        if (out->size() >= MaxGroups || !id.match(it.key()).hasMatch() || entry.size() != 2
+        if (out->size() >= MaxGroups || !id.match(it.key()).hasMatch()
+            || entry.size() != (rotation.isUndefined() ? 2 : 3)
+            || (!rotation.isUndefined() && (!rotation.isDouble() || !std::isfinite(rotation.toDouble())))
             || !Profiles::validName(group.name) || group.name != group.name.trimmed()
             || members.size() < 2 || members.size() > MaxGroupSize
             || qsizetype(used.size()) + members.size() > MaxMembers) {
             continue;
         }
+        group.rotation = rotate({}, rotation.toDouble(), false).rotation;
         for (const auto &v : members) {
             Target target;
             if (!targetFromJson(v, &target) || used.count(target)
@@ -397,19 +405,37 @@ Layout::Order Layout::reorder(const Items &items, const Order &order,
     return result.size() <= MaxOrder ? result : order;
 }
 
-Placement Layout::bounds(const Items &items)
+Placement Layout::bounds(const Items &items, double rotation, const Filter &isRing)
 {
+    // Measure in the group's axes, then put only the center back in canvas space.
+    const double angle = qDegreesToRadians(rotation);
+    const double c = std::cos(angle), s = std::sin(angle);
     QRectF box;
-    for (const auto &p : items) {
+    for (auto it = items.begin(); it != items.end(); ++it) {
+        auto p = it.value();
+        if (rotation != 0) {
+            const auto center = map(p, {.5, .5});
+            p.x = c * center.x() + s * center.y() - p.width / 2;
+            p.y = c * center.y() - s * center.x() - p.height / 2;
+            p.rotation -= rotation;
+        }
+        // A ring's angle locates LED 0. Its round box travels with the center.
+        if (isRing && isRing(it.key())) {
+            p.rotation = 0;
+        }
         box |= polygon(p).boundingRect();
     }
-    return {box.x(), box.y(), box.width(), box.height(), 0};
+    if (rotation != 0) {
+        const auto center = box.center();
+        box.moveCenter({c * center.x() - s * center.y(), s * center.x() + c * center.y()});
+    }
+    return {box.x(), box.y(), box.width(), box.height(), rotation};
 }
 
-Layout::Items Layout::moveItems(Items items, QPointF delta, bool snap)
+Layout::Items Layout::moveItems(Items items, QPointF delta, bool snap, const Placement *referenceBox)
 {
     if (snap) {
-        const auto box = bounds(items);
+        const auto box = referenceBox ? *referenceBox : bounds(items);
         delta = {std::round((box.x + delta.x()) * 40) / 40 - box.x,
                  std::round((box.y + delta.y()) * 40) / 40 - box.y};
     }
@@ -431,8 +457,8 @@ Layout::Items Layout::resizeItems(const Items &items, QPointF edges, QPointF del
                                   const Placement *referenceBox)
 {
     const auto box = referenceBox ? *referenceBox : bounds(items);
-    const QPointF diagonal(edges.x() * box.width, edges.y() * box.height);
-    const auto anchor = map(box, {.5, .5}) - diagonal / 2;
+    const auto anchor = map(box, {.5 - edges.x() / 2, .5 - edges.y() / 2});
+    const auto diagonal = (map(box, {.5, .5}) - anchor) * 2;
     const auto lengthSquared = QPointF::dotProduct(diagonal, diagonal);
     if (lengthSquared == 0) {
         return items;
@@ -480,7 +506,7 @@ Layout::Items Layout::scaleItems(Items items, double factor, QPointF anchor)
 }
 
 Layout::Items Layout::rotateItems(Items items, double degrees, bool snap,
-                                  const QPointF *customPivot)
+                                  const QPointF *customPivot, double *applied)
 {
     const auto pivot = customPivot ? *customPivot : map(bounds(items), {.5, .5});
     if (snap) {
@@ -510,6 +536,9 @@ Layout::Items Layout::rotateItems(Items items, double degrees, bool snap,
         limitAngle(-d.x(), sign * d.y(), pivot.x() - low);
         limitAngle(d.y(), sign * d.x(), high - pivot.y());
         limitAngle(-d.y(), -sign * d.x(), pivot.y() - low);
+    }
+    if (applied) {
+        *applied = sign * qRadiansToDegrees(angle);
     }
     if (angle == 0) {
         return items;

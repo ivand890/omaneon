@@ -46,9 +46,10 @@ public:
     struct Group {
         QString name;
         QList<Target> members;
+        double rotation = 0;
         bool operator==(const Group &other) const
         {
-            return name == other.name && members == other.members;
+            return name == other.name && members == other.members && rotation == other.rotation;
         }
     };
     using Groups = QMap<QString, Group>;
@@ -85,13 +86,13 @@ public:
     static Order mergeOrder(const Items &items, Order stack, const Order &next);
     static Order reorder(const Items &items, const Order &order, const QList<Target> &selection,
                          OrderAction action, const Overlap &overlap = {}, const Hidden &hidden = {});
-    static Placement bounds(const Items &items);
-    static Items moveItems(Items items, QPointF delta, bool snap);
+    static Placement bounds(const Items &items, double rotation = 0, const Filter &isRing = {});
+    static Items moveItems(Items items, QPointF delta, bool snap, const Placement *referenceBox = nullptr);
     static Items resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap,
                              const Placement *referenceBox = nullptr);
     static Items scaleItems(Items items, double factor, QPointF anchor);
     static Items rotateItems(Items items, double degrees, bool snap,
-                             const QPointF *customPivot = nullptr);
+                             const QPointF *customPivot = nullptr, double *applied = nullptr);
     static Items arrange(const Items &items, const Groups &groups, const Order &participants,
                          const Order &selection = {}, const Filter &isRing = {});
     QMap<QString, Placement> placements;

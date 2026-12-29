@@ -977,7 +977,7 @@ ApplicationWindow {
                                         // Newly inserted delegates have no geometry until the next layout pass.
                                         // Keep their controls from catching a second click on the parent arrow.
                                         clip: true
-                                        enabled: !isSection && (!modelData.empty || canHide)
+                                        enabled: !isSection && (modelData.selectable || canHide)
                                         opacity: !isSection && !isGroup && modelData.state === "absent" ? 0.6 : 1.0
                                         Layout.fillWidth: true
                                         Layout.leftMargin: isIndented ? 18 : 0
@@ -1110,7 +1110,7 @@ ApplicationWindow {
                                                 Button {
                                                     id: mainRowButton
                                                     visible: !lightsDevItem.isSection
-                                                    enabled: !lightsDevItem.modelData.empty
+                                                    enabled: lightsDevItem.modelData.selectable
                                                     focus: enabled && visible
                                                     flat: true
                                                     Layout.fillWidth: true
@@ -1524,7 +1524,8 @@ ApplicationWindow {
                                         if (!event.isAutoRepeat) editor.arrange()
                                         break
                                     case Qt.Key_F2:
-                                        if (editor.selectionCount === 1 && editor.selectedZone) {
+                                        if (editor.selectionCount === 1 && editor.selectedZone
+                                                && editor.placement.width !== undefined) {
                                             if (win.compact) win.compactTab = "inspector"
                                             inspectorPanel.editZoneName()
                                         }

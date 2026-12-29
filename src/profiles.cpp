@@ -198,6 +198,9 @@ Profiles::Profiles() : m_directory(HostConfig::directory() + "/profiles")
         auto layout = profile.value("layout").toObject();
         layout.insert("placements", geometry.toJson());
         layout.insert("zones", geometry.zonesToJson());
+        if (!geometry.groups.isEmpty()) {
+            layout.insert("groups", Layout::groupsToJson(geometry.groups));
+        }
         if (!geometry.hidden.empty()) {
             layout.insert("hidden", Layout::hiddenToJson(geometry.hidden));
         } else {

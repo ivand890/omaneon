@@ -375,6 +375,7 @@ int runProfileTests(int argc, char **argv);
 int runShapeTests(int argc, char **argv);
 int runOrderTests(int argc, char **argv);
 int runHiddenTests(int argc, char **argv);
+int runGroupTests(int argc, char **argv);
 int runArrangeTests(int argc, char **argv);
 int runProductTests(int argc, char **argv);
 
@@ -407,7 +408,7 @@ int main(int argc, char **argv)
         {"LogitechG733Tests", runLogitechG733Tests},
         {"AudioTests", runAudioTests}, {"ScreenTests", runScreenTests}, {"EffectTests", runEffectTests},
         {"ProfileTests", runProfileTests}, {"ShapeTests", runShapeTests}, {"OrderTests", runOrderTests},
-        {"HiddenTests", runHiddenTests},
+        {"HiddenTests", runHiddenTests}, {"GroupTests", runGroupTests},
         {"ArrangeTests", runArrangeTests},
         {"InstallationTests", runInstallationTests}, {"ProductTests", runProductTests}
     };
@@ -437,6 +438,7 @@ int main(int argc, char **argv)
     result |= runShapeTests(argc, argv);
     result |= runOrderTests(argc, argv);
     result |= runHiddenTests(argc, argv);
+    result |= runGroupTests(argc, argv);
     result |= runArrangeTests(argc, argv);
     return result | runProductTests(argc, argv);
 }

@@ -3172,11 +3172,16 @@ private slots:
         editor->manipulate("resize", -0.3, -0.1, false);
         QTRY_COMPARE(call(socket, "layout.get").value("result").toObject()["virtual:0"]
                          .toObject()["rotation"], QJsonValue(30));
-        QTRY_VERIFY(QFile::exists(qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json"));
-        QFile layoutFile(qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json");
-        QVERIFY(layoutFile.open(QIODevice::ReadOnly));
-        const auto saved = QJsonDocument::fromJson(layoutFile.readAll()).object()["placements"].toObject();
-        QCOMPARE(saved["virtual:0"].toObject()["rotation"], QJsonValue(30));
+        // Undo may already have committed a file while the last layout.set is waiting to flush.
+        const auto savedRotation = [] {
+            QFile file(qEnvironmentVariable("OMANEON_CONFIG_DIR") + "/layout.json");
+            if (!file.open(QIODevice::ReadOnly)) {
+                return QJsonValue{};
+            }
+            const auto saved = QJsonDocument::fromJson(file.readAll()).object()["placements"].toObject();
+            return saved.value("virtual:0").toObject().value("rotation");
+        };
+        QTRY_COMPARE(savedRotation(), QJsonValue(30));
         client.selectEffect("gradient");
         QTRY_COMPARE(client.effect().value("id").toString(), QString("gradient"));
         QTest::qWait(150);
@@ -6309,7 +6314,7 @@ export function Shutdown() {}
         // + controller virtual:1 + virtual:2 + virtual:3 + virtual:4 + virtual:5 = 22.
         QCOMPARE(seenTargets.size(), 22);
 
-        // Verify zone member labels include controller name, empty zone is marked & disabled,
+        // Verify zone member labels include controller name, empty zone is marked & selectable only in a group,
         // and disconnected member is marked "Not connected".
         auto *ch1Member = findItem(window->contentItem(), "lightsZone-virtual:0-ch1");
         auto *ch2Member = findItem(window->contentItem(), "lightsZone-virtual:0-ch2");
@@ -6318,7 +6323,9 @@ export function Shutdown() {}
         QVERIFY(ch1Member && ch2Member && ch5Member && dev5Member);
         QCOMPARE(ch1Member->property("label").toString(), QString("Top fan · Nollie 8 v2"));
         QCOMPARE(ch2Member->property("label").toString(), QString("Channel 2 · Nollie 8 v2"));
-        QVERIFY(!ch5Member->isEnabled());
+        auto *ungroupedEmpty = item("lightsZone-virtual:0-ch6");
+        QVERIFY(ungroupedEmpty && !ungroupedEmpty->isEnabled());
+        QVERIFY(ch5Member->isEnabled());
         auto *ch5Acc = QAccessible::queryAccessibleInterface(ch5Member);
         QVERIFY(ch5Acc && ch5Acc->text(QAccessible::Name).contains("(empty)"));
         auto *dev5Acc = QAccessible::queryAccessibleInterface(dev5Member);
@@ -6379,6 +6386,15 @@ export function Shutdown() {}
         QVERIFY(!editor->isFolded("group:" + coolerId));
         QCOMPARE(coolerFoldAcc->text(QAccessible::Name), QString("Hide members for Cooler"));
         QTest::qWait(60);
+        clickItem("lightsZone-virtual:0-ch5");
+        QCOMPARE(editor->selectionCount(), 1);
+        QCOMPARE(editor->selectedZone(), "ch5");
+        QVERIFY(editor->selectedName().endsWith("Channel 5"));
+        QVERIFY(item("removeFromGroupButton")->isVisible());
+        for (const auto *name : {"placement-x", "inspectorShapeSection", "inspectorOrderSection",
+                                 "resetPlacementButton"}) {
+            QVERIFY(!item(name) || !item(name)->isVisible() || !item(name)->isEnabled());
+        }
         clickItem("lightsZone-virtual:0-ch2");
         QCOMPARE(editor->selectionCount(), 1);
         QCOMPARE(editor->selected(), QString("virtual:0"));
