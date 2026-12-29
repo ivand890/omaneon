@@ -5,6 +5,7 @@
 #include <QRegularExpression>
 #include "parameters.h"
 #include "outputcorrection.h"
+#include "shape.h"
 #include <cmath>
 
 Cli::Options Cli::parse(const QStringList &arguments)
@@ -94,6 +95,127 @@ Cli::Options Cli::parse(const QStringList &arguments)
                    && i + 1 < arguments.size() && !arguments[i + 1].startsWith("--")) {
             result.layoutAction = LayoutAction::Rename;
             result.zoneName = arguments[++i];
+        } else if (result.command == Command::Layout
+                   && argument == "shape"
+                   && result.layoutAction == LayoutAction::Default
+                   && result.device.isEmpty() && result.zone.isEmpty()
+                   && result.assignments.isEmpty()) {
+            result.layoutAction = LayoutAction::Shape;
+            QStringList positionals;
+            bool clear = false;
+            bool hasColumns = false;
+            int columns = 0;
+            bool zigzag = false;
+            bool reverse = false;
+            for (int j = i + 1; j < arguments.size(); ++j) {
+                const auto &arg = arguments[j];
+                if (arg == "--json" && !result.json) {
+                    result.json = true;
+                } else if (arg == "--zone" && result.zone.isEmpty() && j + 1 < arguments.size()
+                           && !arguments[j + 1].isEmpty()
+                           && !arguments[j + 1].startsWith('-')
+                           && !arguments[j + 1].contains('=')) {
+                    result.zone = arguments[++j];
+                } else if (arg == "--clear" && !clear) {
+                    clear = true;
+                } else if (arg == "--zigzag" && !zigzag) {
+                    zigzag = true;
+                } else if (arg == "--reverse" && !reverse) {
+                    reverse = true;
+                } else if (arg == "--columns" && !hasColumns && j + 1 < arguments.size()) {
+                    bool ok = false;
+                    const int n = arguments[++j].toInt(&ok);
+                    if (!ok || n < 1 || n > Shape::MaxColumns) {
+                        result.command = Command::Error;
+                        result.error = QCoreApplication::translate(
+                            "Cli", "Columns must be an integer from 1 to %1.")
+                            .arg(Shape::MaxColumns);
+                        return result;
+                    }
+                    hasColumns = true;
+                    columns = n;
+                } else if (!arg.startsWith('-') && !arg.contains('=') && positionals.size() < 2) {
+                    positionals.append(arg);
+                } else {
+                    result.command = Command::Error;
+                    result.error = QCoreApplication::translate("Cli", "Unexpected argument: %1").arg(arg);
+                    return result;
+                }
+            }
+            if (!positionals.isEmpty()) {
+                result.device = positionals.first();
+            }
+            const QString shapeType = positionals.size() >= 2 ? positionals[1] : QString();
+            if (result.device.isEmpty() && (!result.zone.isEmpty() || clear || hasColumns || zigzag || reverse)) {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Expected device id.");
+                return result;
+            }
+            if (clear) {
+                if (!shapeType.isEmpty() || hasColumns || zigzag || reverse) {
+                    result.command = Command::Error;
+                    result.error = QCoreApplication::translate(
+                        "Cli", "Cannot combine --clear with a shape or shape options.");
+                    return result;
+                }
+                result.shapeSet = true;
+                result.shape = Shape{}.toJson();
+                return result;
+            }
+            if (shapeType.isEmpty()) {
+                if (hasColumns || zigzag || reverse) {
+                    result.command = Command::Error;
+                    result.error = QCoreApplication::translate(
+                        "Cli", "Specify a shape when using shape options.");
+                    return result;
+                }
+                return result;
+            }
+            result.shapeSet = true;
+            if (shapeType == "line") {
+                if (hasColumns || zigzag || reverse) {
+                    result.command = Command::Error;
+                    result.error = QCoreApplication::translate(
+                        "Cli", "Line shape does not accept options.");
+                    return result;
+                }
+                result.shape = Shape{}.toJson();
+            } else if (shapeType == "ring" || shapeType == "frame") {
+                if (hasColumns) {
+                    result.command = Command::Error;
+                    result.error = QCoreApplication::translate(
+                        "Cli", "--columns is only valid with matrix.");
+                    return result;
+                }
+                if (zigzag) {
+                    result.command = Command::Error;
+                    result.error = QCoreApplication::translate(
+                        "Cli", "--zigzag is only valid with matrix.");
+                    return result;
+                }
+                Shape parsed;
+                parsed.kind = shapeType == "ring" ? Shape::Kind::Ring : Shape::Kind::Frame;
+                parsed.reverse = reverse;
+                result.shape = parsed.toJson();
+            } else if (shapeType == "matrix") {
+                if (!hasColumns) {
+                    result.command = Command::Error;
+                    result.error = QCoreApplication::translate(
+                        "Cli", "Matrix shape requires --columns.");
+                    return result;
+                }
+                Shape parsed;
+                parsed.kind = Shape::Kind::Matrix;
+                parsed.columns = columns;
+                parsed.zigzag = zigzag;
+                parsed.reverse = reverse;
+                result.shape = parsed.toJson();
+            } else {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate(
+                    "Cli", "Unknown shape: %1. Use line, ring, frame or matrix.").arg(shapeType);
+            }
+            return result;
         } else if (result.command == Command::Layout
                    && (argument == "reset" || argument == "zones"
                        || argument == "split" || argument == "rejoin")
@@ -491,6 +613,30 @@ QString Cli::humanLayoutZones(const QJsonObject &zones)
                 text += '\t' + QString::number(zone.value(field).toDouble());
             }
             text += '\n';
+        }
+    }
+    return text;
+}
+
+QString Cli::humanLayoutShapes(const QJsonObject &shapes)
+{
+    QString text = QCoreApplication::translate("Cli", "DEVICE\tZONE\tSHAPE") + '\n';
+    const auto formatShape = [](const QJsonValue &value) {
+        Shape parsed;
+        if (Shape::fromJson(value, &parsed)) {
+            return Shape::describe(parsed);
+        }
+        return Shape::kindName(Shape::Kind::Line);
+    };
+    for (auto it = shapes.begin(); it != shapes.end(); ++it) {
+        const auto entry = it.value().toObject();
+        if (entry.contains("zones")) {
+            const auto zones = entry.value("zones").toObject();
+            for (auto z = zones.begin(); z != zones.end(); ++z) {
+                text += it.key() + '\t' + z.key() + '\t' + formatShape(z.value()) + '\n';
+            }
+        } else {
+            text += it.key() + "\t-\t" + formatShape(entry.value("shape")) + '\n';
         }
     }
     return text;

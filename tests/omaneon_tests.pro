@@ -30,8 +30,8 @@ SOURCES += asus_tests.cpp
 SOURCES += logitech_g733_tests.cpp
 
 QT += opengl
-HEADERS += ../src/parameters.h ../src/effectrenderer.h ../src/layout.h ../src/sampler.h
-SOURCES += ../src/parameters.cpp ../src/effectrenderer.cpp ../src/layout.cpp ../src/sampler.cpp
+HEADERS += ../src/parameters.h ../src/effectrenderer.h ../src/layout.h ../src/shape.h ../src/sampler.h
+SOURCES += ../src/parameters.cpp ../src/effectrenderer.cpp ../src/layout.cpp ../src/shape.cpp ../src/sampler.cpp
 
 RESOURCES += ../src/resources.qrc
 
@@ -41,7 +41,7 @@ QT += gui-private
 HEADERS += ../src/settings.h ../src/profiles.h
 SOURCES += ../src/settings.cpp ../src/profiles.cpp
 
-SOURCES += product_tests.cpp profile_tests.cpp
+SOURCES += product_tests.cpp profile_tests.cpp shape_tests.cpp
 
 HEADERS += ../src/layouteditor.h
 SOURCES += ../src/layouteditor.cpp

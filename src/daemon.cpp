@@ -31,6 +31,9 @@
 
 static constexpr int MaxCustomNames = 1024;
 static constexpr int MaxNamesPerDevice = 256;
+static constexpr int MaxDeviceShapes = 1024;
+static constexpr int MaxZoneShapes = 1024;
+static constexpr int MaxShapesPerDevice = 256;
 
 // Each session owns a bounded interleaved mailbox. The capture thread only
 // copies; sanitizing, downmixing, silence detection, FFT and QML stay here.
@@ -103,6 +106,35 @@ static QJsonObject failure(const QJsonValue &id, const QString &code, const QStr
     return {{"id", id}, {"error", QJsonObject{{"code", code}, {"message", message}}}};
 }
 
+struct ZoneLabels
+{
+    QJsonObject editable;
+    QJsonObject remembered;
+};
+
+static ZoneLabels zoneLabels(const QJsonObject &device, const QJsonObject &saved,
+                             const ZoneLayout &layout, const QMap<QString, Shape> &shapes,
+                             const QJsonObject &custom)
+{
+    // A plugin can omit empty zones. Their labels still validate saved records on
+    // restart, but only currently reported zones may be edited while connected.
+    ZoneLabels labels;
+    for (const auto &value : device.value("zones").toArray()) {
+        const auto zone = value.toObject();
+        labels.editable.insert(zone.value("id").toString(), zone.value("name"));
+    }
+    labels.remembered = device.isEmpty() ? saved : labels.editable;
+    for (const auto &key : layout.placements.keys() + shapes.keys() + custom.keys()) {
+        if (!labels.remembered.contains(key)) {
+            labels.remembered.insert(key, saved.value(key).toString(key));
+        }
+    }
+    if (device.isEmpty()) {
+        labels.editable = labels.remembered;
+    }
+    return labels;
+}
+
 Daemon::Daemon(const QString &socketPath, QObject *parent)
     : Daemon(socketPath, nullptr, DeviceManager::pluginPaths(), parent)
 {
@@ -162,6 +194,61 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     if (!custom.isUndefined() && custom != m_customZoneNames) {
         m_layoutSettings.backup();
         qWarning().noquote() << tr("Invalid saved zone names. Keeping valid names and placements.");
+    }
+    const auto storedDeviceShapes = layoutState.value("shapes");
+    if (!storedDeviceShapes.isUndefined()) {
+        bool invalid = !storedDeviceShapes.isObject();
+        const auto obj = storedDeviceShapes.toObject();
+        const auto names = layoutState.value("names").toObject();
+        for (auto it = obj.begin(); it != obj.end(); ++it) {
+            Shape shape;
+            if (m_deviceShapes.size() < MaxDeviceShapes && !it.key().isEmpty()
+                && (names.value(it.key()).isString() || m_layout.placements.contains(it.key()))
+                && Shape::fromJson(it.value(), &shape) && !shape.isDefault()) {
+                m_deviceShapes.insert(it.key(), shape);
+            } else {
+                invalid = true;
+            }
+        }
+        if (invalid) {
+            m_layoutSettings.backup();
+            qWarning().noquote() << tr("Invalid saved device shapes. Keeping valid shapes and placements.");
+        }
+    }
+    const auto storedZoneShapes = layoutState.value("zoneShapes");
+    if (!storedZoneShapes.isUndefined()) {
+        bool invalid = !storedZoneShapes.isObject();
+        const auto obj = storedZoneShapes.toObject();
+        int shapeCount = 0;
+        for (auto it = obj.begin(); it != obj.end(); ++it) {
+            if (it.key().isEmpty() || !it.value().isObject() || it.value().toObject().isEmpty()) {
+                invalid = true;
+                continue;
+            }
+            const auto entries = it.value().toObject();
+            const auto known = layoutState.value("zoneNames").toObject().value(it.key()).toObject();
+            const auto placements = m_layout.zones.value(it.key()).placements;
+            QMap<QString, Shape> valid;
+            for (auto z = entries.begin(); z != entries.end(); ++z) {
+                Shape shape;
+                if (shapeCount < MaxZoneShapes && valid.size() < MaxShapesPerDevice
+                    && !z.key().isEmpty() && z.key().size() <= 64
+                    && (known.value(z.key()).isString() || placements.contains(z.key()))
+                    && Shape::fromJson(z.value(), &shape) && !shape.isDefault()) {
+                    valid.insert(z.key(), shape);
+                    ++shapeCount;
+                } else {
+                    invalid = true;
+                }
+            }
+            if (!valid.isEmpty()) {
+                m_zoneShapes.insert(it.key(), std::move(valid));
+            }
+        }
+        if (invalid) {
+            m_layoutSettings.backup();
+            qWarning().noquote() << tr("Invalid saved zone shapes. Keeping valid shapes and placements.");
+        }
     }
     m_devices = std::make_unique<DeviceManager>(enumerator, pluginPaths);
     const auto savedOutput = m_settings.state().value("output").toObject();
@@ -616,11 +703,14 @@ void Daemon::renderFrame()
             const auto id = device.value("id").toString();
             const Placement whole = m_layout.placement(id, devices);
             const auto zoneIt = m_layout.zones.constFind(id);
-            const bool split = zoneIt != m_layout.zones.cend() && zoneIt->split
-                && !device.value("zones").toArray().isEmpty();
+            const bool hasZones = !device.value("zones").toArray().isEmpty();
+            const bool split = zoneIt != m_layout.zones.cend() && zoneIt->split && hasZones;
             auto colors = m_frameSource ? m_frameSource(device)
-                : split ? Sampler::sampleZones(image, device, zoneIt->placements, whole)
-                        : Sampler::sample(image, device, whole);
+                : split ? Sampler::sampleZones(image, device, zoneIt->placements, whole,
+                                               m_zoneShapes.value(id))
+                        : (!hasZones && m_deviceShapes.contains(id))
+                              ? Sampler::sample(image, device, whole, m_deviceShapes.value(id))
+                              : Sampler::sample(image, device, whole);
             if (!m_corrections.contains(id)) {
                 auto values = m_output;
                 const auto overrides = m_output.value("devices").toObject().value(id).toObject();
@@ -783,9 +873,15 @@ void Daemon::registerMethods()
             const auto id = value.toObject().value("id").toString();
             effective.placements.insert(id, m_layout.placement(id, devices));
         }
-        // A zone can be named or placed without ever storing a whole placement.
+        // A device remembered only for its shape still needs a layout entry while unplugged.
+        for (const auto &id : m_deviceShapes.keys()) {
+            if (!effective.placements.contains(id)) {
+                effective.placements.insert(id, {});
+            }
+        }
+        // A zone can be named, shaped or placed without ever storing a whole placement.
         if (includeZones) {
-            for (const auto &id : zones.keys() + m_customZoneNames.keys()) {
+            for (const auto &id : zones.keys() + m_customZoneNames.keys() + m_zoneShapes.keys()) {
                 if (!effective.placements.contains(id)) {
                     effective.placements.insert(id, {});
                 }
@@ -806,19 +902,29 @@ void Daemon::registerMethods()
             auto entry = it.value().toObject();
             entry.insert("automatic", !m_layout.placements.contains(it.key()));
             bool connected = false;
+            bool hasZones = false;
             QString name = m_layoutSettings.state().value("names").toObject().value(it.key()).toString(it.key());
             for (const auto &value : devices) {
                 const auto device = value.toObject();
                 if (device.value("id") == it.key()) {
                     connected = true;
+                    hasZones = !device.value("zones").toArray().isEmpty();
                     name = device.value("name").toString();
+                    break;
                 }
             }
             entry.insert("name", name);
             entry.insert("connected", connected);
-            if (includeZones && (zones.contains(it.key()) || m_customZoneNames.contains(it.key()))) {
+            if (!hasZones && m_deviceShapes.contains(it.key())) {
+                entry.insert("shape", m_deviceShapes.value(it.key()).toJson());
+            }
+            if (includeZones && (zones.contains(it.key()) || m_customZoneNames.contains(it.key())
+                                 || m_zoneShapes.contains(it.key()))) {
                 entry.insert("zoneLayout", zones.value(it.key()));
                 entry.insert("customZoneNames", m_customZoneNames.value(it.key()));
+                if ((!connected || hasZones) && m_zoneShapes.contains(it.key())) {
+                    entry.insert("zoneShapes", zoneShapesJson(m_zoneShapes.value(it.key())));
+                }
                 if (!connected) {
                     entry.insert("zoneNames", m_layoutSettings.state().value("zoneNames")
                         .toObject().value(it.key()));
@@ -841,14 +947,25 @@ void Daemon::registerMethods()
         auto zoneNames = m_layoutSettings.state().value("zoneNames").toObject();
         auto candidate = m_layout;
         auto custom = m_customZoneNames;
+        auto candidateDeviceShapes = m_deviceShapes;
+        auto candidateZoneShapes = m_zoneShapes;
+        bool hasShapeChanges = false;
         const auto devices = m_devices->devices();
         for (auto it = entries.begin(); it != entries.end(); ++it) {
             const auto id = it.key();
             auto entry = it.value().toObject();
             const auto patch = entry.take("customZoneNames");
+            const auto deviceShapePatch = entry.take("shape");
+            const auto zoneShapePatch = entry.take("zoneShapes");
             const bool geometry = entry.size() == 2 && entry.contains("placement") && entry.contains("zones");
-            if (id.isEmpty() || (!patch.isUndefined() && patch.toObject().isEmpty())
-                || (!geometry && (patch.isUndefined() || !entry.isEmpty()))) {
+            if (id.isEmpty()
+                || (!patch.isUndefined() && (!patch.isObject() || patch.toObject().isEmpty()))
+                || (!zoneShapePatch.isUndefined()
+                    && (!zoneShapePatch.isObject() || zoneShapePatch.toObject().isEmpty()))
+                || (!deviceShapePatch.isUndefined() && !zoneShapePatch.isUndefined())
+                || (!geometry && (!entry.isEmpty()
+                    || (patch.isUndefined() && deviceShapePatch.isUndefined()
+                        && zoneShapePatch.isUndefined())))) {
                 reply({{}, "invalid_params", tr("Expected device layouts.")});
                 return;
             }
@@ -860,7 +977,8 @@ void Daemon::registerMethods()
                 }
             }
             if (device.isEmpty() && !m_layout.placements.contains(id) && !m_layout.zones.contains(id)
-                && !names.contains(id) && !zoneNames.contains(id)) {
+                && !names.contains(id) && !zoneNames.contains(id)
+                && !m_deviceShapes.contains(id) && !m_zoneShapes.contains(id)) {
                 reply({{}, "device_not_found", tr("Unknown device.")});
                 return;
             }
@@ -891,22 +1009,36 @@ void Daemon::registerMethods()
                     }
                 }
             }
-            if (parsed.isEmpty() && patch.isUndefined()) {
-                continue;
-            }
-            auto known = zoneNames.value(id).toObject();
-            if (!device.isEmpty()) {
-                known = {};
-                for (const auto &value : device.value("zones").toArray()) {
-                    const auto zone = value.toObject();
-                    known.insert(zone.value("id").toString(), zone.value("name"));
+            const auto [known, remembered] = zoneLabels(
+                device, zoneNames.value(id).toObject(), m_layout.zones.value(id),
+                m_zoneShapes.value(id), custom.value(id).toObject());
+            if (!deviceShapePatch.isUndefined()) {
+                hasShapeChanges = true;
+                const bool zoned = !device.isEmpty() ? !known.isEmpty()
+                    : (!known.isEmpty() || candidate.zones.contains(id)
+                       || custom.contains(id) || candidateZoneShapes.contains(id));
+                if (zoned) {
+                    reply({{}, "invalid_params", tr("Choose a zone for a device that declares zones.")});
+                    return;
                 }
-            } else {
-                for (const auto &key : m_layout.zones.value(id).placements.keys()) {
-                    if (!known.contains(key)) {
-                        known.insert(key, key);
+                if (deviceShapePatch.isNull()) {
+                    candidateDeviceShapes.remove(id);
+                } else {
+                    Shape parsedShape;
+                    QString shapeError;
+                    if (!Shape::fromJson(deviceShapePatch, &parsedShape, &shapeError)) {
+                        reply({{}, "invalid_params", shapeError});
+                        return;
+                    }
+                    if (parsedShape.isDefault()) {
+                        candidateDeviceShapes.remove(id);
+                    } else {
+                        candidateDeviceShapes.insert(id, parsedShape);
                     }
                 }
+            }
+            if (parsed.isEmpty() && patch.isUndefined() && zoneShapePatch.isUndefined()) {
+                continue;
             }
             if (known.isEmpty()) {
                 reply({{}, "invalid_params", tr("Device does not declare zones.")});
@@ -918,31 +1050,61 @@ void Daemon::registerMethods()
                     return;
                 }
             }
-            zoneNames.insert(id, known);
-            if (patch.isUndefined()) {
-                continue;
-            }
-            const auto changes = patch.toObject();
-            auto labels = custom.value(id).toObject();
-            for (auto z = changes.begin(); z != changes.end(); ++z) {
-                const auto name = z.value().toString();
-                if (z.key().isEmpty() || z.key().size() > 64 || !known.value(z.key()).isString()) {
-                    reply({{}, "invalid_params", tr("Unknown zone: %1").arg(z.key())});
-                    return;
+            zoneNames.insert(id, remembered);
+            if (!patch.isUndefined()) {
+                const auto changes = patch.toObject();
+                auto labels = custom.value(id).toObject();
+                for (auto z = changes.begin(); z != changes.end(); ++z) {
+                    const auto name = z.value().toString();
+                    if (z.key().isEmpty() || z.key().size() > 64 || !known.value(z.key()).isString()) {
+                        reply({{}, "invalid_params", tr("Unknown zone: %1").arg(z.key())});
+                        return;
+                    }
+                    if (z.value().isNull() || (z.value().isString() && name.isEmpty())) {
+                        labels.remove(z.key());
+                    } else if (Profiles::validName(name)) {
+                        labels.insert(z.key(), name.trimmed());
+                    } else {
+                        reply({{}, "invalid_params", tr("Use a zone name of 1 to 64 characters without control characters.")});
+                        return;
+                    }
                 }
-                if (z.value().isNull() || (z.value().isString() && name.isEmpty())) {
-                    labels.remove(z.key());
-                } else if (Profiles::validName(name)) {
-                    labels.insert(z.key(), name.trimmed());
+                if (labels.isEmpty()) {
+                    custom.remove(id);
                 } else {
-                    reply({{}, "invalid_params", tr("Use a zone name of 1 to 64 characters without control characters.")});
-                    return;
+                    custom.insert(id, labels);
                 }
             }
-            if (labels.isEmpty()) {
-                custom.remove(id);
-            } else {
-                custom.insert(id, labels);
+            if (!zoneShapePatch.isUndefined()) {
+                hasShapeChanges = true;
+                const auto changes = zoneShapePatch.toObject();
+                auto shapes = candidateZoneShapes.value(id);
+                for (auto z = changes.begin(); z != changes.end(); ++z) {
+                    if (z.key().isEmpty() || z.key().size() > 64 || !known.value(z.key()).isString()) {
+                        reply({{}, "invalid_params", tr("Unknown zone: %1").arg(z.key())});
+                        return;
+                    }
+                    if (z.value().isNull()) {
+                        shapes.remove(z.key());
+                    } else {
+                        Shape parsedShape;
+                        QString shapeError;
+                        if (!Shape::fromJson(z.value(), &parsedShape, &shapeError)) {
+                            reply({{}, "invalid_params", shapeError});
+                            return;
+                        }
+                        if (parsedShape.isDefault()) {
+                            shapes.remove(z.key());
+                        } else {
+                            shapes.insert(z.key(), parsedShape);
+                        }
+                    }
+                }
+                if (shapes.isEmpty()) {
+                    candidateZoneShapes.remove(id);
+                } else {
+                    candidateZoneShapes.insert(id, std::move(shapes));
+                }
             }
         }
         qsizetype count = 0;
@@ -950,6 +1112,18 @@ void Daemon::registerMethods()
             count += labels.toObject().size();
             if (labels.toObject().size() > MaxNamesPerDevice || count > MaxCustomNames) {
                 reply({{}, "invalid_params", tr("Too many custom zone names.")});
+                return;
+            }
+        }
+        if (candidateDeviceShapes.size() > MaxDeviceShapes) {
+            reply({{}, "invalid_params", tr("Too many device shapes.")});
+            return;
+        }
+        qsizetype zoneShapeCount = 0;
+        for (auto it = candidateZoneShapes.cbegin(); it != candidateZoneShapes.cend(); ++it) {
+            zoneShapeCount += it->size();
+            if (it->size() > MaxShapesPerDevice || zoneShapeCount > MaxZoneShapes) {
+                reply({{}, "invalid_params", tr("Too many zone shapes.")});
                 return;
             }
         }
@@ -988,11 +1162,152 @@ void Daemon::registerMethods()
                 return;
             }
         }
-        m_layout = std::move(candidate);
-        m_customZoneNames = custom;
-        saveLayout(names, zoneNames);
-        wake();
+        if (hasShapeChanges) {
+            if (!commitLayout(std::move(candidate), names, zoneNames, custom,
+                              candidateDeviceShapes, candidateZoneShapes)) {
+                reply({{}, "layout_io_error", tr("Cannot save layout changes.")});
+                return;
+            }
+        } else {
+            m_layout = std::move(candidate);
+            m_customZoneNames = custom;
+            saveLayout(names, zoneNames);
+            wake();
+        }
         reply({});
+    });
+    m_methods.insert("layout.setShape", [this](const QJsonObject &params, Reply reply) {
+        const auto id = params.value("id").toString();
+        if (!params.value("id").isString() || id.isEmpty() || !params.contains("shape")) {
+            reply({{}, "invalid_params", tr("Expected device id and shape.")});
+            return;
+        }
+        const bool hasZone = params.contains("zone");
+        const auto zoneId = params.value("zone").toString();
+        if (hasZone && (!params.value("zone").isString() || zoneId.isEmpty())) {
+            reply({{}, "invalid_params", tr("Expected zone id.")});
+            return;
+        }
+        Shape parsed;
+        if (!params.value("shape").isNull()) {
+            QString shapeError;
+            if (!Shape::fromJson(params.value("shape"), &parsed, &shapeError)) {
+                reply({{}, "invalid_params", shapeError});
+                return;
+            }
+        }
+        const auto devices = m_devices->devices();
+        auto names = m_layoutSettings.state().value("names").toObject();
+        auto zoneNames = m_layoutSettings.state().value("zoneNames").toObject();
+        QJsonObject connectedDevice;
+        for (const auto &value : devices) {
+            if (value.toObject().value("id") == id) {
+                connectedDevice = value.toObject();
+                break;
+            }
+        }
+        const bool found = !connectedDevice.isEmpty() || m_layout.placements.contains(id)
+            || m_layout.zones.contains(id) || names.contains(id) || zoneNames.contains(id)
+            || m_customZoneNames.contains(id) || m_deviceShapes.contains(id)
+            || m_zoneShapes.contains(id);
+        if (!found) {
+            reply({{}, "device_not_found", tr("Unknown device.")});
+            return;
+        }
+        if (!connectedDevice.isEmpty()) {
+            names.insert(id, connectedDevice.value("name"));
+        }
+        const auto [knownZones, remembered] = zoneLabels(
+            connectedDevice, zoneNames.value(id).toObject(), m_layout.zones.value(id),
+            m_zoneShapes.value(id), m_customZoneNames.value(id).toObject());
+        const bool zoned = !connectedDevice.isEmpty() ? !knownZones.isEmpty()
+            : (!knownZones.isEmpty() || m_layout.zones.contains(id)
+               || m_customZoneNames.contains(id) || m_zoneShapes.contains(id));
+        auto candidateLayout = m_layout;
+        auto candidateDeviceShapes = m_deviceShapes;
+        auto candidateZoneShapes = m_zoneShapes;
+        if (hasZone) {
+            if (!zoned) {
+                reply({{}, "invalid_params", tr("Device does not declare zones.")});
+                return;
+            }
+            if (zoneId.size() > 64 || !knownZones.value(zoneId).isString()) {
+                reply({{}, "invalid_params", tr("Unknown zone: %1").arg(zoneId)});
+                return;
+            }
+            zoneNames.insert(id, remembered);
+            const Shape previous = candidateZoneShapes.value(id).value(zoneId);
+            auto shapes = candidateZoneShapes.value(id);
+            if (parsed.isDefault()) {
+                shapes.remove(zoneId);
+            } else {
+                shapes.insert(zoneId, parsed);
+            }
+            if (shapes.isEmpty()) {
+                candidateZoneShapes.remove(id);
+            } else {
+                candidateZoneShapes.insert(id, std::move(shapes));
+            }
+            qsizetype total = 0;
+            for (auto it = candidateZoneShapes.cbegin(); it != candidateZoneShapes.cend(); ++it) {
+                total += it->size();
+                if (it->size() > MaxShapesPerDevice || total > MaxZoneShapes) {
+                    reply({{}, "invalid_params", tr("Too many zone shapes.")});
+                    return;
+                }
+            }
+            // Adjust the zone's own placement when choosing Ring, also while rejoined: a stored
+            // placement returns on the next split. Never touch the whole device's placement.
+            if (parsed.kind == Shape::Kind::Ring && previous.kind != Shape::Kind::Ring
+                && (candidateLayout.zones.value(id).split
+                    || candidateLayout.zones.value(id).placements.contains(zoneId))) {
+                Placement current;
+                if (candidateLayout.zones[id].placements.contains(zoneId)) {
+                    current = candidateLayout.zones[id].placements.value(zoneId);
+                } else if (!connectedDevice.isEmpty()) {
+                    const Placement whole = candidateLayout.placement(id, devices);
+                    QJsonObject zoneObj;
+                    for (const auto &value : connectedDevice.value("zones").toArray()) {
+                        if (value.toObject().value("id") == zoneId) {
+                            zoneObj = value.toObject();
+                            break;
+                        }
+                    }
+                    current = Layout::zonePlacementFromWhole(connectedDevice, zoneObj, whole);
+                } else {
+                    current = candidateLayout.placements.value(id);
+                }
+                candidateLayout.zones[id].placements.insert(
+                    zoneId, Shape::roundPlacement(current, true));
+            }
+        } else {
+            if (zoned) {
+                reply({{}, "invalid_params", tr("Choose a zone for a device that declares zones.")});
+                return;
+            }
+            const Shape previous = candidateDeviceShapes.value(id);
+            if (parsed.isDefault()) {
+                candidateDeviceShapes.remove(id);
+            } else {
+                candidateDeviceShapes.insert(id, parsed);
+            }
+            if (candidateDeviceShapes.size() > MaxDeviceShapes) {
+                reply({{}, "invalid_params", tr("Too many device shapes.")});
+                return;
+            }
+            if (parsed.kind == Shape::Kind::Ring && previous.kind != Shape::Kind::Ring) {
+                const Placement current = !connectedDevice.isEmpty()
+                    ? candidateLayout.placement(id, devices)
+                    : candidateLayout.placements.value(id);
+                candidateLayout.placements.insert(id, Shape::roundPlacement(current, false));
+            }
+        }
+        if (!commitLayout(std::move(candidateLayout), names, zoneNames, m_customZoneNames,
+                          candidateDeviceShapes, candidateZoneShapes)) {
+            reply({{}, "layout_io_error", tr("Cannot save layout changes.")});
+            return;
+        }
+        reply({hasZone ? deviceZonesJson(id, devices) : deviceLayoutJson(id, devices), {}, {}});
     });
     m_methods.insert("layout.zones", [this](const QJsonObject &params, Reply reply) {
         const auto devices = m_devices->devices();
@@ -1004,7 +1319,7 @@ void Daemon::registerMethods()
             }
             const auto id = idValue.toString();
             bool found = m_layout.zones.contains(id) || m_layout.placements.contains(id)
-                || m_customZoneNames.contains(id);
+                || m_customZoneNames.contains(id) || m_zoneShapes.contains(id);
             for (const auto &value : devices) {
                 found |= value.toObject().value("id") == id;
             }
@@ -1028,7 +1343,7 @@ void Daemon::registerMethods()
                 ids.insert(it.key());
             }
         }
-        for (const auto &id : m_customZoneNames.keys()) {
+        for (const auto &id : m_customZoneNames.keys() + m_zoneShapes.keys()) {
             ids.insert(id);
         }
         QJsonObject result;
@@ -1070,8 +1385,11 @@ void Daemon::registerMethods()
                 const auto zoneId = zone.value("id").toString();
                 deviceZoneNames.insert(zoneId, zone.value("name"));
                 if (!state.placements.contains(zoneId)) {
-                    state.placements.insert(
-                        zoneId, Layout::zonePlacementFromWhole(connectedDevice, zone, whole));
+                    Placement seeded = Layout::zonePlacementFromWhole(connectedDevice, zone, whole);
+                    if (m_zoneShapes.value(id).value(zoneId).kind == Shape::Kind::Ring) {
+                        seeded = Shape::roundPlacement(seeded, true);
+                    }
+                    state.placements.insert(zoneId, seeded);
                 }
             }
             zoneNames.insert(id, deviceZoneNames);
@@ -1087,7 +1405,7 @@ void Daemon::registerMethods()
             reply({deviceZonesJson(id, devices), {}, {}});
             return;
         }
-        if (m_layout.placements.contains(id)) {
+        if (m_layout.placements.contains(id) || m_deviceShapes.contains(id)) {
             reply({{}, "invalid_params", tr("Device does not declare zones.")});
             return;
         }
@@ -1102,16 +1420,15 @@ void Daemon::registerMethods()
         const auto id = idValue.toString();
         const auto devices = m_devices->devices();
         bool connected = false;
-        QString name = m_layoutSettings.state().value("names").toObject().value(id).toString(id);
         for (const auto &value : devices) {
             const auto device = value.toObject();
             if (device.value("id") == id) {
                 connected = true;
-                name = device.value("name").toString();
                 break;
             }
         }
-        if (!connected && !m_layout.placements.contains(id) && !m_layout.zones.contains(id)) {
+        if (!connected && !m_layout.placements.contains(id) && !m_layout.zones.contains(id)
+            && !m_deviceShapes.contains(id) && !m_zoneShapes.contains(id)) {
             reply({{}, "device_not_found", tr("Unknown device.")});
             return;
         }
@@ -1125,13 +1442,7 @@ void Daemon::registerMethods()
         const auto zoneNames = m_layoutSettings.state().value("zoneNames").toObject();
         saveLayout(names, zoneNames);
         wake();
-        const Placement whole = connected ? m_layout.placement(id, devices)
-                                          : m_layout.placements.value(id);
-        auto entry = Layout::json(whole);
-        entry.insert("automatic", !m_layout.placements.contains(id));
-        entry.insert("name", name);
-        entry.insert("connected", connected);
-        reply({entry, {}, {}});
+        reply({deviceLayoutJson(id, devices), {}, {}});
     });
     m_methods.insert("layout.set", [this](const QJsonObject &params, Reply reply) {
         const auto id = params.value("id").toString();
@@ -1146,7 +1457,8 @@ void Daemon::registerMethods()
             return;
         }
         const auto devices = m_devices->devices();
-        bool found = m_layout.placements.contains(id) || m_layout.zones.contains(id);
+        bool found = m_layout.placements.contains(id) || m_layout.zones.contains(id)
+            || m_deviceShapes.contains(id) || m_zoneShapes.contains(id);
         for (const auto &group : std::as_const(m_layout.groups)) {
             found |= group.members.contains({id, {}});
         }
@@ -1178,7 +1490,8 @@ void Daemon::registerMethods()
                     }
                 }
             } else {
-                zoneFound = m_layout.zones.value(id).placements.contains(zoneId);
+                zoneFound = m_layout.zones.value(id).placements.contains(zoneId)
+                    || m_zoneShapes.value(id).contains(zoneId);
             }
             if (!zoneFound) {
                 reply({{}, "invalid_params", tr("Unknown zone: %1").arg(zoneId)});
@@ -1232,7 +1545,7 @@ void Daemon::registerMethods()
                 }
             }
             if (connectedDevice.isEmpty() && !m_layout.placements.contains(id)
-                && !m_layout.zones.contains(id)) {
+                && !m_layout.zones.contains(id) && !m_zoneShapes.contains(id)) {
                 reply({{}, "device_not_found", tr("Unknown device.")});
                 return;
             }
@@ -1670,23 +1983,120 @@ QJsonObject Daemon::currentLayout() const
     return layoutState(stored.value("names").toObject(), stored.value("zoneNames").toObject());
 }
 
-QJsonObject Daemon::layoutState(const QJsonObject &names, const QJsonObject &zoneNames) const
+QJsonObject Daemon::zoneShapesJson(const QMap<QString, Shape> &shapes)
 {
-    QJsonObject state{{"version", 1}, {"placements", m_layout.toJson()}, {"names", names}};
-    if (!m_layout.groups.isEmpty()) {
-        state.insert("groups", Layout::groupsToJson(m_layout.groups));
+    QJsonObject result;
+    for (auto it = shapes.cbegin(); it != shapes.cend(); ++it) {
+        if (!it->isDefault()) {
+            result.insert(it.key(), it->toJson());
+        }
     }
-    const auto zones = m_layout.zonesToJson();
+    return result;
+}
+
+QJsonObject Daemon::buildLayoutState(const Layout &layout, const QJsonObject &names,
+                                     const QJsonObject &zoneNames,
+                                     const QJsonObject &customZoneNames,
+                                     const QMap<QString, Shape> &deviceShapes,
+                                     const QMap<QString, QMap<QString, Shape>> &zoneShapes)
+{
+    auto deviceNames = names;
+    QJsonObject state{{"version", 1}, {"placements", layout.toJson()}};
+    if (!layout.groups.isEmpty()) {
+        state.insert("groups", Layout::groupsToJson(layout.groups));
+    }
+    const auto zones = layout.zonesToJson();
     if (!zones.isEmpty()) {
         state.insert("zones", zones);
     }
     if (!zoneNames.isEmpty()) {
         state.insert("zoneNames", zoneNames);
     }
-    if (!m_customZoneNames.isEmpty()) {
-        state.insert("customZoneNames", m_customZoneNames);
+    if (!customZoneNames.isEmpty()) {
+        state.insert("customZoneNames", customZoneNames);
+    }
+    if (!deviceShapes.isEmpty()) {
+        QJsonObject shapes;
+        for (auto it = deviceShapes.cbegin(); it != deviceShapes.cend(); ++it) {
+            if (!it->isDefault()) {
+                shapes.insert(it.key(), it->toJson());
+                // Restoring automatic placement can remove the last reference to an unplugged device.
+                if (!deviceNames.value(it.key()).isString()) {
+                    deviceNames.insert(it.key(), it.key());
+                }
+            }
+        }
+        if (!shapes.isEmpty()) {
+            state.insert("shapes", shapes);
+        }
+    }
+    state.insert("names", deviceNames);
+    if (!zoneShapes.isEmpty()) {
+        QJsonObject allZones;
+        for (auto it = zoneShapes.cbegin(); it != zoneShapes.cend(); ++it) {
+            const auto entries = zoneShapesJson(it.value());
+            if (!entries.isEmpty()) {
+                allZones.insert(it.key(), entries);
+            }
+        }
+        if (!allZones.isEmpty()) {
+            state.insert("zoneShapes", allZones);
+        }
     }
     return state;
+}
+
+bool Daemon::commitLayout(Layout candidateLayout, const QJsonObject &names,
+                          const QJsonObject &zoneNames, const QJsonObject &customZoneNames,
+                          const QMap<QString, Shape> &deviceShapes,
+                          const QMap<QString, QMap<QString, Shape>> &zoneShapes)
+{
+    Layout::removeMembers(candidateLayout.groups, [&candidateLayout](const Layout::Target &target) {
+        return candidateLayout.zones.value(target.device).split == target.zone.isEmpty();
+    });
+    const auto state = buildLayoutState(candidateLayout, names, zoneNames, customZoneNames,
+                                        deviceShapes, zoneShapes);
+    if (!m_layoutSettings.commit(state, [] { return true; })) {
+        return false;
+    }
+    m_layout = std::move(candidateLayout);
+    m_customZoneNames = customZoneNames;
+    m_deviceShapes = deviceShapes;
+    m_zoneShapes = zoneShapes;
+    wake();
+    return true;
+}
+
+QJsonObject Daemon::layoutState(const QJsonObject &names, const QJsonObject &zoneNames) const
+{
+    return buildLayoutState(m_layout, names, zoneNames, m_customZoneNames,
+                            m_deviceShapes, m_zoneShapes);
+}
+
+QJsonObject Daemon::deviceLayoutJson(const QString &id, const QJsonArray &devices) const
+{
+    bool connected = false;
+    bool hasZones = false;
+    QString name = m_layoutSettings.state().value("names").toObject().value(id).toString(id);
+    for (const auto &value : devices) {
+        const auto device = value.toObject();
+        if (device.value("id") == id) {
+            connected = true;
+            hasZones = !device.value("zones").toArray().isEmpty();
+            name = device.value("name").toString();
+            break;
+        }
+    }
+    const Placement whole = connected ? m_layout.placement(id, devices)
+                                      : m_layout.placements.value(id);
+    auto entry = Layout::json(whole);
+    entry.insert("automatic", !m_layout.placements.contains(id));
+    entry.insert("name", name);
+    entry.insert("connected", connected);
+    if (!hasZones && m_deviceShapes.contains(id)) {
+        entry.insert("shape", m_deviceShapes.value(id).toJson());
+    }
+    return entry;
 }
 
 QJsonObject Daemon::deviceZonesJson(const QString &id, const QJsonArray &devices) const
@@ -1707,6 +2117,7 @@ QJsonObject Daemon::deviceZonesJson(const QString &id, const QJsonArray &devices
     const auto savedZoneNames = m_layoutSettings.state().value("zoneNames").toObject()
         .value(id).toObject();
     const auto custom = m_customZoneNames.value(id).toObject();
+    const auto shapes = m_zoneShapes.value(id);
     QJsonArray zonesArray;
     if (connected) {
         for (const auto &zoneValue : connectedDevice.value("zones").toArray()) {
@@ -1719,13 +2130,16 @@ QJsonObject Daemon::deviceZonesJson(const QString &id, const QJsonArray &devices
             entry.insert("id", zoneId);
             entry.insert("name", zone.value("name").toString());
             entry.insert("customName", custom.value(zoneId));
+            if (shapes.contains(zoneId)) {
+                entry.insert("shape", shapes.value(zoneId).toJson());
+            }
             entry.insert("size", zone.value("size").toArray());
             entry.insert("ledCount", zone.value("leds").toArray().size());
             entry.insert("automatic", !stored);
             zonesArray.append(entry);
         }
     } else {
-        auto keys = zoneState.placements.keys() + savedZoneNames.keys();
+        auto keys = zoneState.placements.keys() + savedZoneNames.keys() + shapes.keys();
         keys.removeDuplicates();
         keys.sort();
         for (const auto &key : keys) {
@@ -1733,6 +2147,9 @@ QJsonObject Daemon::deviceZonesJson(const QString &id, const QJsonArray &devices
             entry.insert("id", key);
             entry.insert("name", savedZoneNames.value(key).toString(key));
             entry.insert("customName", custom.value(key));
+            if (shapes.contains(key)) {
+                entry.insert("shape", shapes.value(key).toJson());
+            }
             entry.insert("size", QJsonArray{1, 1});
             entry.insert("ledCount", 0);
             entry.insert("automatic", !zoneState.placements.contains(key));
@@ -1895,6 +2312,8 @@ QJsonObject Daemon::snapshot(const QString &name) const
 {
     auto layout = currentLayout();
     layout.remove("customZoneNames");
+    layout.remove("shapes");
+    layout.remove("zoneShapes");
     QStringList known = m_deviceValues.keys() + m_output.value("devices").toObject().keys();
     for (const auto &field : {"placements", "zones"}) {
         known += layout.value(field).toObject().keys();
@@ -1907,11 +2326,12 @@ QJsonObject Daemon::snapshot(const QString &name) const
             known.append(member.device);
         }
     }
-    // An unplugged device remembered only for its zone names has no look to save.
+    // An unplugged device remembered only for its zone names or shapes has no look to save.
     for (const auto &field : {"names", "zoneNames"}) {
         auto entries = layout.value(field).toObject();
         for (const auto &id : entries.keys()) {
-            if (m_customZoneNames.contains(id) && !known.contains(id)) {
+            if ((m_customZoneNames.contains(id) || m_deviceShapes.contains(id)
+                 || m_zoneShapes.contains(id)) && !known.contains(id)) {
                 entries.remove(id);
             }
         }

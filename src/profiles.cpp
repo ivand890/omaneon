@@ -240,9 +240,15 @@ void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObj
     for (const QString field : {"placements", "zones", "names", "zoneNames"}) {
         const auto current = layout->value(field).toObject();
         auto entries = merge(current, saved.value(field).toObject());
-        // A profile saved before a rename may lack the plugin labels needed while unplugged.
+        // A profile saved before a rename or shape may lack the plugin labels needed while unplugged.
         if (field == "names" || field == "zoneNames") {
-            for (const auto &id : layout->value("customZoneNames").toObject().keys()) {
+            QSet<QString> keep;
+            for (const auto &key : {"customZoneNames", "shapes", "zoneShapes"}) {
+                for (const auto &id : layout->value(key).toObject().keys()) {
+                    keep.insert(id);
+                }
+            }
+            for (const auto &id : keep) {
                 if (field == "names" && current.contains(id)) {
                     entries.insert(id, current.value(id));
                 } else if (field == "zoneNames") {

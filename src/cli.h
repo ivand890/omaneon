@@ -13,7 +13,7 @@ enum class Command {
 };
 
 enum class LayoutAction {
-    Default, Reset, Zones, Split, Rejoin, Rename
+    Default, Reset, Zones, Split, Rejoin, Rename, Shape
 };
 
 struct Options {
@@ -23,6 +23,8 @@ struct Options {
     QString device;
     QString zone;
     QString zoneName;
+    bool shapeSet = false;
+    QJsonValue shape;
     bool reset = false;
     LayoutAction layoutAction = LayoutAction::Default;
     QString effect;
@@ -45,6 +47,7 @@ QString humanOutput(const QJsonObject &output);
 QString humanDevice(const QJsonObject &device);
 QString humanEffect(const QJsonValue &value);
 QString humanLayoutZones(const QJsonObject &zones);
+QString humanLayoutShapes(const QJsonObject &shapes);
 Options parse(const QStringList &arguments);
 inline constexpr const char *Version = "0.1.0";
 }

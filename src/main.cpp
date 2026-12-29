@@ -6,6 +6,7 @@
 #include "pipewireaudiosource.h"
 #include "portalscreensource.h"
 #include "daemonclient.h"
+#include "shape.h"
 #include "theme.h"
 #include "translator.h"
 #include <QGuiApplication>
@@ -357,6 +358,17 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
         }
         out << Cli::humanLayoutZones(zones) << Qt::flush;
     };
+    const auto printShapes = [&](const QJsonObject &shapes) {
+        QTextStream out(stdout);
+        if (options.json) {
+            out << QJsonDocument(shapes).toJson(QJsonDocument::Compact) << Qt::endl;
+            return;
+        }
+        out << Cli::humanLayoutShapes(shapes) << Qt::flush;
+    };
+    const auto shapeOrLine = [](const QJsonObject &entry) {
+        return entry.contains("shape") ? entry.value("shape").toObject() : Shape{}.toJson();
+    };
     const auto fail = [&](const QString &message) {
         QTextStream(stderr) << message << Qt::endl;
         app.exit(1);
@@ -375,6 +387,104 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
                 printZones(zones);
                 app.exit(0);
             });
+            return;
+        }
+        if (options.layoutAction == Cli::LayoutAction::Shape) {
+            client.request("layout.get", {{"includeZones", true}},
+                [&](const QJsonObject &layout, const QString &failure) {
+                    if (!failure.isEmpty()) {
+                        fail(failure);
+                        return;
+                    }
+                    client.request("layout.zones", {},
+                        [&, layout](const QJsonObject &zones, const QString &zoneFailure) {
+                            if (!zoneFailure.isEmpty()) {
+                                fail(zoneFailure);
+                                return;
+                            }
+                            QStringList ids = layout.keys();
+                            for (const auto &key : zones.keys()) {
+                                if (!ids.contains(key)) {
+                                    ids.append(key);
+                                }
+                            }
+                            const auto deviceZoneShapes = [&](const QString &deviceId) {
+                                QJsonObject map;
+                                for (const auto &entry : zones.value(deviceId).toObject().value("zones").toArray()) {
+                                    const auto zone = entry.toObject();
+                                    map.insert(zone.value("id").toString(), shapeOrLine(zone));
+                                }
+                                return map;
+                            };
+                            const auto deviceShapes = [&](const QString &deviceId) -> QJsonObject {
+                                const auto map = deviceZoneShapes(deviceId);
+                                // A remembered zone layout can outlive the plugin's last zone.
+                                if (map.isEmpty()) {
+                                    return {{"shape", shapeOrLine(layout.value(deviceId).toObject())}};
+                                }
+                                return {{"zones", map}};
+                            };
+                            if (!options.shapeSet && options.device.isEmpty()) {
+                                QJsonObject all;
+                                for (const auto &deviceId : ids) {
+                                    all.insert(deviceId, deviceShapes(deviceId));
+                                }
+                                printShapes(all);
+                                app.exit(0);
+                                return;
+                            }
+                            QString error;
+                            const auto id = Cli::resolveDevice(options.device, ids, &error);
+                            if (!error.isEmpty()) {
+                                fail(error);
+                                return;
+                            }
+                            if (!options.shapeSet) {
+                                if (!options.zone.isEmpty()) {
+                                    const auto zoneMap = deviceZoneShapes(id);
+                                    if (zoneMap.isEmpty()) {
+                                        fail(QObject::tr("Device does not declare zones."));
+                                        return;
+                                    }
+                                    if (!zoneMap.contains(options.zone)) {
+                                        fail(QObject::tr("Unknown zone: %1").arg(options.zone));
+                                        return;
+                                    }
+                                    printShapes({{id, QJsonObject{{"zones", QJsonObject{{options.zone, zoneMap.value(options.zone)}}}}}});
+                                    app.exit(0);
+                                    return;
+                                }
+                                printShapes({{id, deviceShapes(id)}});
+                                app.exit(0);
+                                return;
+                            }
+                            QJsonObject params{{"id", id}, {"shape", options.shape}};
+                            if (!options.zone.isEmpty()) {
+                                params.insert("zone", options.zone);
+                            }
+                            client.request("layout.setShape", params,
+                                [&, id](const QJsonObject &result, const QString &setErr) {
+                                    if (!setErr.isEmpty()) {
+                                        fail(setErr);
+                                        return;
+                                    }
+                                    if (!options.zone.isEmpty()) {
+                                        QJsonObject shape = Shape{}.toJson();
+                                        for (const auto &entry : result.value("zones").toArray()) {
+                                            const auto zone = entry.toObject();
+                                            if (zone.value("id") == options.zone) {
+                                                shape = shapeOrLine(zone);
+                                                break;
+                                            }
+                                        }
+                                        printShapes({{id, QJsonObject{{"zones", QJsonObject{{options.zone, shape}}}}}});
+                                    } else {
+                                        printShapes({{id, QJsonObject{{"shape", shapeOrLine(result)}}}});
+                                    }
+                                    app.exit(0);
+                                });
+                        });
+                });
             return;
         }
         client.request("layout.get", {}, [&](const QJsonObject &layout, const QString &failure) {
@@ -533,10 +643,11 @@ int layoutCommand(QCoreApplication &app, const Cli::Options &options)
                 params.insert("id", id);
             }
             if (!options.reset && !options.assignments.isEmpty() && error.isEmpty()) {
-                auto placement = layout.value(id).toObject();
-                placement.remove("automatic");
-                placement.remove("name");
-                placement.remove("connected");
+                const auto source = layout.value(id).toObject();
+                QJsonObject placement;
+                for (const auto &field : {"x", "y", "width", "height", "rotation"}) {
+                    placement.insert(field, source.value(field).toDouble());
+                }
                 for (const auto &assignment : options.assignments) {
                     const auto name = assignment.section('=', 0, 0);
                     bool ok = false;
@@ -743,6 +854,8 @@ int main(int argc, char *argv[])
                                           "output [--device id] [gamma=value saturation=value brightness=value "
                                           "red=value green=value blue=value] [--json] | "
                                           "layout [zones [device-id] | split <device-id> | rejoin <device-id> | "
+                                          "shape [device-id] [--zone zone-id] [line | ring | frame | matrix | --clear] "
+                                          "[--columns n] [--zigzag] [--reverse] | "
                                           "reset [device-id] [--zone zone-id] | "
                                           "<device-id> --zone zone-id --name <name> | "
                                           "[device-id] [--zone zone-id] [field=value ...]] [--json] | "

@@ -725,8 +725,10 @@ void DaemonClient::restoreLayout(const LayoutState &state)
     for (auto it = state.devices.begin(); it != state.devices.end(); ++it) {
         auto entry = it.value().toMap();
         const auto current = m_layout.value(it.key()).toMap();
-        entry.remove("customZoneNames");
-        for (const auto key : {"name", "connected", "zoneNames", "customZoneNames"}) {
+        for (const auto key : {"customZoneNames", "shape", "zoneShapes"}) {
+            entry.remove(key);
+        }
+        for (const auto key : {"name", "connected", "zoneNames", "customZoneNames", "shape", "zoneShapes"}) {
             if (current.contains(key)) {
                 entry.insert(key, current.value(key));
             }

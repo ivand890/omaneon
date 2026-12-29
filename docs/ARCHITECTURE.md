@@ -146,7 +146,7 @@ equally to the RGB average (integer division).
 Footprints clip to the canvas, with the nearest pixel as a fallback when no pixel
 center is covered. The window uses the same Layout geometry for polygons, hit tests, LED points,
 movement, anchored resizing and rotation. Polygons rotate in normalized canvas
-coordinates; LED points clamp to the canvas before footprint sampling.
+coordinates. Grid LED points clamp to the canvas before footprint sampling.
 Hits cycle in descending ID order on repeated clicks. The selection is painted
 last so its handles remain accessible. Cycling waits for release so a drag
 can move a device under another one. A window-local zoom and offset map
@@ -179,6 +179,45 @@ unrotated centers in `[-3, 4]` on both axes (whole-device placements keep
 survive LED-count changes (including to zero and back), daemon restarts and
 unplugged devices. Rejoining restores the device's whole placement (or
 automatic placement if none was stored).
+
+A zone, or a device without zones, can also have an LED shape (`line`, `ring`,
+`frame` or `matrix`) computed by Omaneon from the LED count without changing
+plugin-declared positions. `line` is the default and uses the plugin's grid
+verbatim, producing identical sampled colors to an unshaped device or zone.
+`ring` spaces LEDs evenly on a circle (clockwise from 12 o'clock, or
+counter-clockwise when `reverse` is true); `frame` spaces LEDs evenly along the
+inset outline of the rotated rectangle measured on the 320 × 200 canvas
+(clockwise from top-left, or counter-clockwise when `reverse` is true); and
+`matrix` arranges LEDs into rows of `columns` (1–8192) cells, optionally
+alternating row direction (`zigzag`) and/or reversing LED order (`reverse`).
+The placement's `rotation` sets the position of the first LED. A ring keeps its
+outline when rotated: only the LEDs move around it, because rotating its box in
+normalized coordinates would squash it on the non-square canvas. All shapes adapt
+automatically when the LED count changes, including 0 LEDs (no samples) and
+1 LED (centered with the full placement footprint).
+
+A frame normally sits half a footprint inside its placement. The inset leaves
+at least one pixel between opposite edges, or half the short side when the
+placement is thinner than two pixels. Each
+footprint spans one LED interval along the resulting perimeter. Multi-LED
+frames keep distinct centers even beyond the canvas edge. The sampler clips
+their footprints to the canvas and falls back to the nearest pixel for an
+empty footprint.
+
+`Shape::samples` computes normalized centers and rotated footprint half-axes
+for the sampler and the window's LED dots. `Sampler` caches prepared pixel
+footprints per `(shape, ledCount, placement, canvasSize)` in a bounded LRU
+cache so steady frames avoid repeated
+trigonometry. A shaped zone is always sampled through its shape while its
+device is split, including when its placement has not moved from the seeded
+whole-grid rectangle. Choosing `ring` adjusts the placement around its center
+(`Shape::roundPlacement`) so it is round on the 320 × 200 canvas. For an unsplit
+zone the whole device's placement stays untouched: a zone placement stored by an
+earlier split is adjusted at once, otherwise the adjustment applies when the
+zone receives its placement on first split. Rejoining keeps zone shapes for the next split.
+Shapes describe hardware, like LED counts and custom zone names, so
+`layout.reset` preserves them and profiles never capture, restore or compare
+them.
 
 The window paints the preview, outlines, labels, handles and LED dots in one
 LayoutEditor QQuickPaintedItem. QML owns shortcuts and numeric controls; C++
@@ -513,13 +552,14 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}`. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout` and `customZoneNames` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` wraps this result as `{devices, groups}` and includes unplugged automatic members |
-| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply a `customZoneNames` patch alone or alongside both geometry fields. Optional `groups` replaces the complete group map atomically with the device edits. With groups, `devices` may be empty. Returns `{}` |
-| `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, customName?, size, ledCount, x, y, width, height, rotation, automatic}]}` |
-| `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement) and returns its zone entry |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` wraps this result as `{devices, groups}` and includes unplugged automatic members |
+| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply `customZoneNames`, `shape` (for devices without zones) or `zoneShapes` (for zoned devices) patches alone or alongside both geometry fields; shape changes commit atomically to `layout.json`. Optional `groups` replaces the complete group map atomically with the device edits. With groups, `devices` may be empty. Returns `{}` |
+| `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, customName?, shape?, size, ledCount, x, y, width, height, rotation, automatic}]}` |
+| `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement, rounded when a zone has shape `ring`) and returns its zone entry |
 | `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
 | `layout.set` | Params: `{id, zone?, placement: {x, y, width, height, rotation}}`; sets a whole device or one zone and returns the normalized placement |
-| `layout.reset` | Params: `{id?, zone?}`; resets one zone, one device (and its zone state), or all devices; returns `{}` |
+| `layout.setShape` | Params: `{id, zone?, shape}` where `shape` is `{type: "line"}`, `{type: "ring"\|"frame", reverse?}`, `{type: "matrix", columns, zigzag?, reverse?}` or `null` to clear; adjusts placement around its center when choosing `ring` (on a zone with its own placement or an unzoned device), commits shape and placement in one atomic write, and returns the updated zone or device entry |
+| `layout.reset` | Params: `{id?, zone?}`; resets one zone, one device (and its zone state), or all devices; preserves custom zone names and shapes; returns `{}` |
 | `profile.list` | All profile methods return the list and active state described below |
 | `profile.save` | `{name, replace?: boolean}` saves the current setup and activates it |
 | `profile.apply` | `{name}` restores and activates the saved setup |
@@ -580,6 +620,7 @@ Uptime is monotonic whole seconds since listening started.
 | `profile_exists` | Name already taken, including save without explicit `replace: true` |
 | `invalid_profile` | The saved effect or its parameters or layout cannot be applied |
 | `profile_io_error` | The daemon could not persist the operation |
+| `layout_io_error` | The daemon could not persist an atomic layout/shape update |
 | `device_not_found` | No device with the supplied ID |
 | `device_unavailable` | Device is starting, absent, failed, stopping, or its parameter queue is full |
 
@@ -631,6 +672,7 @@ placement, all supporting `--json`:
 - `omaneon layout rejoin <device-id> [--json]` — rejoin a device to its whole placement
 - `omaneon layout <device-id> --zone <zone-id> [field=value ...] [--json]` — show or place one zone
 - `omaneon layout <device-id> --zone <zone-id> --name "Top fans" [--json]` — rename a zone, or use `--name ""` to clear it
+- `omaneon layout shape [device-id] [--zone <zone-id>] [line | ring | frame | matrix | --clear] [--columns <n>] [--zigzag] [--reverse] [--json]` — show, set or clear the LED shape of a zone or of a device without zones
 - `omaneon layout reset <device-id> --zone <zone-id> [--json]` — reset one zone
 
 ## Lighting profiles
@@ -657,15 +699,15 @@ The daemon reads `profiles/<id>.json` on startup. The ID is a generated UUID
 in 32 lowercase hexadecimal digits. The version 1 object contains `version`,
 `name`, `effect` (ID), `parameters` (property to value, including theme keys
 for all linked colors), `output` (as in `output.get`), `layout` (as in
-`layout.json` except for `customZoneNames`) and `knownDevices` (array of device IDs connected or with
+`layout.json` except for `customZoneNames`, `shapes` and `zoneShapes`) and `knownDevices` (array of device IDs connected or with
 stored settings at capture time). Plugin parameter values and remembered
 values of other effects stay in `state.json`. The optional `activeProfile`
 field there holds only the selected ID. Startup restores the current setup
 independently of the snapshot, preserving unsaved changes.
 
-Custom zone names describe the hardware. Profiles never capture, restore
-or compare them. Applying a profile keeps current names and their remembered
-plugin labels, even for an unplugged controller.
+Custom zone names and LED shapes describe the hardware. Profiles never capture,
+restore or compare them. Applying a profile keeps current names, shapes and
+their remembered plugin labels, even for an unplugged controller.
 
 Apply restores the whole layout and correction overrides for each known ID,
 including unplugged devices. Missing entries mean automatic placement,
@@ -693,15 +735,24 @@ can still manage the profile.
 set, otherwise `$XDG_CONFIG_HOME/omaneon` or `~/.config/omaneon`. The top-level
 fields are `version`, `activeEffect`, `effects` (effect ID → parameter values),
 and `devices` (device ID → plugin parameter values). Layout uses the same Settings storage implementation in `layout.json`, with
-`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
-`zoneNames` remembers plugin labels. `customZoneNames` stores only user
-overrides, up to 256 per device and 1024 total. Placement resets, changes
-to LED counts and rejoining a device leave the overrides intact.
-Existing `layout.json` files without `zones` load without loss. Disconnected
+`{version: 1, placements: {deviceId: {x, y, width, height, rotation}}, names: {...}, zones?: {deviceId: {split, placements: {zoneId: {...}}}}, zoneNames?: {deviceId: {zoneId: name}}, customZoneNames?: {deviceId: {zoneId: name}}, shapes?: {deviceId: shape}, zoneShapes?: {deviceId: {zoneId: shape}}, groups?: {groupId: {name, members: [{id, zone?}]}}}`.
+`zoneNames` remembers plugin labels, including those for temporarily missing
+zones with a saved placement, shape or custom name. A connected device only
+accepts edits to zones it currently reports. `customZoneNames` stores only user
+overrides, up to 256 per device and 1024 total. `shapes` stores non-default
+shapes for devices without zones (up to 1024), and `zoneShapes` stores
+non-default zone shapes (up to 256 per device and 1024 total). Both records
+can coexist for one ID. The CLI shows the zone shapes when the connected
+device reports zones and the whole-device shape otherwise. A saved whole-device
+shape retains a device name, falling back to the ID for an unnamed unplugged
+device. Placement resets, changes to LED counts and rejoining a device leave
+the overrides and shapes intact.
+Existing `layout.json` files without `zones`, `shapes` or `zoneShapes` load
+without loss. Disconnected
 device and zone placements are retained. Invalid layout files are renamed
 to `layout.json.bad`; automatic bands are then used. Invalid `zones` entries log a
 warning and are skipped; the valid ones are kept and the original file is copied
-to `layout.json.bad`. The same recovery applies to corrupt groups and custom zone names. Each group
+to `layout.json.bad`. The same recovery applies to corrupt groups, custom zone names and shapes. Each group
 ID is 32 lowercase hexadecimal digits and the trimmed name has 1–64 Unicode
 characters without control characters. There are at most 128 groups, 2–256
 distinct targets per group and 1024 members total. A member supplies its
