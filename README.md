@@ -121,7 +121,7 @@ failure; invalid CLI syntax exits 2. Doctor has its own 0/1 result.
 Save a setup with `omaneon profile save "Evening light"`. Use
 `omaneon profile apply "Evening light"` in a keybinding to return to it.
 A profile captures the current effect, its parameters and theme links,
-output correction, device placements, split zones and groups. Hardware settings
+output correction, device placements, split zones, stacking order and groups. Hardware settings
 such as LED counts, custom zone names and remembered values of other effects stay separate.
 Devices added later keep their own placements and correction overrides.
 
@@ -161,7 +161,11 @@ placements unchanged. Resetting placements keeps membership. Splitting removes
 the whole device from its group, and rejoining removes its zones. Groups with
 fewer than two members disappear.
 
-Click the same spot again to select an item underneath. Double-click to reset
+Click the same spot again to select an item underneath. Use **Bring to front**,
+**Bring forward**, **Send backward** and **Send to back** in the inspector (or
+`Ctrl+]` / `Ctrl+[` and `Ctrl+Shift+]` / `Ctrl+Shift+[` on the canvas) to
+reorder overlapping devices, zones, groups or multiple selections without
+changing sampled colors. Double-click to reset
 the selection. Zoom and pan affect only the window.
 Use **Fit** to see the entire canvas and any overhanging devices. Press `?` for shortcuts.
 
@@ -202,6 +206,10 @@ the active profile. Applying any profile discards those changes.
 | Arrange | ] | Rotate clockwise 15° |
 | Arrange | Alt+[ | Rotate counter-clockwise 1° |
 | Arrange | Alt+] | Rotate clockwise 1° |
+| Arrange | Ctrl+] | Bring forward |
+| Arrange | Ctrl+[ | Send backward |
+| Arrange | Ctrl+Shift+] | Bring to front |
+| Arrange | Ctrl+Shift+[ | Send to back |
 | Arrange | W | Shrink width |
 | Arrange | Shift+W | Grow width |
 | Arrange | H | Shrink height |
@@ -234,7 +242,7 @@ overridden by `OMANEON_CONFIG_DIR`.
 | File | Contents |
 |---|---|
 | `state.json` | Saved effect selection, per-effect values, device parameters and output correction |
-| `layout.json` | Remembered device and zone placements, custom zone names, split state and groups |
+| `layout.json` | Remembered device and zone placements, custom zone names, split state, stacking order and groups |
 | `profiles/<id>.json` | One named lighting setup per file |
 | `config.json` | Optional host configuration; settings below apply on daemon restart |
 

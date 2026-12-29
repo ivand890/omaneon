@@ -147,8 +147,9 @@ Footprints clip to the canvas, with the nearest pixel as a fallback when no pixe
 center is covered. The window uses the same Layout geometry for polygons, hit tests, LED points,
 movement, anchored resizing and rotation. Polygons rotate in normalized canvas
 coordinates. Grid LED points clamp to the canvas before footprint sampling.
-Hits cycle in descending ID order on repeated clicks. The selection is painted
-last so its handles remain accessible. Cycling waits for release so a drag
+Hits cycle in top-to-bottom stacking order on repeated clicks (descending ID order
+for items without a stored order, below those that have one). The selection is painted
+last (preserving its members' relative stacking order) so its handles remain accessible. Cycling waits for release so a drag
 can move a device under another one. A window-local zoom and offset map
 canvas coordinates to screen pixels for painting and back for pointer events.
 Fit includes the bounds of rotated boxes. View changes bypass layout edits and undo.
@@ -243,6 +244,23 @@ drags scale uniformly about the opposite corner. Keyboard scaling and rotation
 use the center of the combined bounds. Multi-item edits use one restore request
 on release. Undo records group changes alongside affected device entries.
 
+Stacking order is stored alongside groups as one bounded bottom-to-top list of
+unique targets (`order` in `layout.json`, profiles and `layout.restore`, at most
+1024 entries). Unordered items stay in ascending `(device, zone)` order below
+ordered ones, so layouts and profiles saved without an order load unchanged.
+Order affects only editor painting and click hit-testing; the sampler never reads
+it. Pure helpers in `Layout` (`overlaps`, `stackingOrder`, `reorder`) apply
+Bring to front, Bring forward, Send backward and Send to back to the whole
+selection as a block while keeping member order. Forward and backward test
+rotated polygon overlap with the Separating Axis Theorem and step past the
+nearest overlapping unselected item, gathering a scattered selection at its
+topmost (or bottommost) member so no member moves the other way. Actions that
+change nothing send no write and add no undo step. Restore accepts remembered
+zones that a connected plugin no longer reports, because every reorder sends the
+whole list. Splitting removes whole-device entries and rejoining (or
+resetting a connected split device) removes zone entries; unplugging preserves
+stored order.
+
 ## Window
 
 The Qt Quick window (`Main.qml`, `ProfileMenu.qml`, `ShortcutsOverlay.qml`,
@@ -288,7 +306,10 @@ items. Tab cycles targets, N adds the next one and Shift+N replaces the last one
 Ctrl+click or I isolates a member for editing. Ctrl+G groups the selection,
 flattening selected groups, and Ctrl+Shift+G dissolves the selected groups.
 The list shows membership and highlights all selected rows. The inspector
-offers a name field for a group and reset for all selected placements.
+offers a name field for a group, stacking order actions
+(Bring to front, Bring forward, Send backward and Send to back, also bound to
+`Ctrl+Shift+]` / `Ctrl+]` / `Ctrl+[` / `Ctrl+Shift+[` on the canvas) and reset
+for all selected placements.
 Placement resets retain membership. Splitting removes a whole-device member.
 Rejoining (including reset of a connected split device) removes zone members.
 Groups with fewer than two members disappear. Unplugging preserves membership.
@@ -562,8 +583,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` wraps this result as `{devices, groups}` and includes unplugged automatic members |
-| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply `customZoneNames`, `shape` (for devices without zones) or `zoneShapes` (for zoned devices) patches alone or alongside both geometry fields; shape changes commit atomically to `layout.json`. Optional `groups` replaces the complete group map atomically with the device edits. With groups, `devices` may be empty. Returns `{}` |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` and `includeOrder: true` wrap this result as `{devices, groups?, order?}` and include unplugged automatic targets |
+| `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply `customZoneNames`, `shape` (for devices without zones) or `zoneShapes` (for zoned devices) patches alone or alongside both geometry fields; shape changes commit atomically to `layout.json`. Optional `groups` replaces the complete group map and optional `order` replaces the bottom-to-top stacking order array atomically with the device edits. With `groups` or `order`, `devices` may be empty. Returns `{}` |
 | `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, customName?, shape?, size, ledCount, x, y, width, height, rotation, automatic}]}` |
 | `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement, rounded when a zone has shape `ring`) and returns its zone entry |
 | `layout.rejoin` | Params: `{id}`; rejoins a device to its whole placement and returns that placement entry |
@@ -658,9 +679,9 @@ and resets its stored geometry to the full canvas so it stays arrangeable.
 Restore validates every entry before changing any device, using the same
 placement limits and known IDs. The daemon supplies names, retaining remembered
 names for disconnected controllers. Omitting a zone from the stored placements
-leaves it automatic. Restore validates membership against the resulting split state
-and known device and zone IDs. Omitting groups preserves existing groups except
-for members invalidated by splitting or rejoining. Set, split, rejoin, reset and restore change the layout
+leaves it automatic. Restore validates membership and stacking order against the resulting split state
+and known device and zone IDs. Omitting groups or order preserves existing values except
+for targets invalidated by splitting or rejoining. Set, split, rejoin, reset and restore change the layout
 used by the very next rendered frame.
 
 For example, `layout.restore` with

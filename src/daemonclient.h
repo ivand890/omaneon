@@ -59,8 +59,10 @@ public:
                                   const QString &zone = {});
     Q_INVOKABLE void resetPlacement(const QString &id = {}, const QString &zone = {});
     Layout::Groups groups() const { return m_groups; }
+    Layout::Order order() const { return m_order; }
     void renameZone(const Layout::Target &target, const QString &name);
     void setGroups(const Layout::Groups &groups);
+    void setOrder(const Layout::Order &order);
     void setItems(const Layout::Items &items, bool commit);
     void resetItems(const QList<Layout::Target> &targets);
     void toggleSplit(const QString &id);
@@ -91,6 +93,7 @@ signals:
 
 private:
     friend class ProductTests;
+    friend class OrderTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -110,17 +113,20 @@ private:
     struct LayoutState {
         QVariantMap devices;
         std::optional<Layout::Groups> groups;
+        std::optional<Layout::Order> order;
         Layout::Target renamed = {};
         QString name = {};
     };
     struct LayoutEdit { LayoutState before; LayoutState after; };
     void pushLayoutEdit(const LayoutEdit &edit);
-    void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {});
+    void rememberLayout(const QVariantMap &before, std::optional<Layout::Groups> groups = {},
+                        std::optional<Layout::Order> order = {});
     void restoreLayout(const LayoutState &state);
     void sendRestore(const LayoutState &state);
     void updateZones(const QString &id, const QString &resetZone);
     void resetDevice(const QString &id);
     Layout::Groups m_groups;
+    Layout::Order m_order;
     QList<LayoutEdit> m_undo, m_redo;
     void writeLayout(const QString &method, const QJsonObject &params);
     void changeZones(const QString &id, const QString &resetZone);

@@ -67,7 +67,8 @@ bool validProfile(const QJsonObject &profile, Layout *geometry = nullptr)
     if (layout.value("version") != 1 || !layout.value("placements").isObject()
         || !Layout::fromJson(layout.value("placements").toObject(), &parsed, nullptr)
         || !Layout::zonesFromJson(layout.value("zones").toObject(), &parsed.zones, nullptr)
-        || !parsed.loadGroups(layout)) {
+        || !parsed.loadGroups(layout)
+        || !parsed.loadOrder(layout)) {
         return false;
     }
     for (const QString field : {"placements", "zones", "names", "zoneNames"}) {
@@ -218,7 +219,16 @@ bool Profiles::matches(const QJsonObject &profile, const QJsonObject &output,
             ++it;
         }
     }
-    return relevant == geometry.value("groups").toObject();
+    if (relevant != geometry.value("groups").toObject()) {
+        return false;
+    }
+    QJsonArray relevantOrder;
+    for (const auto &entry : layout.value("order").toArray()) {
+        if (known.contains(entry.toObject().value("id"))) {
+            relevantOrder.append(entry);
+        }
+    }
+    return relevantOrder == geometry.value("order").toArray();
 }
 
 void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObject *layout)
@@ -291,5 +301,26 @@ void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObj
         layout->remove("groups");
     } else {
         layout->insert("groups", groups);
+    }
+    // Keep newer unknown devices' stored order below the restored snapshot's order.
+    const auto savedOrder = saved.value("order").toArray();
+    QJsonArray unknownOrder;
+    for (const auto &entry : layout->value("order").toArray()) {
+        if (!known.contains(entry.toObject().value("id"))) {
+            unknownOrder.append(entry);
+        }
+    }
+    const qsizetype keepUnknown = qMax<qsizetype>(0, Layout::MaxOrder - savedOrder.size());
+    QJsonArray order;
+    for (qsizetype i = qMax<qsizetype>(0, unknownOrder.size() - keepUnknown); i < unknownOrder.size(); ++i) {
+        order.append(unknownOrder.at(i));
+    }
+    for (const auto &entry : savedOrder) {
+        order.append(entry);
+    }
+    if (order.isEmpty()) {
+        layout->remove("order");
+    } else {
+        layout->insert("order", order);
     }
 }

@@ -169,6 +169,10 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
         m_layoutSettings.backup();
         qWarning().noquote() << tr("Invalid saved groups. Keeping valid groups and placements.");
     }
+    if (!m_layout.loadOrder(layoutState)) {
+        m_layoutSettings.backup();
+        qWarning().noquote() << tr("Invalid saved stacking order. Keeping valid order and placements.");
+    }
     const auto custom = layoutState.value("customZoneNames");
     const auto stored = custom.toObject();
     int count = 0;
@@ -864,7 +868,12 @@ void Daemon::registerMethods()
             reply({{}, "invalid_params", tr("Expected a boolean for includeGroups.")});
             return;
         }
+        if (params.contains("includeOrder") && !params.value("includeOrder").isBool()) {
+            reply({{}, "invalid_params", tr("Expected a boolean for includeOrder.")});
+            return;
+        }
         const bool groups = params.value("includeGroups").toBool();
+        const bool includeOrder = params.value("includeOrder").toBool();
         const bool includeZones = params.value("includeZones").toBool();
         const auto zones = includeZones ? m_layout.zonesToJson() : QJsonObject{};
         Layout effective = m_layout;
@@ -894,6 +903,13 @@ void Daemon::registerMethods()
                     if (!effective.placements.contains(target.device)) {
                         effective.placements.insert(target.device, {});
                     }
+                }
+            }
+        }
+        if (includeOrder) {
+            for (const auto &target : std::as_const(m_layout.order)) {
+                if (!effective.placements.contains(target.device)) {
+                    effective.placements.insert(target.device, {});
                 }
             }
         }
@@ -932,14 +948,22 @@ void Daemon::registerMethods()
             }
             it.value() = entry;
         }
-        if (groups) {
-            result = {{"devices", result}, {"groups", Layout::groupsToJson(m_layout.groups)}};
+        if (groups || includeOrder) {
+            QJsonObject wrapped{{"devices", result}};
+            if (groups) {
+                wrapped.insert("groups", Layout::groupsToJson(m_layout.groups));
+            }
+            if (includeOrder) {
+                wrapped.insert("order", Layout::orderToJson(m_layout.order));
+            }
+            result = wrapped;
         }
         reply({result, {}, {}});
     });
     m_methods.insert("layout.restore", [this](const QJsonObject &params, Reply reply) {
         const auto entries = params.value("devices").toObject();
-        if (!params.value("devices").isObject() || (entries.isEmpty() && !params.contains("groups"))) {
+        if (!params.value("devices").isObject()
+            || (entries.isEmpty() && !params.contains("groups") && !params.contains("order"))) {
             reply({{}, "invalid_params", tr("Expected device layouts.")});
             return;
         }
@@ -1127,11 +1151,20 @@ void Daemon::registerMethods()
                 return;
             }
         }
-        if (params.contains("groups")) {
-            const auto known = [&](const Layout::Target &target) {
+        if (params.contains("groups") || params.contains("order")) {
+            const auto remembered = [&](const Layout::Target &target) {
                 const auto &id = target.device;
                 const auto saved = candidate.zones.value(id);
                 if (saved.split == target.zone.isEmpty()) {
+                    return false;
+                }
+                return target.zone.isEmpty()
+                    ? names.value(id).isString() || candidate.placements.contains(id) || candidate.zones.contains(id)
+                    : saved.placements.contains(target.zone) || zoneNames.value(id).toObject().contains(target.zone);
+            };
+            const auto known = [&](const Layout::Target &target) {
+                const auto &id = target.device;
+                if (candidate.zones.value(id).split == target.zone.isEmpty()) {
                     return false;
                 }
                 for (const auto &value : devices) {
@@ -1153,12 +1186,20 @@ void Daemon::registerMethods()
                     }
                     return false;
                 }
-                return target.zone.isEmpty()
-                    ? names.value(id).isString() || candidate.placements.contains(id) || candidate.zones.contains(id)
-                    : saved.placements.contains(target.zone) || zoneNames.value(id).toObject().contains(target.zone);
+                return remembered(target);
             };
-            if (!Layout::groupsFromJson(params.value("groups"), &candidate.groups, known)) {
+            // Every reorder sends all items, so a zone its plugin no longer reports must not reject the rest.
+            const auto orderable = [&](const Layout::Target &target) {
+                return known(target) || remembered(target);
+            };
+            if (params.contains("groups")
+                && !Layout::groupsFromJson(params.value("groups"), &candidate.groups, known)) {
                 reply({{}, "invalid_params", tr("Invalid layout groups.")});
+                return;
+            }
+            if (params.contains("order")
+                && !Layout::orderFromJson(params.value("order"), &candidate.order, orderable)) {
+                reply({{}, "invalid_params", tr("Invalid layout order.")});
                 return;
             }
         }
@@ -1461,6 +1502,9 @@ void Daemon::registerMethods()
             || m_deviceShapes.contains(id) || m_zoneShapes.contains(id);
         for (const auto &group : std::as_const(m_layout.groups)) {
             found |= group.members.contains({id, {}});
+        }
+        for (const auto &target : std::as_const(m_layout.order)) {
+            found |= target.device == id && target.zone.isEmpty();
         }
         QJsonObject connectedDevice;
         auto names = m_layoutSettings.state().value("names").toObject();
@@ -1971,9 +2015,11 @@ void Daemon::saveState()
 
 void Daemon::saveLayout(const QJsonObject &names, const QJsonObject &zoneNames)
 {
-    Layout::removeMembers(m_layout.groups, [this](const Layout::Target &target) {
+    const auto stale = [this](const Layout::Target &target) {
         return m_layout.zones.value(target.device).split == target.zone.isEmpty();
-    });
+    };
+    Layout::removeMembers(m_layout.groups, stale);
+    Layout::removeTargets(m_layout.order, stale);
     m_layoutSettings.setState(layoutState(names, zoneNames));
 }
 
@@ -2004,6 +2050,9 @@ QJsonObject Daemon::buildLayoutState(const Layout &layout, const QJsonObject &na
     QJsonObject state{{"version", 1}, {"placements", layout.toJson()}};
     if (!layout.groups.isEmpty()) {
         state.insert("groups", Layout::groupsToJson(layout.groups));
+    }
+    if (!layout.order.isEmpty()) {
+        state.insert("order", Layout::orderToJson(layout.order));
     }
     const auto zones = layout.zonesToJson();
     if (!zones.isEmpty()) {
@@ -2051,9 +2100,11 @@ bool Daemon::commitLayout(Layout candidateLayout, const QJsonObject &names,
                           const QMap<QString, Shape> &deviceShapes,
                           const QMap<QString, QMap<QString, Shape>> &zoneShapes)
 {
-    Layout::removeMembers(candidateLayout.groups, [&candidateLayout](const Layout::Target &target) {
+    const auto stale = [&candidateLayout](const Layout::Target &target) {
         return candidateLayout.zones.value(target.device).split == target.zone.isEmpty();
-    });
+    };
+    Layout::removeMembers(candidateLayout.groups, stale);
+    Layout::removeTargets(candidateLayout.order, stale);
     const auto state = buildLayoutState(candidateLayout, names, zoneNames, customZoneNames,
                                         deviceShapes, zoneShapes);
     if (!m_layoutSettings.commit(state, [] { return true; })) {
@@ -2326,6 +2377,9 @@ QJsonObject Daemon::snapshot(const QString &name) const
             known.append(member.device);
         }
     }
+    for (const auto &target : m_layout.order) {
+        known.append(target.device);
+    }
     // An unplugged device remembered only for its zone names or shapes has no look to save.
     for (const auto &field : {"names", "zoneNames"}) {
         auto entries = layout.value(field).toObject();
@@ -2463,6 +2517,9 @@ Daemon::Result Daemon::applyProfile(const QString &id)
     }
     if (!parsed.loadGroups(layout)) {
         return {{}, "invalid_profile", tr("Invalid layout groups.")};
+    }
+    if (!parsed.loadOrder(layout)) {
+        return {{}, "invalid_profile", tr("Invalid layout order.")};
     }
     auto state = currentState(id);
     auto effects = m_effectValues;

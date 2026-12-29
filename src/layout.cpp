@@ -19,17 +19,47 @@ constexpr double MinZoneCenter = -3.0;
 constexpr double MaxZoneCenter = 4.0;
 }
 
+QJsonObject Layout::targetToJson(const Target &target)
+{
+    QJsonObject object{{"id", target.device}};
+    if (!target.zone.isEmpty()) {
+        object.insert("zone", target.zone);
+    }
+    return object;
+}
+
+bool Layout::targetFromJson(const QJsonValue &value, Target *out)
+{
+    if (!value.isObject()) {
+        return false;
+    }
+    const auto object = value.toObject();
+    const auto idValue = object.value("id");
+    if (!idValue.isString() || idValue.toString().isEmpty()) {
+        return false;
+    }
+    QString zone;
+    if (object.contains("zone")) {
+        const auto zoneValue = object.value("zone");
+        if (!zoneValue.isString() || zoneValue.toString().isEmpty()) {
+            return false;
+        }
+        zone = zoneValue.toString();
+    }
+    if (object.size() != (zone.isEmpty() ? 1 : 2)) {
+        return false;
+    }
+    *out = {idValue.toString(), zone};
+    return true;
+}
+
 QJsonObject Layout::groupsToJson(const Groups &groups)
 {
     QJsonObject result;
     for (auto it = groups.begin(); it != groups.end(); ++it) {
         QJsonArray members;
         for (const auto &target : it->members) {
-            QJsonObject member{{"id", target.device}};
-            if (!target.zone.isEmpty()) {
-                member.insert("zone", target.zone);
-            }
-            members.append(member);
+            members.append(targetToJson(target));
         }
         result.insert(it.key(), QJsonObject{{"name", it->name}, {"members", members}});
     }
@@ -53,10 +83,9 @@ bool Layout::groupsFromJson(const QJsonValue &value, Groups *out, const Filter &
             continue;
         }
         for (const auto &v : members) {
-            const auto m = v.toObject();
-            const Target target{m.value("id").toString(), m.value("zone").toString()};
-            if (target.isEmpty() || m.size() != (target.zone.isEmpty() ? 1 : 2)
-                || used.count(target) || group.members.contains(target) || !known(target)) {
+            Target target;
+            if (!targetFromJson(v, &target) || used.count(target)
+                || group.members.contains(target) || !known(target)) {
                 break;
             }
             group.members.append(target);
@@ -94,6 +123,224 @@ void Layout::removeMembers(Groups &groups, const Filter &remove)
             ++it;
         }
     }
+}
+
+QJsonArray Layout::orderToJson(const Order &order)
+{
+    QJsonArray result;
+    for (const auto &target : order) {
+        result.append(targetToJson(target));
+    }
+    return result;
+}
+
+bool Layout::orderFromJson(const QJsonValue &value, Order *out, const Filter &known)
+{
+    const auto array = value.toArray();
+    out->clear();
+    std::set<Target> seen;
+    for (const auto &entry : array) {
+        Target target;
+        if (out->size() >= MaxOrder || !targetFromJson(entry, &target)
+            || seen.count(target) || !known(target)) {
+            continue;
+        }
+        seen.insert(target);
+        out->append(target);
+    }
+    return (value.isUndefined() || value.isArray()) && out->size() == array.size();
+}
+
+void Layout::removeTargets(Order &order, const Filter &remove)
+{
+    order.removeIf(remove);
+}
+
+bool Layout::loadOrder(const QJsonObject &state)
+{
+    const auto names = state.value("names").toObject();
+    const auto zoneNames = state.value("zoneNames").toObject();
+    return orderFromJson(state.value("order"), &order, [&](const Target &target) {
+        const auto &id = target.device;
+        const auto saved = zones.value(id);
+        if (target.zone.isEmpty()) {
+            return !saved.split && (names.value(id).isString() || placements.contains(id) || zones.contains(id));
+        }
+        return saved.split && (saved.placements.contains(target.zone)
+            || zoneNames.value(id).toObject().value(target.zone).isString());
+    });
+}
+
+bool Layout::overlaps(const Placement &a, const Placement &b)
+{
+    const auto pa = polygon(a);
+    const auto pb = polygon(b);
+    // Separating Axis Theorem on the two rotated rectangles; require positive
+    // overlap depth so edge-touching split zones do not count as overlapping.
+    const auto separated = [&](const QPointF &edge) {
+        const double length = std::hypot(edge.x(), edge.y());
+        if (length == 0) {
+            return true;
+        }
+        const QPointF axis(-edge.y() / length, edge.x() / length);
+        const auto range = [&](const QPolygonF &poly) {
+            double lo = QPointF::dotProduct(poly[0], axis);
+            double hi = lo;
+            for (int i = 1; i < poly.size(); ++i) {
+                const double value = QPointF::dotProduct(poly[i], axis);
+                lo = qMin(lo, value);
+                hi = qMax(hi, value);
+            }
+            return QPair<double, double>{lo, hi};
+        };
+        const auto ra = range(pa);
+        const auto rb = range(pb);
+        constexpr double Epsilon = 1e-9;
+        return ra.second <= rb.first + Epsilon || rb.second <= ra.first + Epsilon;
+    };
+    return !separated(pa[1] - pa[0]) && !separated(pa[2] - pa[1])
+        && !separated(pb[1] - pb[0]) && !separated(pb[2] - pb[1]);
+}
+
+QList<Layout::Target> Layout::stackingOrder(const Items &items, const Order &order)
+{
+    std::set<Target> ordered;
+    QList<Target> tail;
+    for (const auto &target : order) {
+        if (items.contains(target) && ordered.insert(target).second) {
+            tail.append(target);
+        }
+    }
+    QList<Target> result;
+    result.reserve(items.size());
+    for (auto it = items.cbegin(); it != items.cend(); ++it) {
+        if (!ordered.count(it.key())) {
+            result.append(it.key());
+        }
+    }
+    result.append(tail);
+    return result;
+}
+
+Layout::Order Layout::reorder(const Items &items, const Order &order,
+                              const QList<Target> &selection, OrderAction action)
+{
+    const auto current = stackingOrder(items, order);
+    std::set<Target> picked;
+    for (const auto &target : selection) {
+        if (items.contains(target)) {
+            picked.insert(target);
+        }
+    }
+    if (picked.empty() || picked.size() == size_t(current.size())) {
+        return order;
+    }
+    QList<Target> selected;
+    QList<Target> unselected;
+    for (const auto &target : current) {
+        if (picked.count(target)) {
+            selected.append(target);
+        } else {
+            unselected.append(target);
+        }
+    }
+    QList<Target> next;
+    next.reserve(current.size());
+    if (action == OrderAction::Front) {
+        next = unselected;
+        next.append(selected);
+    } else if (action == OrderAction::Back) {
+        next = selected;
+        next.append(unselected);
+    } else if (action == OrderAction::Forward) {
+        int targetIndex = -1;
+        for (int j = 0; j < current.size(); ++j) {
+            if (picked.count(current[j])) {
+                continue;
+            }
+            const auto &other = items.value(current[j]);
+            for (int k = 0; k < j; ++k) {
+                if (picked.count(current[k]) && overlaps(items.value(current[k]), other)) {
+                    targetIndex = j;
+                    break;
+                }
+            }
+            if (targetIndex >= 0) {
+                break;
+            }
+        }
+        if (targetIndex < 0) {
+            return order;
+        }
+        // Gather at the topmost member, so no member drops below an item it covered.
+        for (int i = current.size() - 1; i > targetIndex; --i) {
+            if (picked.count(current[i])) {
+                targetIndex = i;
+            }
+        }
+        for (int i = 0; i <= targetIndex; ++i) {
+            if (!picked.count(current[i])) {
+                next.append(current[i]);
+            }
+        }
+        next.append(selected);
+        for (int i = targetIndex + 1; i < current.size(); ++i) {
+            if (!picked.count(current[i])) {
+                next.append(current[i]);
+            }
+        }
+    } else if (action == OrderAction::Backward) {
+        int targetIndex = -1;
+        for (int j = current.size() - 1; j >= 0; --j) {
+            if (picked.count(current[j])) {
+                continue;
+            }
+            const auto &other = items.value(current[j]);
+            for (int k = j + 1; k < current.size(); ++k) {
+                if (picked.count(current[k]) && overlaps(items.value(current[k]), other)) {
+                    targetIndex = j;
+                    break;
+                }
+            }
+            if (targetIndex >= 0) {
+                break;
+            }
+        }
+        if (targetIndex < 0) {
+            return order;
+        }
+        for (int i = 0; i < targetIndex; ++i) {
+            if (picked.count(current[i])) {
+                targetIndex = i;
+            }
+        }
+        for (int i = 0; i < targetIndex; ++i) {
+            if (!picked.count(current[i])) {
+                next.append(current[i]);
+            }
+        }
+        next.append(selected);
+        for (int i = targetIndex; i < current.size(); ++i) {
+            if (!picked.count(current[i])) {
+                next.append(current[i]);
+            }
+        }
+    }
+    if (next == current) {
+        return order;
+    }
+    // Preserve stored targets not currently visible on the canvas (such as empty zones).
+    Order result;
+    for (const auto &target : order) {
+        if (!items.contains(target) && !result.contains(target)) {
+            result.append(target);
+        }
+    }
+    if (result.size() + next.size() > MaxOrder) {
+        return order;
+    }
+    result.append(next);
+    return result;
 }
 
 Placement Layout::bounds(const Items &items)

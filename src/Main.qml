@@ -1036,6 +1036,18 @@ ApplicationWindow {
                                         case Qt.Key_Right: editor.pan(40, 0); return
                                         case Qt.Key_Up: editor.pan(0, -40); return
                                         case Qt.Key_Down: editor.pan(0, 40); return
+                                        case Qt.Key_BracketRight:
+                                            if (shift) editor.bringToFront()
+                                            else editor.bringForward()
+                                            return
+                                        case Qt.Key_BraceRight:
+                                            editor.bringToFront(); return
+                                        case Qt.Key_BracketLeft:
+                                            if (shift) editor.sendToBack()
+                                            else editor.sendBackward()
+                                            return
+                                        case Qt.Key_BraceLeft:
+                                            editor.sendToBack(); return
                                         }
                                         // Other chords must not run the plain key's edit, such as Ctrl+0 resetting.
                                         event.accepted = false
