@@ -82,6 +82,7 @@ public:
     Q_INVOKABLE void select(const QString &id, const QString &zone);
     Q_INVOKABLE void selectMember(const QString &id, const QString &zone);
     Q_INVOKABLE void selectGroup(const QString &groupId);
+    Q_INVOKABLE QString selectedRowKey() const;
     Q_INVOKABLE void toggleSplit();
     Q_INVOKABLE void resetSelection();
     void setSelected(const QString &id);
@@ -103,7 +104,6 @@ signals:
     void selectedChanged();
     void rowsChanged();
     void listViewChanged();
-    void revealRequested(const QString &rowKey);
     void viewChanged();
     void hoverChanged();
 protected:
@@ -125,7 +125,7 @@ private:
     bool isWholeGroupSelected(const QString &groupId, const QList<Target> &selection) const;
     void unfoldForTarget(const Target &target);
     void selectTarget(const Target &target, bool toggle = false, bool single = false);
-    void setSelection(QList<Target> targets, Target primary);
+    bool setSelection(QList<Target> targets, Target primary);
     void updateRows();
     QList<Target> members(const Target &target) const;
     Layout::Items selectedItems() const;

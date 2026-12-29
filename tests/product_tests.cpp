@@ -5847,7 +5847,17 @@ export function Shutdown() {}
         QVERIFY(warnings.isEmpty());
     }
 
-    void windowGroupsSidebarView()
+    void windowGroupsSidebarView() { groupsSidebar(SidebarCase::View); }
+    void windowGroupRowFocus() { groupsSidebar(SidebarCase::Group); }
+    void windowUngroupRowFocus() { groupsSidebar(SidebarCase::Ungroup); }
+    void windowCompactRevealView() { groupsSidebar(SidebarCase::Switch); }
+    void windowCompactRevealCleared() { groupsSidebar(SidebarCase::Clear); }
+    void windowEmptyGroupSelection() { groupsSidebar(SidebarCase::Empty); }
+
+private:
+    enum class SidebarCase { View, Group, Ungroup, Switch, Clear, Empty };
+
+    void groupsSidebar(SidebarCase scenario)
     {
         QTemporaryDir runtime("/tmp/omg.XXXXXX");
         QTemporaryDir plugins;
@@ -6010,6 +6020,147 @@ export function Shutdown() {}
         };
 
         QSignalSpy resetSpy(editor->rowModel(), &QAbstractItemModel::modelReset);
+
+        const auto item = [&](const QString &name) { return findItem(window->contentItem(), name); };
+        const QString groupId(32, 'a');
+        const QString header = "lightsGroup-" + groupId;
+        const Layout::Group pair{"Desk", {{"virtual:3", {}}, {"virtual:4", {}}}};
+        if (scenario == SidebarCase::Group || scenario == SidebarCase::Ungroup) {
+            editor->setListView("groups");
+            if (scenario == SidebarCase::Group) {
+                editor->setSelected("virtual:3");
+                editor->extend(false);
+                QCOMPARE(editor->selectionCount(), 2);
+                auto *row = item("lightsDevice-virtual:3");
+                QVERIFY(row);
+                row->forceActiveFocus(Qt::TabFocusReason);
+                QVERIFY(row->hasActiveFocus());
+                QTest::keyClick(window, Qt::Key_G, Qt::ControlModifier);
+                QCOMPARE(client.groups().size(), 1);
+                const auto id = client.groups().firstKey();
+                auto *group = item("lightsGroup-" + id);
+                QVERIFY(group && editor->isFolded("group:" + id));
+                QVERIFY(group->hasActiveFocus());
+                QTest::keyClick(window, Qt::Key_Right);
+                QVERIFY(!editor->isFolded("group:" + id));
+                editor->forceActiveFocus();
+                client.undoLayout();
+                QVERIFY(client.groups().isEmpty());
+                client.redoLayout();
+                QCOMPARE(client.groups().size(), 1);
+                QVERIFY(editor->hasActiveFocus());
+                auto *field = item("groupName");
+                QVERIFY(field && field->isVisible());
+                field->forceActiveFocus();
+                auto groups = client.groups();
+                groups.insert(groupId, {"Other", {{"virtual:2", {}}, {"virtual:5", {}}}});
+                client.setGroups(groups);
+                QVERIFY(field->hasActiveFocus());
+            } else {
+                client.setGroups({{groupId, pair}});
+                editor->selectGroup(groupId);
+                auto *group = item(header);
+                QVERIFY(group);
+                group->forceActiveFocus(Qt::TabFocusReason);
+                QVERIFY(group->hasActiveFocus());
+                QTest::keyClick(window, Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+                QVERIFY(client.groups().isEmpty());
+                auto *first = item("lightsDevice-virtual:3");
+                auto *second = item("lightsDevice-virtual:4");
+                QVERIFY(first && second);
+                QVERIFY(first->hasActiveFocus() || second->hasActiveFocus());
+            }
+            QVERIFY(warnings.isEmpty());
+            return;
+        }
+
+        if (scenario == SidebarCase::Switch || scenario == SidebarCase::Clear) {
+            // Keep Desk below the fold in both views.
+            Layout::Groups groups{{groupId, pair}};
+            for (int i = 1; i <= 4; ++i) {
+                const auto zone = QString("ch%1").arg(i);
+                groups.insert(QString(32, QChar('0' + i)), {zone, {{"virtual:0", zone}, {"virtual:1", zone}}});
+            }
+            client.setGroups(groups);
+            window->resize(640, 460);
+            QTRY_VERIFY(editor->compact());
+            auto *scroll = item("lightsDevicesScroll");
+            QVERIFY(scroll && !scroll->isVisible());
+            auto *flick = scroll->property("contentItem").value<QQuickItem *>();
+            QVERIFY(flick);
+            const auto point = editor->mapToScene({editor->width() * .8, editor->height() * .35}).toPoint();
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, point);
+            QCOMPARE(editor->groupName(), "Desk");
+            QCOMPARE(editor->listView(), "devices");
+            if (scenario == SidebarCase::Switch) {
+                QTest::keyClick(window, Qt::Key_G);
+                QCOMPARE(editor->listView(), "groups");
+            } else {
+                QTest::keyClick(window, Qt::Key_Escape);
+                QCOMPARE(editor->selectionCount(), 0);
+            }
+            QTest::qWait(120);
+            clickItem("compactTabDevices");
+            QTRY_VERIFY(scroll->isVisible());
+            if (scenario == SidebarCase::Switch) {
+                auto *group = item(header);
+                QVERIFY(group && group->property("selected").toBool());
+                QTRY_VERIFY_WITH_TIMEOUT(group->mapRectToItem(scroll, group->boundingRect()).bottom()
+                                         <= scroll->height() + 1, 1000);
+                QVERIFY(group->mapRectToItem(scroll, group->boundingRect()).top() >= -1);
+                QVERIFY(flick->property("contentY").toReal() > 0);
+            } else {
+                QTest::qWait(120);
+                QCOMPARE(flick->property("contentY").toReal(), 0.0);
+            }
+            QVERIFY(warnings.isEmpty());
+            return;
+        }
+
+        if (scenario == SidebarCase::Empty) {
+            const Layout::Groups groups{{groupId, {"Spare", {{"virtual:0", "ch5"}, {"virtual:0", "ch6"}}}}};
+            QVERIFY(call(socket, "layout.restore", {{"devices", QJsonObject{}},
+                {"groups", Layout::groupsToJson(groups)}}).contains("result"));
+            QTRY_COMPARE(client.groups(), groups);
+            editor->setListView("groups");
+            QTRY_VERIFY(item(header) && item(header)->width() > 0);
+            clickItem(header);
+            QCOMPARE(editor->selected(), "virtual:0");
+            QCOMPARE(editor->groupName(), "Spare");
+            QCOMPARE(editor->selectedZone(), "ch5");
+            QCOMPARE(editor->selectionCount(), 2);
+            QVERIFY(item(header)->property("selected").toBool());
+            auto *field = item("groupName");
+            auto *ungroup = item("ungroupButton");
+            QVERIFY(field && field->isVisible() && field->property("text") == "Spare");
+            QVERIFY(ungroup && ungroup->isVisible() && ungroup->isEnabled());
+            const auto before = client.layout();
+            editor->manipulate("move", .1, .1);
+            QCOMPARE(client.layout(), before);
+            // Compare within one preview frame so only the selection can affect the image.
+            const auto paintCanvas = [&] {
+                QImage image(editor->size().toSize(), QImage::Format_ARGB32_Premultiplied);
+                image.fill(Qt::transparent);
+                QPainter painter(&image);
+                editor->paint(&painter);
+                painter.end();
+                return image;
+            };
+            const auto selectedCanvas = paintCanvas();
+            editor->setSelected({});
+            QCOMPARE(paintCanvas(), selectedCanvas);
+            editor->selectGroup(groupId);
+            editor->renameGroup("Unused");
+            QCOMPARE(editor->groupName(), "Unused");
+            QTRY_COMPARE(field->property("text").toString(), "Unused");
+            QTRY_VERIFY(ungroup->width() > 0);
+            clickItem("ungroupButton");
+            QTRY_VERIFY(client.groups().isEmpty());
+            QVERIFY(!editor->canUngroup());
+            QVERIFY(editor->selectedZone().isEmpty());
+            QVERIFY(warnings.isEmpty());
+            return;
+        }
 
         // 1. Default view is Devices; switch to Groups by mouse -> shows empty-groups hint
         // without changing selection, and lists every device under "Not grouped".

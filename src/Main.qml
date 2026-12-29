@@ -572,7 +572,7 @@ ApplicationWindow {
                     anchors.bottom: parent.bottom
                     width: lightsWorkspace.sidebarWidth
 
-                    property string pendingRevealKey: ""
+                    property bool revealPending: false
                     function findDeviceRow(rowKey) {
                         for (let i = 0; i < lightsDevicesRepeater.count; ++i) {
                             const delegate = lightsDevicesRepeater.itemAt(i)
@@ -582,14 +582,14 @@ ApplicationWindow {
                         return null
                     }
                     function revealPendingRow() {
-                        if (!pendingRevealKey || !lightsDevicesScroll.visible)
+                        if (!revealPending || !lightsDevicesScroll.visible)
                             return
-                        const target = findDeviceRow(pendingRevealKey)
+                        const target = findDeviceRow(editor.selectedRowKey())
                         if (target && target.visible)
                             lightsDevicesScroll.reveal(target)
                     }
                     function clearPendingReveal() {
-                        pendingRevealKey = ""
+                        revealPending = false
                         revealSettleTimer.stop()
                     }
                     Timer {
@@ -600,13 +600,46 @@ ApplicationWindow {
                             if (!lightsDevicesScroll.visible)
                                 return
                             lightsDevicesPanel.revealPendingRow()
-                            lightsDevicesPanel.pendingRevealKey = ""
+                            lightsDevicesPanel.revealPending = false
+                        }
+                    }
+                    property var removedFocusRow: null
+                    Connections {
+                        target: editor.rowModel
+                        function onRowsAboutToBeRemoved(parent, first, last) {
+                            for (let i = first; i <= last; ++i) {
+                                const item = lightsDevicesRepeater.itemAt(i)
+                                if (item && item.activeFocus) {
+                                    lightsDevicesPanel.removedFocusRow = item.modelData
+                                    break
+                                }
+                            }
                         }
                     }
                     Connections {
                         target: editor
-                        function onRevealRequested(rowKey) {
-                            lightsDevicesPanel.pendingRevealKey = rowKey
+                        function onRowsChanged() {
+                            const removed = lightsDevicesPanel.removedFocusRow
+                            if (!removed)
+                                return
+                            lightsDevicesPanel.removedFocusRow = null
+                            for (let i = 0; i < lightsDevicesRepeater.count; ++i) {
+                                const item = lightsDevicesRepeater.itemAt(i)
+                                if (!item || !item.visible || !item.enabled)
+                                    continue
+                                if (removed.memberKeys?.includes(item.modelData.rowKey)
+                                        || item.modelData.memberKeys?.includes(removed.rowKey)) {
+                                    item.forceActiveFocus(Qt.TabFocusReason)
+                                    break
+                                }
+                            }
+                        }
+                        function onSelectedChanged() {
+                            if (!editor.selectionCount) {
+                                lightsDevicesPanel.clearPendingReveal()
+                                return
+                            }
+                            lightsDevicesPanel.revealPending = true
                             Qt.callLater(lightsDevicesPanel.revealPendingRow)
                             revealSettleTimer.restart()
                         }
@@ -792,7 +825,7 @@ ApplicationWindow {
                             horizontalInset: 8
                             verticalInset: 4
                             onVisibleChanged: {
-                                if (visible && lightsDevicesPanel.pendingRevealKey) {
+                                if (visible && lightsDevicesPanel.revealPending) {
                                     Qt.callLater(lightsDevicesPanel.revealPendingRow)
                                     revealSettleTimer.restart()
                                 }
@@ -803,7 +836,7 @@ ApplicationWindow {
                                 width: lightsDevicesScroll.availableWidth
                                 spacing: 2
                                 onHeightChanged: {
-                                    if (lightsDevicesPanel.pendingRevealKey)
+                                    if (lightsDevicesPanel.revealPending)
                                         Qt.callLater(lightsDevicesPanel.revealPendingRow)
                                 }
 
@@ -928,15 +961,15 @@ ApplicationWindow {
                                         Accessible.role: isSection ? Accessible.Heading : Accessible.ListItem
                                         Accessible.name: accessibleRowName
                                         onVisibleChanged: {
-                                            if (visible && lightsDevicesPanel.pendingRevealKey === modelData.rowKey)
+                                            if (visible && lightsDevicesPanel.revealPending)
                                                 Qt.callLater(lightsDevicesPanel.revealPendingRow)
                                         }
                                         onYChanged: {
-                                            if (lightsDevicesPanel.pendingRevealKey === modelData.rowKey)
+                                            if (lightsDevicesPanel.revealPending)
                                                 Qt.callLater(lightsDevicesPanel.revealPendingRow)
                                         }
                                         onHeightChanged: {
-                                            if (lightsDevicesPanel.pendingRevealKey === modelData.rowKey)
+                                            if (lightsDevicesPanel.revealPending)
                                                 Qt.callLater(lightsDevicesPanel.revealPendingRow)
                                         }
 

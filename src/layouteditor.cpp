@@ -299,6 +299,22 @@ QString LayoutEditor::targetRowKey(const Target &target)
         : QStringLiteral("zone:") + target.device + QChar(0x1f) + target.zone;
 }
 
+QString LayoutEditor::selectedRowKey() const
+{
+    if (m_selected.isEmpty()) {
+        return {};
+    }
+    const auto group = m_membership.value(m_selected);
+    if (m_listView == QStringLiteral("groups") && !group.isEmpty()) {
+        if (isWholeGroupSelected(group, m_selection) || isFolded(groupFoldKey(group))) {
+            return groupFoldKey(group);
+        }
+    } else if (!selectedZone().isEmpty() && isFolded(deviceFoldKey(selected()))) {
+        return deviceFoldKey(selected());
+    }
+    return targetRowKey(m_selected);
+}
+
 bool LayoutEditor::isWholeGroupSelected(const QString &groupId, const QList<Target> &selection) const
 {
     const auto group = m_groups.value(groupId);
@@ -589,21 +605,21 @@ void LayoutEditor::selectTarget(const Target &target, bool toggle, bool single)
     setSelection(selection, remove ? selection.value(selection.size() - 1) : target);
 }
 
-void LayoutEditor::setSelection(QList<Target> targets, Target primary)
+bool LayoutEditor::setSelection(QList<Target> targets, Target primary)
 {
-    // An empty zone stays in its group but cannot take keyboard focus.
+    // An all-empty group still needs a primary member for rename and ungroup.
     if (m_inactive.contains(primary) || (targets.isEmpty() && !primary.isEmpty())) {
         const auto active = std::find_if(targets.cbegin(), targets.cend(),
             [this](const Target &t) { return m_placements.contains(t); });
-        if (active == targets.cend()) {
+        if (active != targets.cend()) {
+            primary = *active;
+        } else if (targets.size() < 2 || targets != members(primary)) {
             primary = {primary.device, {}};
             targets = {primary};
-        } else {
-            primary = *active;
         }
     }
     if (m_selected == primary && m_selection == targets) {
-        return;
+        return false;
     }
     if (m_gesture != Gesture::Idle && m_gesture != Gesture::Pan) {
         mouseUngrabEvent();
@@ -646,19 +662,8 @@ void LayoutEditor::setSelection(QList<Target> targets, Target primary)
     updateRows();
     updateHover(m_pointer);
     emit selectedChanged();
-    if (!m_selected.isEmpty()) {
-        if (m_listView == QStringLiteral("groups")) {
-            const auto groupId = m_membership.value(m_selected);
-            if (!groupId.isEmpty() && isWholeGroupSelected(groupId, m_selection)) {
-                emit revealRequested(groupFoldKey(groupId));
-            } else {
-                emit revealRequested(targetRowKey(m_selected));
-            }
-        } else {
-            emit revealRequested(targetRowKey(m_selected));
-        }
-    }
     emit changed();
+    return true;
 }
 
 void LayoutEditor::updateRows()
@@ -937,7 +942,13 @@ void LayoutEditor::clientChanged()
         if (!group.members.isEmpty()) {
             foldableKeys.insert(foldKey);
         }
+        // Keep member identities on folded headers so focus can follow a removed row.
+        QStringList memberKeys;
+        for (const auto &member : group.members) {
+            memberKeys.append(targetRowKey(member));
+        }
         groupRows.append(QVariantMap{
+            {"memberKeys", memberKeys},
             {"rowKey", foldKey}, {"kind", QStringLiteral("group")},
             {"groupId", groupId}, {"id", QString()}, {"zone", QString()},
             {"name", group.name}, {"connected", true},
@@ -1001,7 +1012,7 @@ void LayoutEditor::clientChanged()
     if (previousMembership != m_membership) {
         for (const auto &t : m_selection) {
             // A change to another group must not undo the isolation of a member.
-            if (m_groups.value(m_membership.value(t)).members
+            if (m_membership.contains(t) && m_groups.value(m_membership.value(t)).members
                 != previousGroups.value(previousMembership.value(t)).members) {
                 for (const auto &member : members(t)) {
                     if (!remaining.contains(member)) {
@@ -1014,10 +1025,12 @@ void LayoutEditor::clientChanged()
     if (remaining != m_selection || m_inactive.contains(m_selected)) {
         if (remaining.isEmpty() && entries.contains(selected())) {
             setSelected(selected());
-        } else {
-            setSelection(remaining, remaining.contains(m_selected) ? m_selected : remaining.value(0));
+            return;
         }
-        return;
+        // Renaming an all-empty group keeps its selection but still updates the inspector.
+        if (setSelection(remaining, remaining.contains(m_selected) ? m_selected : remaining.value(0))) {
+            return;
+        }
     }
     m_selectedPlaced = entries.contains(selected());
     emit changed();
@@ -1250,7 +1263,7 @@ void LayoutEditor::edit(const QString &field, double value)
 
 void LayoutEditor::manipulate(const QString &operation, double x, double y, bool snap)
 {
-    if (!std::isfinite(x) || !std::isfinite(y)) {
+    if (!m_placements.contains(m_selected) || !std::isfinite(x) || !std::isfinite(y)) {
         return;
     }
     if (selectionCount() > 1 && m_client) {
@@ -1306,7 +1319,7 @@ void LayoutEditor::paint(QPainter *painter)
         painter->drawText(pill, Qt::AlignCenter, elided);
     };
     const auto selection = selectionBox();
-    if (selectionCount() > 1) {
+    if (selectionCount() > 1 && m_placements.contains(m_selected)) {
         const QRectF rect(pixel({selection.x, selection.y}),
                           pixel({selection.x + selection.width, selection.y + selection.height}));
         painter->setBrush(Qt::NoBrush);
