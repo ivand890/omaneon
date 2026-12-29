@@ -155,40 +155,56 @@ or delete a profile. Use the arrow keys to select a profile and Enter to apply
 it. When the header shows **Unsaved**, choose **Update** to keep changes in
 the active profile. Applying any profile discards those changes.
 
-| Shortcut | Action |
-|---|---|
-| Tab / Shift+Tab | Canvas: cycle devices and zones |
-| Shift+click | Toggle an item or group in the selection |
-| Drag empty canvas | Select items intersecting the rectangle |
-| N | Add the next item or group |
-| Shift+N | Replace the last selected item or group with the next one |
-| Ctrl+click or I | Select just the clicked member or the member reached with Tab |
-| Ctrl+G | Group selected items |
-| Ctrl+Shift+G | Ungroup selected groups |
-| S | Split into zones or rejoin |
-| F2 | Rename the selected zone |
-| Ctrl+Tab | Leave canvas for controls |
-| Wheel or Ctrl++ / Ctrl+- | Zoom around the pointer (canvas center when outside) |
-| Ctrl+Arrows | Pan view |
-| F | Fit all |
-| Middle drag or Space+drag | Pan view |
-| Ctrl+wheel | Scale selection |
-| Arrows | Move (Shift: ×5, Alt: fine) |
-| + / - | Scale |
-| [ / ] | Rotate (Alt: 1°) |
-| W / H | Shrink width / height (Shift: grow) |
-| 0 | Reset selected placements |
-| Escape | Deselect |
-| Ctrl+Z | Undo |
-| Ctrl+Shift+Z | Redo |
-| Drag handles | Resize / rotate |
-| Alt | Disable snapping |
-| Shift | Lock aspect ratio |
-| J / K | Next / previous effect (in the effects list) |
-| Enter | Apply effect (in the effects list) |
-| Ctrl+P | Open profiles |
-| ? | Show shortcuts |
-| Q | Quit |
+| Section | Shortcut | Action |
+|---|---|---|
+| Selection | Tab | Cycle to next device or zone |
+| Selection | Shift+Tab | Cycle to previous device or zone |
+| Selection | Shift+Click | Toggle item or group in selection |
+| Selection | Drag empty canvas | Select items in area |
+| Selection | N | Add next item or group |
+| Selection | Shift+N | Replace last selected item with next |
+| Selection | I | Select current group member |
+| Selection | Ctrl+Click | Select clicked group member |
+| Selection | Ctrl+G | Group selected items |
+| Selection | Ctrl+Shift+G | Ungroup selected groups |
+| Selection | Escape | Deselect |
+| View | Ctrl++ | Zoom in |
+| View | Ctrl+- | Zoom out |
+| View | Wheel | Zoom around pointer |
+| View | Ctrl+Arrows | Pan view |
+| View | Middle drag | Pan view |
+| View | Space+Drag | Pan view |
+| View | F | Fit all |
+| Arrange | Arrows | Move selection |
+| Arrange | Shift+Arrows | Move selection 5× faster |
+| Arrange | Alt+Arrows | Move selection finely |
+| Arrange | + | Scale up |
+| Arrange | - | Scale down |
+| Arrange | Ctrl+Wheel | Scale selection |
+| Arrange | [ | Rotate counter-clockwise 15° |
+| Arrange | ] | Rotate clockwise 15° |
+| Arrange | Alt+[ | Rotate counter-clockwise 1° |
+| Arrange | Alt+] | Rotate clockwise 1° |
+| Arrange | W | Shrink width |
+| Arrange | Shift+W | Grow width |
+| Arrange | H | Shrink height |
+| Arrange | Shift+H | Grow height |
+| Arrange | Drag handles | Resize or rotate selection |
+| Arrange | Alt | Disable snapping |
+| Arrange | Shift | Lock aspect ratio |
+| Arrange | S | Split into zones or rejoin |
+| Arrange | F2 | Rename selected zone |
+| Arrange | 0 | Reset selected placements |
+| Arrange | Double-click | Reset selected placements |
+| Arrange | Ctrl+Z | Undo |
+| Arrange | Ctrl+Shift+Z | Redo |
+| Effects | J | Next effect |
+| Effects | K | Previous effect |
+| Effects | Enter | Apply effect |
+| General | Ctrl+Tab | Leave canvas for controls |
+| General | Ctrl+P | Open profiles |
+| General | ? | Show shortcuts |
+| General | Q | Quit |
 
 The offline window's
 Start daemon button starts the user service asynchronously and displays failures.
