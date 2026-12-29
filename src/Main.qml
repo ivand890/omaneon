@@ -730,6 +730,12 @@ ApplicationWindow {
                                                         && editor.selectedZone === lightsDevItem.modelData.zone) ? 1 : 0
                                             border.color: theme.accent
 
+                                            // The arrow is shorter than the row; the strip below it still selects.
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                onClicked: mainRowButton.click()
+                                            }
+
                                             // Keep the fold arrow and the row button as sibling controls so fast
                                             // repeated clicks on the arrow never leak double-clicks to row selection.
                                             RowLayout {

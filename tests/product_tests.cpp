@@ -5621,6 +5621,15 @@ export function Shutdown() {}
         QVERIFY(editor->selectedZone().isEmpty());
         QCOMPARE(editor->rows().size(), 14);
 
+        // The strip below the arrow belongs to the row, so it selects instead of doing nothing.
+        clickItem("lightsDevice-virtual:1");
+        QCOMPARE(editor->selected(), QString("virtual:1"));
+        QVERIFY(dev0->height() > fold0->y() + fold0->height() + 4);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          dev0->mapToScene({fold0->x() + fold0->width() / 2, dev0->height() - 3}).toPoint());
+        QCOMPARE(editor->selected(), QString("virtual:0"));
+        QCOMPARE(editor->rows().size(), 14);
+
         // 3. Keyboard Left/Right on the focused row folds and unfolds without recreating delegates.
         QPointer<QQuickItem> dev0Ptr = dev0;
         dev0->forceActiveFocus(Qt::TabFocusReason);
@@ -5672,6 +5681,29 @@ export function Shutdown() {}
         // External CLI/socket split on virtual:2 starts folded.
         QVERIFY(call(socket, "layout.split", {{"id", "virtual:2"}}).contains("result"));
         QTRY_VERIFY(findItem(window->contentItem(), "lightsFold-virtual:2")->isVisible());
+        QCOMPARE(editor->rows().size(), 6);
+
+        // Splitting with S in the middle of a drag also unfolds the new zones.
+        QVERIFY(call(socket, "layout.set", {{"id", "virtual:4"},
+            {"placement", Layout::json({0.40, 0.10, 0.14, 0.14, 0})}}).contains("result"));
+        clickItem("lightsDevice-virtual:4");
+        QCOMPARE(editor->selected(), QString("virtual:4"));
+        QTRY_VERIFY(!client.layout().value("virtual:4").toMap().value("automatic").toBool());
+        const auto dragStart = editor->mapToScene(
+            QPointF(editor->width() * 0.47, editor->height() * 0.17)).toPoint();
+        const auto beforeDrag = client.layout().value("virtual:4").toMap().value("x").toDouble();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, dragStart);
+        QTest::mouseMove(window, dragStart + QPoint(30, 0));
+        QTest::mouseMove(window, dragStart + QPoint(60, 0));
+        QVERIFY(client.layout().value("virtual:4").toMap().value("x").toDouble() > beforeDrag);
+        QTest::keyClick(window, Qt::Key_S);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, dragStart + QPoint(60, 0));
+        QTRY_VERIFY(editor->split());
+        QCOMPARE(editor->rows().size(), 14);
+        QVERIFY(findItem(window->contentItem(), "lightsZone-virtual:4-ch1"));
+        clickItem("lightsDevice-virtual:4");
+        clickItem("splitButton");
+        QTRY_VERIFY(!editor->split());
         QCOMPARE(editor->rows().size(), 6);
 
         // 5. Selecting a zone on the canvas unfolds its device and scrolls to reveal the row.

@@ -191,6 +191,8 @@ bool LayoutEditor::split() const
 void LayoutEditor::toggleSplit()
 {
     if (m_client && canSplit()) {
+        // Cancelling a drag rebuilds the rows, which would drop the expansion recorded below.
+        m_client->cancelLayoutDrag();
         const auto id = selected();
         const auto key = deviceFoldKey(id);
         const bool splitting = !split();
