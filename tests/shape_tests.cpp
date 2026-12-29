@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QPainter>
 #include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -1150,6 +1151,245 @@ private slots:
                      .toObject()["type"], "line");
     }
 
+    void ringHistoryPreservesOtherPlacements()
+    {
+        addVirtual(0);
+        start({root.filePath("zoned")});
+        const QString id = "virtual:0";
+        call("layout.restore", {{"devices", QJsonObject{{id, QJsonObject{
+            {"placement", QJsonValue::Null},
+            {"zones", QJsonObject{{"split", true}, {"placements", QJsonObject{}}}}
+        }}}}});
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(id) && !client.devices().isEmpty());
+        const auto placements = [&] {
+            return call("layout.get", {{"includeZones", true}})[id].toObject()["zoneLayout"]
+                .toObject()["placements"].toObject();
+        };
+        const auto moveRight = [&](double x) {
+            call("layout.set", {{"id", id}, {"zone", "right"},
+                                {"placement", Layout::json({x, 0.3, 0.2, 0.2, 15})}});
+            QTRY_COMPARE(client.layout()[id].toMap()["zoneLayout"].toMap()["placements"]
+                         .toMap()["right"].toMap()["x"].toDouble(), x);
+        };
+        client.setShape({id, "left"}, {Shape::Kind::Ring});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto rounded = placements().value("left");
+        QVERIFY(rounded.isObject());
+        moveRight(0.12);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!placements().contains("left"));
+        QCOMPARE(placements()["right"].toObject()["x"].toDouble(), 0.12);
+        moveRight(0.34);
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(placements().value("left"), rounded);
+        QCOMPARE(placements()["right"].toObject()["x"].toDouble(), 0.34);
+    }
+
+    void rejectedShapeHistory()
+    {
+        addVirtual(0);
+        start({root.filePath("unzoned")});
+        const Layout::Target target{"virtual:0", {}};
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(target.device));
+        client.setShape(target, {Shape::Kind::Frame});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto file = config + "/layout.json";
+        const auto blockSave = [&] {
+            QVERIFY(QFile::rename(file, file + ".saved"));
+            QVERIFY(QDir().mkdir(file));
+        };
+        const auto allowSave = [&] {
+            QVERIFY(QDir().rmdir(file));
+            QVERIFY(QFile::rename(file + ".saved", file));
+        };
+        blockSave();
+        client.setShape(target, {Shape::Kind::Ring});
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.error().isEmpty());
+        QTRY_VERIFY(!client.layout()[target.device].toMap().contains("shape"));
+        QVERIFY(!client.canUndoLayout());
+        QVERIFY(client.canRedoLayout());
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.error().isEmpty());
+        QVERIFY(!client.canUndoLayout());
+        QVERIFY(client.canRedoLayout());
+        allowSave();
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get")[target.device].toObject()["shape"].toObject()["type"], "frame");
+        blockSave();
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.error().isEmpty());
+        QVERIFY(client.canUndoLayout());
+        QVERIFY(!client.canRedoLayout());
+        allowSave();
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(!call("layout.get")[target.device].toObject().contains("shape"));
+    }
+
+    void rejectedShapeBeforeAnotherEdit_data()
+    {
+        QTest::addColumn<bool>("move");
+        QTest::newRow("then-move") << true;
+        QTest::newRow("then-frame") << false;
+    }
+
+    void rejectedShapeBeforeAnotherEdit()
+    {
+        QFETCH(bool, move);
+        addVirtual(0);
+        start({root.filePath("unzoned")});
+        const Layout::Target target{"virtual:0", {}};
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(target.device));
+        const auto initial = call("layout.get");
+        // Reject only the first request, with both edits already in flight.
+        auto &restore = daemon->m_methods["layout.restore"];
+        restore = [original = restore, first = true](const QJsonObject &params, Daemon::Reply reply) mutable {
+            if (first) {
+                first = false;
+                reply({{}, "layout_io_error", "Write failed"});
+            } else {
+                original(params, reply);
+            }
+        };
+        client.setShape(target, {Shape::Kind::Ring});
+        if (move) {
+            client.setItems({{target, {0.2, 0.2, 0.25, 0.4, 30}}}, true);
+        } else {
+            client.setShape(target, {Shape::Kind::Frame});
+        }
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.m_undo.size(), 1);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get"), initial);
+    }
+
+    void pendingShapeHistory()
+    {
+        addVirtual(0);
+        start({root.filePath("unzoned")});
+        const Layout::Target target{"virtual:0", {}};
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        client.startMonitoring(30);
+        QTRY_VERIFY(client.layout().contains(target.device));
+        client.setShape(target, {Shape::Kind::Ring});
+        QVERIFY(!client.canUndoLayout());
+        client.setItems({{target, {0.2, 0.2, 0.25, 0.4, 30}}}, true);
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(client.m_undo.size(), 2);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const auto ring = call("layout.get")[target.device].toObject();
+        QCOMPARE(ring["shape"].toObject()["type"], "ring");
+        QCOMPARE(ring["rotation"].toDouble(), 0.);
+        client.undoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QVERIFY(call("layout.get")[target.device].toObject()["automatic"].toBool());
+        client.redoLayout();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        QCOMPARE(call("layout.get")[target.device].toObject(), ring);
+        client.setShape(target, {Shape::Kind::Frame});
+        client.m_socket.abort();
+        QCOMPARE(client.m_layoutPending, 0);
+        QVERIFY(!client.canUndoLayout() && !client.canRedoLayout());
+    }
+
+    void selectedRingMarkerClearOfLabel()
+    {
+        DaemonClient client({});
+        const Layout::Target target{"virtual:0", {}};
+        auto entry = Layout::json({65. / 320, 0, 190. / 320, 190. / 200, 0}).toVariantMap();
+        entry.insert("name", "Virtual Ring");
+        entry.insert("connected", true);
+        entry.insert("shape", Shape{Shape::Kind::Ring}.toJson().toVariantMap());
+        client.m_layout.insert(target.device, entry);
+        client.m_devices.append(makeStripDevice(target.device, 16).toVariantMap());
+        client.m_previewImage = QImage(320, 200, QImage::Format_RGB32);
+        client.m_previewImage.fill(Qt::red);
+        LayoutEditor editor;
+        editor.setSize({320, 200});
+        editor.setClient(&client);
+        editor.setSelected(target.device);
+        const auto dots = editor.m_leds.value(target);
+        QCOMPARE(dots.size(), 16);
+        QImage image(320, 200, QImage::Format_RGB32);
+        QPainter painter(&image);
+        editor.paint(&painter);
+        painter.end();
+        const auto dir = qEnvironmentVariable("OMANEON_SHAPE_SHOT_DIR");
+        if (!dir.isEmpty()) {
+            QVERIFY(QDir().mkpath(dir));
+            QVERIFY(image.save(dir + "/selected-ring.png"));
+        }
+        const QPointF first = editor.pixel(dots.first());
+        const QLineF direction(first, editor.pixel(dots[1]));
+        QCOMPARE(image.pixelColor(first.toPoint()), QColor(Qt::red));
+        const auto arrow = direction.pointAt(11. / direction.length()).toPoint();
+        QVERIFY(image.pixelColor(arrow).lightness() > 220);
+    }
+
+    void ringStackingOrder_data()
+    {
+        QTest::addColumn<bool>("backward");
+        QTest::addColumn<bool>("selectedRing");
+        QTest::addColumn<bool>("otherRing");
+        for (bool backward : {false, true}) {
+            const QByteArray prefix = backward ? "backward-" : "forward-";
+            QTest::newRow(prefix + "ring-rectangle") << backward << true << false;
+            QTest::newRow(prefix + "rectangle-ring") << backward << false << true;
+            QTest::newRow(prefix + "ring-ring") << backward << true << true;
+        }
+    }
+
+    void ringStackingOrder()
+    {
+        QFETCH(bool, backward);
+        QFETCH(bool, selectedRing);
+        QFETCH(bool, otherRing);
+        DaemonClient client({});
+        const Layout::Target selected{"a", {}}, corner{"b", {}}, crossing{"c", {}};
+        const auto add = [&](const Layout::Target &target, Placement p, bool ring) {
+            auto entry = Layout::json(p).toVariantMap();
+            entry.insert("connected", true);
+            if (ring) {
+                entry.insert("shape", Shape{Shape::Kind::Ring}.toJson().toVariantMap());
+            }
+            client.m_layout.insert(target.device, entry);
+        };
+        const Placement large{0.2, 0.1, 0.5, 0.8, 60};
+        const Placement small{0.2, 0.1, 0.04, 0.06, 20};
+        add(selected, selectedRing ? large : small, selectedRing);
+        add(corner, selectedRing ? small : large, otherRing);
+        add(crossing, {0.1, 0.04, 0.3, 0.3, 30}, otherRing);
+        client.m_order = backward ? Layout::Order{crossing, corner, selected}
+                                  : Layout::Order{selected, corner, crossing};
+        LayoutEditor editor;
+        editor.setClient(&client);
+        editor.setSelected(selected.device);
+        if (backward) {
+            editor.sendBackward();
+        } else {
+            editor.bringForward();
+        }
+        const auto expected = backward ? Layout::Order{selected, crossing, corner}
+                                       : Layout::Order{corner, crossing, selected};
+        QCOMPARE(client.order(), expected);
+    }
+
     void windowZonedShapesAndUndo()
     {
         addVirtual(0);
@@ -1456,6 +1696,20 @@ private slots:
             QVERIFY(item("shapeReverse")->isVisible());
 
             auto *colsField = item("shapeColumns");
+            auto *validator = colsField->property("validator").value<QObject *>();
+            QVERIFY(validator);
+            QVERIFY(validator->setProperty("locale", "en_US"));
+            colsField->forceActiveFocus();
+            QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+            for (auto key : {Qt::Key_1, Qt::Key_Comma, Qt::Key_0, Qt::Key_0, Qt::Key_0}) {
+                QTest::keyClick(window, key);
+            }
+            QCOMPARE(colsField->property("text").toString(), QString("1,000"));
+            QVERIFY(colsField->property("acceptableInput").toBool());
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_COMPARE(client.m_layoutPending, 0);
+            QCOMPARE(daemonZoneShape("left").toObject()["columns"].toInt(), 1000);
+
             colsField->forceActiveFocus();
             QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
             QTest::keyClick(window, Qt::Key_4);

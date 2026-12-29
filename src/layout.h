@@ -54,6 +54,7 @@ public:
     using Order = QList<Target>;
     enum class OrderAction { Front, Forward, Backward, Back };
     using Items = QMap<Target, Placement>;
+    using Overlap = std::function<bool(const Target &, const Target &)>;
     using Filter = std::function<bool(const Target &)>;
     static constexpr int MaxGroups = 128;
     static constexpr int MaxGroupSize = 256;
@@ -75,7 +76,7 @@ public:
     static Order stackingOrder(const Items &items, const Order &order, bool includeUnavailable = false);
     static Order mergeOrder(const Items &items, Order stack, const Order &next);
     static Order reorder(const Items &items, const Order &order, const QList<Target> &selection,
-                         OrderAction action);
+                         OrderAction action, const Overlap &overlap = {});
     static Placement bounds(const Items &items);
     static Items moveItems(Items items, QPointF delta, bool snap);
     static Items resizeItems(const Items &items, QPointF edges, QPointF delta, bool snap);

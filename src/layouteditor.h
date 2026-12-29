@@ -162,6 +162,7 @@ private:
     QPointF ringRotationHandle(const Placement &p) const;
     QList<QPointF> handlesFor(const Placement &p) const;
     void apply(const Placement &p, bool commit);
+    Layout::Order reordered(Layout::OrderAction action) const;
     bool canReorder(Layout::OrderAction action) const;
     void reorder(Layout::OrderAction action);
     void clientChanged();

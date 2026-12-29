@@ -247,8 +247,12 @@ Layout::Order Layout::mergeOrder(const Items &items, Order stack, const Order &n
 }
 
 Layout::Order Layout::reorder(const Items &items, const Order &order,
-                              const QList<Target> &selection, OrderAction action)
+                              const QList<Target> &selection, OrderAction action,
+                              const Overlap &overlap)
 {
+    const auto intersects = [&](const Target &a, const Target &b) {
+        return overlap ? overlap(a, b) : overlaps(items.value(a), items.value(b));
+    };
     const auto current = stackingOrder(items, order);
     std::set<Target> picked;
     for (const auto &target : selection) {
@@ -282,9 +286,8 @@ Layout::Order Layout::reorder(const Items &items, const Order &order,
             if (picked.count(current[j])) {
                 continue;
             }
-            const auto &other = items.value(current[j]);
             for (int k = 0; k < j; ++k) {
-                if (picked.count(current[k]) && overlaps(items.value(current[k]), other)) {
+                if (picked.count(current[k]) && intersects(current[k], current[j])) {
                     targetIndex = j;
                     break;
                 }
@@ -319,9 +322,8 @@ Layout::Order Layout::reorder(const Items &items, const Order &order,
             if (picked.count(current[j])) {
                 continue;
             }
-            const auto &other = items.value(current[j]);
             for (int k = j + 1; k < current.size(); ++k) {
-                if (picked.count(current[k]) && overlaps(items.value(current[k]), other)) {
+                if (picked.count(current[k]) && intersects(current[k], current[j])) {
                     targetIndex = j;
                     break;
                 }

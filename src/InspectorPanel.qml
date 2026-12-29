@@ -498,11 +498,12 @@ Rectangle {
                                 Layout.fillWidth: true
                                 implicitHeight: 36
                                 modelText: String(root.editor?.shape.columns ?? 1)
-                                validator: IntValidator { bottom: 1; top: 8192 }
+                                validator: IntValidator { id: columnsValidator; bottom: 1; top: 8192 }
                                 Accessible.name: qsTr("Columns")
                                 onCommitted: value => {
                                     if (root.editor)
-                                        root.editor.setShapeOption("columns", Number(value))
+                                        root.editor.setShapeOption("columns",
+                                            Number.fromLocaleString(Qt.locale(columnsValidator.locale), value))
                                 }
                                 onVisibleChanged: {
                                     if (!visible)

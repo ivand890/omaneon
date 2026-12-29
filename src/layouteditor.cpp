@@ -608,9 +608,80 @@ void LayoutEditor::ungroup()
     }
 }
 
+static bool ringOverlaps(const Placement &ring, const Placement &other, bool otherRing)
+{
+    // Scale the ring to a unit disk. Its rotation affects only the LED positions.
+    const auto center = Layout::map(ring, {.5, .5});
+    const auto normalized = [&](const QPointF &p) {
+        return QPointF(2 * (p.x() - center.x()) / ring.width, 2 * (p.y() - center.y()) / ring.height);
+    };
+    constexpr double inside = 1.0 - 1e-9;
+    if (otherRing) {
+        const auto d = normalized(Layout::map(other, {.5, .5}));
+        const double rx = other.width / ring.width;
+        const double ry = other.height / ring.height;
+        if (std::abs(d.x()) >= 1 + rx || std::abs(d.y()) >= 1 + ry) {
+            return false;
+        }
+        if (qFuzzyCompare(rx, ry)) {
+            return std::hypot(d.x(), d.y()) < rx + inside;
+        }
+
+        // For different aspect ratios, find the closest point on the second
+        // ellipse. Its normal passes through the disk center, and the length
+        // in ellipse coordinates decreases monotonically with t.
+        const auto closest = [&](double t) {
+            return QPointF(d.x() * rx * rx / (rx * rx + t), d.y() * ry * ry / (ry * ry + t));
+        };
+        double lo = 0, hi = std::hypot(rx * d.x(), ry * d.y());
+        for (int i = 0; i < 60; ++i) {
+            const double t = (lo + hi) / 2;
+            const auto point = closest(t);
+            if (std::hypot(point.x() / rx, point.y() / ry) > 1) {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        return QLineF(d, closest(lo)).length() < inside;
+    }
+
+    const auto polygon = Layout::polygon(other);
+    if (polygon.containsPoint(center, Qt::OddEvenFill)) {
+        return true;
+    }
+    auto a = normalized(polygon.last());
+    for (const auto &vertex : polygon) {
+        const auto b = normalized(vertex);
+        const auto edge = b - a;
+        const auto t = qBound(0., -QPointF::dotProduct(a, edge) / QPointF::dotProduct(edge, edge), 1.);
+        const auto nearest = a + edge * t;
+        if (QPointF::dotProduct(nearest, nearest) < inside * inside) {
+            return true;
+        }
+        a = b;
+    }
+    return false;
+}
+
+Layout::Order LayoutEditor::reordered(Layout::OrderAction action) const
+{
+    return Layout::reorder(m_placements, m_order, m_selection, action, [this](const Target &a, const Target &b) {
+        const auto first = m_placements.value(a);
+        const auto second = m_placements.value(b);
+        if (isRing(a)) {
+            return ringOverlaps(first, second, isRing(b));
+        }
+        if (isRing(b)) {
+            return ringOverlaps(second, first, false);
+        }
+        return Layout::overlaps(first, second);
+    });
+}
+
 bool LayoutEditor::canReorder(Layout::OrderAction action) const
 {
-    return Layout::reorder(visualItems(m_placements), m_order, m_selection, action) != m_order;
+    return reordered(action) != m_order;
 }
 
 void LayoutEditor::reorder(Layout::OrderAction action)
@@ -618,7 +689,7 @@ void LayoutEditor::reorder(Layout::OrderAction action)
     if (!m_client) {
         return;
     }
-    const auto next = Layout::reorder(visualItems(m_placements), m_order, m_selection, action);
+    const auto next = reordered(action);
     if (next != m_order) {
         m_client->setOrder(next);
     }
@@ -1528,6 +1599,15 @@ void LayoutEditor::paint(QPainter *painter)
     painter->setClipRect(boundingRect(), Qt::IntersectClip);
     painter->setRenderHint(QPainter::SmoothPixmapTransform);
     painter->drawImage(canvasRect(), m_image);
+    // A label pinned to the canvas edge can land on the direction arrow.
+    QList<QRectF> markers;
+    for (const auto &target : std::as_const(m_selection)) {
+        const auto dots = m_leds.value(target);
+        if (!dots.isEmpty() && m_entries.value(target.device).toMap().value("connected", true).toBool()) {
+            const auto first = pixel(dots.first());
+            markers.append(QRectF(first - QPointF(18, 18), QSizeF(36, 36)));
+        }
+    }
     auto drawLabel = [&](const QPointF &center, double yOffset, const QString &text,
                          double limit = 200.0, bool zone = false) {
         const QFontMetricsF metrics(painter->font());
@@ -1538,7 +1618,16 @@ void LayoutEditor::paint(QPainter *painter)
         const double pillHeight = qMax(18.0, metrics.height() + 4.0);
         const double left = qBound(4.0, center.x() - pillWidth / 2.0, qMax(4.0, width() - pillWidth - 4.0));
         const double top = qBound(4.0, center.y() + yOffset, qMax(4.0, height() - pillHeight - 4.0));
-        const QRectF pill(left, top, pillWidth, pillHeight);
+        QRectF pill(left, top, pillWidth, pillHeight);
+        for (const auto &marker : std::as_const(markers)) {
+            if (pill.intersects(marker)) {
+                if (marker.bottom() + pillHeight + 6 <= height()) {
+                    pill.moveTop(marker.bottom() + 2);
+                } else if (marker.top() >= pillHeight + 6) {
+                    pill.moveBottom(marker.top() - 2);
+                }
+            }
+        }
         painter->setPen(QPen(QColor(255, 255, 255, 210), 1));
         painter->setBrush(QColor(16, 16, 20, 225));
         painter->drawRoundedRect(pill, 4, 4);
@@ -1566,6 +1655,7 @@ void LayoutEditor::paint(QPainter *painter)
         return false;
     });
     ids.append(selectedTargets);
+    QList<QPair<QList<QPointF>, QColor>> firstLeds;
     for (const auto &id : ids) {
         const auto p = m_placements.value(id);
         const bool selected = m_selection.contains(id);
@@ -1671,7 +1761,7 @@ void LayoutEditor::paint(QPainter *painter)
                 painter->drawEllipse(dot, dotRadius, dotRadius);
             }
             if (selected && !dots.isEmpty()) {
-                drawFirstLed(painter, dots, sampleColor(dots.first()));
+                firstLeds.append({dots, sampleColor(dots.first())});
             }
         }
         if ((selectionCount() <= 1 || !m_compact)
@@ -1699,6 +1789,9 @@ void LayoutEditor::paint(QPainter *painter)
     }
     if (m_placements.contains(m_selected)) {
         drawHandles(painter, selection);
+    }
+    for (const auto &led : std::as_const(firstLeds)) {
+        drawFirstLed(painter, led.first, led.second);
     }
     if (m_gesture == Gesture::Rectangle) {
         auto fill = m_accent;
