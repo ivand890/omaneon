@@ -906,13 +906,6 @@ void Daemon::registerMethods()
                 }
             }
         }
-        if (includeOrder) {
-            for (const auto &target : std::as_const(m_layout.order)) {
-                if (!effective.placements.contains(target.device)) {
-                    effective.placements.insert(target.device, {});
-                }
-            }
-        }
         auto result = effective.toJson();
         for (auto it = result.begin(); it != result.end(); ++it) {
             auto entry = it.value().toObject();
@@ -2508,7 +2501,7 @@ Daemon::Result Daemon::applyProfile(const QString &id)
     }
     auto output = m_output;
     auto layout = currentLayout();
-    Profiles::restore(profile, &output, &layout);
+    Profiles::restore(profile, &output, &layout, m_devices->devices());
     Layout parsed;
     QString error;
     if (!Layout::fromJson(layout.value("placements").toObject(), &parsed, &error)

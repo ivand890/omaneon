@@ -18,6 +18,68 @@ bool validId(const QString &id)
     return pattern.match(id).hasMatch();
 }
 
+Layout::Order storedOrder(const QJsonObject &layout)
+{
+    Layout::Order order;
+    Layout::orderFromJson(layout.value("order"), &order, [](const auto &) { return true; });
+    return order;
+}
+
+// Automatic placements may have no geometry in the snapshot. Their IDs
+// still participate in the implicit part of the stack.
+Layout::Items orderTargets(const QJsonObject &layout, const QJsonArray &devices)
+{
+    Layout::Items items;
+    const auto zones = layout.value("zones").toObject();
+    const auto names = layout.value("zoneNames").toObject();
+    for (const auto &value : devices) {
+        const auto id = value.toString();
+        const auto state = zones.value(id).toObject();
+        if (state.value("split").toBool()) {
+            const auto placed = state.value("placements").toObject().keys();
+            for (const auto &zone : placed + names.value(id).toObject().keys()) {
+                items.insert({id, zone}, {});
+            }
+        } else {
+            items.insert({id, {}}, {});
+        }
+    }
+    return items;
+}
+
+Layout::Order restoredOrder(const QJsonObject &saved, const QJsonArray &known,
+                            const QJsonObject &layout, const QJsonObject &rememberedNames)
+{
+    const auto savedOrder = storedOrder(saved);
+    const auto previous = storedOrder(layout);
+    if (previous.isEmpty() && savedOrder.isEmpty()) {
+        return {};
+    }
+    auto newer = rememberedNames.keys() + layout.value("placements").toObject().keys()
+        + layout.value("zones").toObject().keys();
+    newer.removeDuplicates();
+    newer.removeIf([&](const auto &id) { return known.contains(id); });
+    if (newer.isEmpty()) {
+        return savedOrder;
+    }
+
+    // Use the restored split state, so a former parent or its former zones
+    // cannot take slots in the merged stack.
+    const auto items = orderTargets(saved, known);
+    auto all = orderTargets(layout, QJsonArray::fromStringList(newer));
+    all.insert(items);
+    const auto order = Layout::mergeOrder(all, Layout::stackingOrder(all, previous),
+                                          Layout::stackingOrder(items, savedOrder));
+    if (order.size() <= Layout::MaxOrder) {
+        return order;
+    }
+    // If the exact merge cannot fit, prioritize the saved profile and keep
+    // as many newer entries as the limit allows.
+    auto remaining = previous;
+    Layout::removeTargets(remaining, [&](const auto &target) { return known.contains(target.device); });
+    return remaining.last(qMin(remaining.size(), Layout::MaxOrder - savedOrder.size())) + savedOrder;
+}
+
 bool validProfile(const QJsonObject &profile, Layout *geometry = nullptr)
 {
     const auto name = profile.value("name").toString();
@@ -222,16 +284,16 @@ bool Profiles::matches(const QJsonObject &profile, const QJsonObject &output,
     if (relevant != geometry.value("groups").toObject()) {
         return false;
     }
-    QJsonArray relevantOrder;
-    for (const auto &entry : layout.value("order").toArray()) {
-        if (known.contains(entry.toObject().value("id"))) {
-            relevantOrder.append(entry);
-        }
+    if (geometry.value("order") == layout.value("order")) {
+        return true;
     }
-    return relevantOrder == geometry.value("order").toArray();
+    const auto items = orderTargets(geometry, known);
+    return Layout::stackingOrder(items, storedOrder(layout))
+        == Layout::stackingOrder(items, storedOrder(geometry));
 }
 
-void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObject *layout)
+void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObject *layout,
+                       const QJsonArray &connected)
 {
     // Inserting Undefined removes a previous override or placement. Do this only
     // for devices the snapshot knows, including those currently unplugged.
@@ -247,6 +309,11 @@ void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObj
     *output = profile.value("output").toObject();
     output->insert("devices", merge(devices, output->value("devices").toObject()));
     const auto saved = profile.value("layout").toObject();
+    auto rememberedNames = layout->value("names").toObject();
+    for (const auto &value : connected) {
+        const auto device = value.toObject();
+        rememberedNames.insert(device.value("id").toString(), device.value("name"));
+    }
     for (const QString field : {"placements", "zones", "names", "zoneNames"}) {
         const auto current = layout->value(field).toObject();
         auto entries = merge(current, saved.value(field).toObject());
@@ -302,25 +369,19 @@ void Profiles::restore(const QJsonObject &profile, QJsonObject *output, QJsonObj
     } else {
         layout->insert("groups", groups);
     }
-    // Keep newer unknown devices' stored order below the restored snapshot's order.
-    const auto savedOrder = saved.value("order").toArray();
-    QJsonArray unknownOrder;
-    for (const auto &entry : layout->value("order").toArray()) {
-        if (!known.contains(entry.toObject().value("id"))) {
-            unknownOrder.append(entry);
-        }
-    }
-    const qsizetype keepUnknown = qMax<qsizetype>(0, Layout::MaxOrder - savedOrder.size());
-    QJsonArray order;
-    for (qsizetype i = qMax<qsizetype>(0, unknownOrder.size() - keepUnknown); i < unknownOrder.size(); ++i) {
-        order.append(unknownOrder.at(i));
-    }
-    for (const auto &entry : savedOrder) {
-        order.append(entry);
-    }
+    const auto order = restoredOrder(saved, known, *layout, rememberedNames);
     if (order.isEmpty()) {
         layout->remove("order");
     } else {
-        layout->insert("order", order);
+        // A previously implicit automatic target now needs a remembered label
+        // so validation can identify it after a restart, even while unplugged.
+        auto names = layout->value("names").toObject();
+        for (const auto &target : order) {
+            if (target.zone.isEmpty() && !names.contains(target.device)) {
+                names.insert(target.device, rememberedNames.value(target.device).toString(target.device));
+            }
+        }
+        layout->insert("names", names);
+        layout->insert("order", Layout::orderToJson(order));
     }
 }

@@ -72,7 +72,8 @@ public:
     static void removeTargets(Order &order, const Filter &remove);
     bool loadOrder(const QJsonObject &state);
     static bool overlaps(const Placement &a, const Placement &b);
-    static QList<Target> stackingOrder(const Items &items, const Order &order);
+    static Order stackingOrder(const Items &items, const Order &order, bool includeUnavailable = false);
+    static Order mergeOrder(const Items &items, Order stack, const Order &next);
     static Order reorder(const Items &items, const Order &order, const QList<Target> &selection,
                          OrderAction action);
     static Placement bounds(const Items &items);

@@ -202,12 +202,12 @@ bool Layout::overlaps(const Placement &a, const Placement &b)
         && !separated(pb[1] - pb[0]) && !separated(pb[2] - pb[1]);
 }
 
-QList<Layout::Target> Layout::stackingOrder(const Items &items, const Order &order)
+Layout::Order Layout::stackingOrder(const Items &items, const Order &order, bool includeUnavailable)
 {
     std::set<Target> ordered;
     QList<Target> tail;
     for (const auto &target : order) {
-        if (items.contains(target) && ordered.insert(target).second) {
+        if ((includeUnavailable || items.contains(target)) && ordered.insert(target).second) {
             tail.append(target);
         }
     }
@@ -220,6 +220,30 @@ QList<Layout::Target> Layout::stackingOrder(const Items &items, const Order &ord
     }
     result.append(tail);
     return result;
+}
+
+Layout::Order Layout::mergeOrder(const Items &items, Order stack, const Order &next)
+{
+    // Only replace the slots of the items being reordered. The rest may be
+    // unplugged or belong to devices added since a profile was saved.
+    const std::set<Target> moving(next.cbegin(), next.cend());
+    auto replacement = next.cbegin();
+    for (auto &target : stack) {
+        if (moving.count(target)) {
+            target = *replacement++;
+        }
+    }
+    if (stack.size() > MaxOrder) {
+        // An ascending prefix is implicit. Keep unavailable targets explicit
+        // so the next edit still knows where their slots are.
+        qsizetype prefix = 0;
+        while (prefix < stack.size() && items.contains(stack[prefix])
+               && (prefix == 0 || stack[prefix - 1] < stack[prefix])) {
+            ++prefix;
+        }
+        stack.remove(0, prefix);
+    }
+    return stack;
 }
 
 Layout::Order Layout::reorder(const Items &items, const Order &order,
@@ -329,18 +353,8 @@ Layout::Order Layout::reorder(const Items &items, const Order &order,
     if (next == current) {
         return order;
     }
-    // Preserve stored targets not currently visible on the canvas (such as empty zones).
-    Order result;
-    for (const auto &target : order) {
-        if (!items.contains(target) && !result.contains(target)) {
-            result.append(target);
-        }
-    }
-    if (result.size() + next.size() > MaxOrder) {
-        return order;
-    }
-    result.append(next);
-    return result;
+    const auto result = mergeOrder(items, stackingOrder(items, order, true), next);
+    return result.size() <= MaxOrder ? result : order;
 }
 
 Placement Layout::bounds(const Items &items)

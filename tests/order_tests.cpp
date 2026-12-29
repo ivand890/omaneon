@@ -2,6 +2,7 @@
 #include "daemonclient.h"
 #include "layout.h"
 #include "layouteditor.h"
+#include "profiles.h"
 #include "theme.h"
 #include "translator.h"
 #include "virtualenumerator.h"
@@ -260,7 +261,139 @@ private slots:
         };
         const T hiddenEmpty{"z", "empty"};
         QCOMPARE(Layout::reorder(zoneItems, {hiddenEmpty}, {z1}, A::Front),
-                 (Layout::Order{hiddenEmpty, z2, z1}));
+                 (Layout::Order{z2, z1, hiddenEmpty}));
+    }
+
+    void unavailableTargetsKeepSlots()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}}, h{"h", {}}, z{"z", "empty"};
+        Layout::Items items{{a, {}}, {b, {}}};
+        const auto moved = Layout::reorder(items, {a, b, h}, {a}, Layout::OrderAction::Forward);
+        items.insert(h, {});
+        QCOMPARE(Layout::stackingOrder(items, moved), (Layout::Order{b, a, h}));
+        QCOMPARE(Layout::reorder(items, {b, z, a}, {a}, Layout::OrderAction::Back),
+                 (Layout::Order{a, h, z, b}));
+    }
+
+    void reorderBeyondLimit()
+    {
+        Layout::Items items;
+        for (int i = 0; i <= Layout::MaxOrder; ++i) {
+            items.insert({QString::number(i), {}}, {});
+        }
+        const auto ids = items.keys();
+        const qsizetype middle = ids.size() / 2;
+        using A = Layout::OrderAction;
+        const QMap<A, qsizetype> destinations{{A::Front, ids.size() - 1}, {A::Forward, middle + 1},
+                                             {A::Backward, middle - 1}, {A::Back, 0}};
+        for (const auto &[action, to] : destinations.asKeyValueRange()) {
+            auto expected = ids;
+            expected.move(middle, to);
+            const auto order = Layout::reorder(items, {}, {ids[middle]}, action);
+            QVERIFY(order.size() <= Layout::MaxOrder);
+            QCOMPARE(Layout::stackingOrder(items, order), expected);
+        }
+        // With two extra items a descending first pair cannot be encoded.
+        items.insert({"z", {}}, {});
+        QCOMPARE(Layout::reorder(items, {}, {ids[middle]}, A::Back), Layout::Order{});
+    }
+
+    void unpluggedAutomaticTargetDoesNotTakeClicks()
+    {
+        add(0);
+        add(1);
+        start();
+        DaemonClient client(root.filePath("omaneon/daemon.sock"));
+        QQuickWindow window;
+        window.resize(640, 400);
+        LayoutEditor editor(window.contentItem());
+        editor.setSize(window.size());
+        editor.setClient(&client);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        client.startMonitoring(50);
+        QTRY_COMPARE(client.layout().size(), 2);
+        editor.setSelected("virtual:0");
+        editor.bringToFront();
+        QTRY_COMPARE(client.m_layoutPending, 0);
+        const Layout::Order order{{"virtual:1", {}}, {"virtual:0", {}}};
+        QCOMPARE(client.order(), order);
+        editor.setSelected({});
+        const auto before = client.layout().value("virtual:1");
+        devices.removeEndpoint("virtual:0");
+        QTRY_COMPARE(client.devices().size(), 1);
+        QTRY_VERIFY(client.layout().value("virtual:1") != before);
+        QCOMPARE(editor.selectionCount(), 0);
+        QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, editor.canvasRect().center().toPoint());
+        QCOMPARE(editor.selected(), QString("virtual:1"));
+        QVERIFY(!client.layout().contains("virtual:0"));
+        QCOMPARE(client.order(), order);
+        add(0);
+        QTRY_COMPARE(client.layout().size(), 2);
+        QCOMPARE(client.order(), order);
+    }
+
+    void profileKeepsNewerSlots()
+    {
+        add(0);
+        add(1);
+        start();
+        call("profile.save", {{"name", "Default"}});
+        add(2);
+        QTRY_COMPARE(call("status")["deviceStates"].toObject()["running"], 3);
+        const Layout::Target a{"virtual:0", {}}, b{"virtual:1", {}}, c{"virtual:2", {}};
+        const Layout::Items items{{a, {}}, {b, {}}, {c, {}}};
+        const auto setOrder = [&](const Layout::Order &order) {
+            call("layout.restore", {{"devices", QJsonObject{}}, {"order", Layout::orderToJson(order)}});
+        };
+        const auto apply = [&](const Layout::Order &expected) {
+            QCOMPARE(call("profile.apply", {{"name", "Default"}})["unsavedChanges"], false);
+            Layout::Order order;
+            const auto snapshot = call("layout.get", {{"includeOrder", true}});
+            QVERIFY(Layout::orderFromJson(snapshot["order"], &order, [](const auto &) { return true; }));
+            QCOMPARE(Layout::stackingOrder(items, order), expected);
+        };
+        // Neither b nor c has a saved name or placement yet.
+        setOrder({a});
+        QCOMPARE(call("status")["unsavedChanges"], true);
+        apply({a, c, b});
+        setOrder({c, a, b});
+        QCOMPARE(call("status")["unsavedChanges"], false);
+        apply({c, a, b});
+        stop();
+        start();
+        QVERIFY(!QFileInfo::exists(config + "/layout.json.bad"));
+        QCOMPARE(call("status")["unsavedChanges"], false);
+    }
+
+    void profileOrderLimit()
+    {
+        const Layout::Target a{"a", {}}, b{"b", {}};
+        Layout::Items items{{a, {}}, {b, {}}};
+        Layout::Order newer;
+        QJsonObject names;
+        for (int i = Layout::MaxOrder; i > 0; --i) {
+            const auto id = QString("n%1").arg(i, 4, 10, QChar('0'));
+            names.insert(id, id);
+            newer.append({id, {}});
+            items.insert({id, {}}, {});
+        }
+        const auto restore = [&](const Layout::Order &saved, const Layout::Order &expected) {
+            const QJsonObject profile{{"knownDevices", QJsonArray{"a", "b"}},
+                {"layout", QJsonObject{{"names", QJsonObject{{"a", "a"}, {"b", "b"}}},
+                                       {"order", Layout::orderToJson(saved)}}}};
+            QJsonObject layout{{"names", names}, {"order", Layout::orderToJson(newer)}};
+            QJsonObject output;
+            Profiles::restore(profile, &output, &layout, {});
+            Layout parsed;
+            QVERIFY(parsed.loadOrder(layout));
+            QCOMPARE(Layout::stackingOrder(items, parsed.order), expected);
+            QVERIFY(Profiles::matches(profile, output, layout));
+        };
+        restore({a, b}, Layout::Order{a, b} + newer);
+        // Reversing the first pair leaves no long enough implicit prefix.
+        // The saved order takes priority over the two oldest stack entries.
+        restore({b, a}, Layout::Order{newer[1], newer[0]} + newer.mid(2) + Layout::Order{b, a});
     }
 
     void jsonValidation()
@@ -365,7 +498,7 @@ private slots:
         devices.removeEndpoint("virtual:2");
         start();
         QCOMPARE(snapshot()["order"].toArray(), order0);
-        QCOMPARE(snapshot()["devices"].toObject()["virtual:2"].toObject()["connected"], false);
+        QVERIFY(!snapshot()["devices"].toObject().contains("virtual:2"));
         call("layout.set", {{"id", "virtual:2"}, {"placement", Layout::json({0.3, 0.3, 0.3, 0.3, 15})}});
         QCOMPARE(snapshot()["order"].toArray(), order0);
 
@@ -415,11 +548,12 @@ private slots:
         const auto withNewer = Layout::orderToJson({{"virtual:0", {}}, {"virtual:3", {}}, {"virtual:1", {}}});
         call("layout.restore", {{"devices", QJsonObject{}}, {"order", withNewer}});
         call("profile.apply", {{"name", "Legacy"}});
-        QCOMPARE(snapshot()["order"].toArray(), Layout::orderToJson({{"virtual:3", {}}}));
+        QCOMPARE(snapshot()["order"].toArray(), Layout::orderToJson({
+            {"virtual:0", {}}, {"virtual:1", {}}, {"virtual:3", {}}, {"virtual:2", {}}}));
         QCOMPARE(call("status")["unsavedChanges"], false);
         call("profile.apply", {{"name", "Ordered"}});
         QCOMPARE(snapshot()["order"].toArray(),
-                 Layout::orderToJson({{"virtual:3", {}}, {"virtual:1", {}}, {"virtual:0", {}}}));
+                 Layout::orderToJson({{"virtual:2", {}}, {"virtual:1", {}}, {"virtual:3", {}}, {"virtual:0", {}}}));
         QCOMPARE(call("status")["unsavedChanges"], false);
 
         // Corrupt order in layout.json keeps valid entries and writes .bad backup;

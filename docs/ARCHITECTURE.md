@@ -248,6 +248,9 @@ Stacking order is stored alongside groups as one bounded bottom-to-top list of
 unique targets (`order` in `layout.json`, profiles and `layout.restore`, at most
 1024 entries). Unordered items stay in ascending `(device, zone)` order below
 ordered ones, so layouts and profiles saved without an order load unchanged.
+If a reorder would exceed the limit, the editor omits the ascending prefix
+that the default order reproduces. If the rest still exceeds the limit,
+the action is unavailable.
 Order affects only editor painting and click hit-testing; the sampler never reads
 it. Pure helpers in `Layout` (`overlaps`, `stackingOrder`, `reorder`) apply
 Bring to front, Bring forward, Send backward and Send to back to the whole
@@ -255,11 +258,11 @@ selection as a block while keeping member order. Forward and backward test
 rotated polygon overlap with the Separating Axis Theorem and step past the
 nearest overlapping unselected item, gathering a scattered selection at its
 topmost (or bottommost) member so no member moves the other way. Actions that
-change nothing send no write and add no undo step. Restore accepts remembered
-zones that a connected plugin no longer reports, because every reorder sends the
-whole list. Splitting removes whole-device entries and rejoining (or
-resetting a connected split device) removes zone entries; unplugging preserves
-stored order.
+change nothing send no write and add no undo step. Reordering fills only the
+slots of visible items. Stored targets missing from the canvas keep their
+slots, including zones a connected plugin no longer reports. Restore accepts
+these remembered zones. Splitting removes whole-device entries and rejoining
+(or resetting a connected split device) removes zone entries.
 
 ## Window
 
@@ -583,7 +586,7 @@ Missing IDs and unparseable requests use a null response ID.
 | `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
-| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` and `includeOrder: true` wrap this result as `{devices, groups?, order?}` and include unplugged automatic targets |
+| `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices) where present. Optional `includeGroups: true` and `includeOrder: true` wrap this result as `{devices, groups?, order?}`. Groups include unplugged automatic members in `devices`. Order alone adds no device entries and retains unplugged targets in `order` |
 | `layout.restore` | Params: `{devices: {id: {placement, zones}, …}}`. Each placement is a whole placement or null for automatic. Each zones value is a stored `{split, placements: {zoneId: placement}}` or null to remove zone state. A device may supply `customZoneNames`, `shape` (for devices without zones) or `zoneShapes` (for zoned devices) patches alone or alongside both geometry fields; shape changes commit atomically to `layout.json`. Optional `groups` replaces the complete group map and optional `order` replaces the bottom-to-top stacking order array atomically with the device edits. With `groups` or `order`, `devices` may be empty. Returns `{}` |
 | `layout.zones` | Params: `{id?}`; object keyed by device ID with `{name, connected, split, zones: [{id, name, customName?, shape?, size, ledCount, x, y, width, height, rotation, automatic}]}` |
 | `layout.split` | Params: `{id}`; splits a zoned device into its zones (initializing unplaced zones from the whole placement, rounded when a zone has shape `ring`) and returns its zone entry |
@@ -748,6 +751,10 @@ devices are ungrouped. Apply detaches known devices from current groups before
 restoring saved groups, retaining groups of at least two other members. If their
 ID conflicts with a restored group they receive a new ID. The unsaved indicator
 compares groups touching known devices, including names and membership.
+For stacking, the indicator compares the relative order of known targets,
+including the implicit ID order. Apply restores that sequence in the slots
+held by known targets, leaving newer devices in place. If the merged order
+cannot fit in 1024 entries, the saved order takes priority.
 The daemon validates the saved values and merged layout, writes
 both settings files synchronously and loads the effect before the next frame.
 It retains the previous files for rollback if a write or effect load fails.
