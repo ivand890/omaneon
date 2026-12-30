@@ -8,7 +8,8 @@
 namespace EffectFiles {
 
 inline constexpr qsizetype MaxBytes = 256 * 1024;
-inline constexpr int MaxIdLength = 128;
+inline constexpr int MaxFileNameBytes = 255;
+inline constexpr int MaxIdLength = MaxFileNameBytes - 4; // "<id>.qml" must fit in 255 bytes
 
 bool validImportId(const QString &id);
 bool validDeleteId(const QString &id);
@@ -30,10 +31,11 @@ bool confirmImport(const QString &id, const QString &filePath, bool trust, bool 
 // Sets *missing = true if the directory does not exist.
 int openUserDirectory(const QString &directory, bool *missing, QString *error);
 
-// Writes a validated effect into the user effects directory atomically with QSaveFile,
-// refusing symlinks for the directory and target file and never overwriting without replace.
+// Writes a validated effect into the pinned user effects directory atomically via a staged
+// temporary file, refusing symlinks for the directory and target file and never overwriting without replace.
 bool writeUserEffect(const QString &directory, const QString &id, const QByteArray &bytes,
-                     bool replace, QString *code, QString *error);
+                     bool replace, QString *code, QString *error,
+                     const std::function<void()> &beforePublish = {});
 
 // Checks whether the user directory and target file allow import before executing any QML.
 bool checkUserEffectWritable(const QString &directory, const QString &id, bool replace,

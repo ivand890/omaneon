@@ -310,29 +310,35 @@ identically.
   JSON and never the warning or prompt.
 - **IDs and collisions**: import IDs come from the file name (stripping `.qml`)
   or `--as <id>` and allow only ASCII letters, digits, `-` and `_`, starting
-  with a letter or digit (never a path). Imports never shadow bundled effects
+  with a letter or digit (never a path), up to 251 characters so `<id>.qml`
+  fits within the 255-byte file name limit. Imports never shadow bundled effects
   (in `/usr/share/omaneon/effects` or embedded `:/effects`, even if the bundled
   copy is broken) and suggest `--as`. Replacing an existing user effect requires
   `--replace` (`"replace": true`).
 - **Atomicity and live reload**: after acceptance, `effects.import` validates
-  the candidate fully (with the same checks as discovery, plus active reload
-  validation when replacing the active effect) before writing atomically via
-  `QSaveFile` and updating the catalogue. A failed validation, write or reload
-  leaves no new, changed or staging file and preserves the catalogue and active
-  effect. Replacing the active effect reloads it, keeping remembered parameter
-  values that remain valid and using defaults for the rest. Importing a
-  different effect leaves the active effect, its clock, audio capture and screen
-  capture untouched.
-- **Export and delete**: `effects.export` returns the source of any healthy
-  bundled or user effect; the CLI writes the destination file atomically and
-  never overwrites an existing file without `--replace` (closing the existence
-  race with `RENAME_NOREPLACE`). `effects.delete` removes only regular `.qml`
-  files directly inside the user's effects directory (including hand-placed
-  broken files whose names are not legal import IDs, without permitting path
-  traversal or deleting/writing through symlinks). Bundled effects and the
-  currently active user effect are refused; deleting a hand-placed user shadow
-  reveals the bundled effect again. Profiles referencing a deleted effect keep
-  returning `invalid_profile`.
+  the candidate fully (with the same checks as discovery, plus validation with
+  any still-valid remembered parameter values for both active reloads and
+  inactive replacements) before staging to a hidden temporary file inside the
+  pinned user effects directory, syncing it, publishing atomically (using
+  `RENAME_NOREPLACE` unless `replace` is true), updating the catalogue and
+  flushing `state.json` when saved parameters change. A failed validation, write
+  or reload leaves no new, changed or staging file and preserves the catalogue
+  and active effect. Replacing the active effect reloads it, keeping remembered
+  parameter values that remain valid and using defaults for the rest. Importing
+  a different effect leaves the active effect, its clock, audio capture and
+  screen capture untouched.
+- **Export and delete**: `effects.export` returns the source of any listed
+  bundled or user effect (including a broken one when no healthy entry exists,
+  with a healthy entry winning when both exist, subject to the same size and
+  UTF-8 checks); the CLI writes the destination file atomically and never
+  overwrites an existing file without `--replace` (closing the existence race
+  with `RENAME_NOREPLACE`). `effects.delete` removes only regular `.qml` files
+  directly inside the user's effects directory (including hand-placed broken
+  files whose names are not legal import IDs, without permitting path traversal
+  or deleting/writing through symlinks). Bundled effects and the currently
+  active user effect are refused; deleting a hand-placed user shadow reveals the
+  bundled effect again. Profiles referencing a deleted effect keep returning
+  `invalid_profile`.
 
 ## Performance
 

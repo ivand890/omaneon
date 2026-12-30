@@ -3,6 +3,7 @@
 #include "daemon.h"
 #include "effectfiles.h"
 #include "effectrenderer.h"
+#include "hostconfig.h"
 #include "screensource.h"
 #include "virtualenumerator.h"
 #include <QDir>
@@ -984,7 +985,7 @@ private slots:
         // 2. Bad IDs.
         for (const QString &badId : QStringList{
                  "", "-start", "_start", "a.b", "../evil", "a/b", "has space",
-                 QString::fromUtf8("caf\xC3\xA9"), QString(129, 'a')}) {
+                 QString::fromUtf8("caf\xC3\xA9"), QString(252, 'a')}) {
             const auto reply = rpc(socket, "effects.import", {
                 {"id", badId},
                 {"data", QString::fromLatin1(valid.toBase64())},
@@ -1401,6 +1402,732 @@ Item {
         QCOMPARE(rpc(socket, "effects.delete", {{"id", "victim"}})["error"].toObject()["code"].toString(),
                  QString("effect_io_error"));
         QVERIFY(QFileInfo::exists(realDir + "/victim.qml"));
+    }
+
+    void writeUserEffectAtomicRaces()
+    {
+        const QByteArray fresh = simpleEffect("Fresh", "#123456");
+        const QByteArray raced = simpleEffect("Raced", "#654321");
+        const QByteArray outsideSecret = simpleEffect("Outside Secret", "#abcdef");
+
+        // 1. Race without replace: file created before publish must NOT be overwritten,
+        //    and the staging file must never be discoverable as an effect or left behind.
+        {
+            const QString dir = freshSubdir("user-race-file");
+            bool hookRan = false;
+            QString code;
+            QString error;
+            const bool ok = EffectFiles::writeUserEffect(
+                dir, "raced", fresh, false, &code, &error, [&] {
+                    hookRan = true;
+                    const auto entries = QDir(dir).entryList(
+                        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden);
+                    QCOMPARE(entries.size(), 1);
+                    QVERIFY(!entries.first().endsWith(".qml"));
+                    EffectRenderer probe;
+                    QString probeErr;
+                    QVERIFY2(probe.initialize(&probeErr), qPrintable(probeErr));
+                    QVERIFY(probe.discover({dir}, dir).isEmpty());
+                    writeBytes(dir + "/raced.qml", raced);
+                });
+            QVERIFY(hookRan);
+            QVERIFY(!ok);
+            QCOMPARE(code, QString("effect_exists"));
+            QVERIFY(error.contains("--replace"));
+            QCOMPARE(readBytes(dir + "/raced.qml"), raced);
+            QCOMPARE(QDir(dir).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden),
+                     QStringList{"raced.qml"});
+        }
+
+        // 2. Race without replace: symlink placed before publish must NOT be followed or overwritten.
+        {
+            const QString dir = freshSubdir("user-race-symlink-noreplace");
+            const QString outsideDir = freshSubdir("outside-noreplace");
+            const QString outsideFile = outsideDir + "/secret.qml";
+            writeBytes(outsideFile, outsideSecret);
+            QString code;
+            QString error;
+            const bool ok = EffectFiles::writeUserEffect(
+                dir, "sym", fresh, false, &code, &error, [&] {
+                    QVERIFY(QFile::link(outsideFile, dir + "/sym.qml"));
+                });
+            QVERIFY(!ok);
+            QCOMPARE(code, QString("effect_io_error"));
+            QVERIFY(QFileInfo(dir + "/sym.qml").isSymLink());
+            QCOMPARE(readBytes(outsideFile), outsideSecret);
+            QCOMPARE(QDir(dir).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden),
+                     QStringList{"sym.qml"});
+        }
+
+        // 3. Race with replace: symlink swapped in before publish must NOT be followed.
+        {
+            const QString dir = freshSubdir("user-race-symlink-replace");
+            const QString outsideDir = freshSubdir("outside-replace");
+            const QString outsideFile = outsideDir + "/secret.qml";
+            writeBytes(outsideFile, outsideSecret);
+            writeBytes(dir + "/sym.qml", raced);
+            QString code;
+            QString error;
+            const bool ok = EffectFiles::writeUserEffect(
+                dir, "sym", fresh, true, &code, &error, [&] {
+                    QVERIFY(QFile::remove(dir + "/sym.qml"));
+                    QVERIFY(QFile::link(outsideFile, dir + "/sym.qml"));
+                });
+            QVERIFY2(ok, qPrintable(error));
+            QCOMPARE(readBytes(outsideFile), outsideSecret);
+            QVERIFY(!QFileInfo(dir + "/sym.qml").isSymLink());
+            QCOMPARE(readBytes(dir + "/sym.qml"), fresh);
+            QCOMPARE(QDir(dir).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden),
+                     QStringList{"sym.qml"});
+        }
+
+        // 4. Directory swapped to a symlink before publish: pinned dirfd still writes to the original directory.
+        {
+            const QString parent = freshSubdir("dir-swap-parent");
+            const QString originalDir = parent + "/effects";
+            const QString movedDir = parent + "/effects-moved";
+            const QString outsideDir = freshSubdir("dir-swap-outside");
+            QVERIFY(QDir().mkpath(originalDir));
+            QString code;
+            QString error;
+            const bool ok = EffectFiles::writeUserEffect(
+                originalDir, "pinned", fresh, false, &code, &error, [&] {
+                    QVERIFY(QDir().rename(originalDir, movedDir));
+                    QVERIFY(QFile::link(outsideDir, originalDir));
+                });
+            QVERIFY2(ok, qPrintable(error));
+            QVERIFY(!QFileInfo::exists(outsideDir + "/pinned.qml"));
+            QCOMPARE(readBytes(movedDir + "/pinned.qml"), fresh);
+            QCOMPARE(QDir(movedDir).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden),
+                     QStringList{"pinned.qml"});
+        }
+    }
+
+    void trailingSlashPathsAndSymlinkBypass()
+    {
+        EnvGuard env;
+
+        // 1. OMANEON_EFFECT_PATH=/link/ must still refuse import and delete through the symlink.
+        {
+            const QString realDir = freshSubdir("outside-slash");
+            writeBytes(realDir + "/victim.qml", simpleEffect("Victim"));
+            const QString linkParent = freshSubdir("link-slash-parent");
+            const QString linkDir = linkParent + "/effects";
+            QVERIFY(QFile::link(realDir, linkDir));
+
+            env.set("OMANEON_EFFECT_PATH", (linkDir + "/").toUtf8());
+            QCOMPARE(EffectRenderer::userEffectPath(), linkDir);
+            QCOMPARE(EffectRenderer::effectPaths(), QStringList{linkDir});
+
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            VirtualEnumerator enumerator;
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+
+            QCOMPARE(rpc(socket, "effects.import", {
+                         {"id", "injected"},
+                         {"data", QString::fromLatin1(simpleEffect("Injected").toBase64())},
+                         {"trust", true}
+                     })["error"].toObject()["code"].toString(), QString("effect_io_error"));
+            QVERIFY(!QFileInfo::exists(realDir + "/injected.qml"));
+
+            QCOMPARE(rpc(socket, "effects.delete", {{"id", "victim"}})["error"].toObject()["code"].toString(),
+                     QString("effect_io_error"));
+            QVERIFY(QFileInfo::exists(realDir + "/victim.qml"));
+
+            // Direct EffectFiles calls with trailing slashes and "/." also refuse symlinks.
+            for (const QString &suffix : QStringList{"/", "///", "/."}) {
+                QString code;
+                QString err;
+                QVERIFY(!EffectFiles::writeUserEffect(
+                    linkDir + suffix, "direct", simpleEffect("Direct"), false, &code, &err));
+                QCOMPARE(code, QString("effect_io_error"));
+                bool notFound = false;
+                QVERIFY(!EffectFiles::deleteUserEffect(
+                    linkDir + suffix, "victim", &notFound, &code, &err));
+                QVERIFY(!notFound);
+                QCOMPARE(code, QString("effect_io_error"));
+            }
+            QVERIFY(!QFileInfo::exists(realDir + "/direct.qml"));
+            QVERIFY(QFileInfo::exists(realDir + "/victim.qml"));
+        }
+
+        // 2. OMANEON_EFFECT_PATH=/realdir/ (regular directory with trailing slash) works end-to-end.
+        {
+            const QString realDir = freshSubdir("real-slash");
+            env.set("OMANEON_EFFECT_PATH", (realDir + "/").toUtf8());
+            QCOMPARE(EffectRenderer::userEffectPath(), realDir);
+
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            VirtualEnumerator enumerator;
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+
+            const QByteArray src = simpleEffect("Slash Real");
+            const auto imp = rpc(socket, "effects.import", {
+                {"id", "slash_real"},
+                {"data", QString::fromLatin1(src.toBase64())},
+                {"trust", true}
+            });
+            QVERIFY2(!imp.contains("error"), qPrintable(QJsonDocument(imp).toJson()));
+            QCOMPARE(imp["result"].toObject()["user"].toBool(), true);
+            QCOMPARE(readBytes(realDir + "/slash_real.qml"), src);
+            QVERIFY(!rpc(socket, "effects.delete", {{"id", "slash_real"}}).contains("error"));
+            QVERIFY(!QFileInfo::exists(realDir + "/slash_real.qml"));
+        }
+
+        // 3. OMANEON_CONFIG_DIR with a trailing slash works and still refuses a symlinked effects subdir.
+        {
+            const QString cfgDir = freshSubdir("cfg-slash");
+            env.unset("OMANEON_EFFECT_PATH");
+            env.set("OMANEON_CONFIG_DIR", (cfgDir + "/").toUtf8());
+            QCOMPARE(HostConfig::directory(), cfgDir);
+            QCOMPARE(EffectRenderer::userEffectPath(), cfgDir + "/effects");
+
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            VirtualEnumerator enumerator;
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+
+            const QByteArray src = simpleEffect("Cfg Slash");
+            const auto imp = rpc(socket, "effects.import", {
+                {"id", "cfg_slash"},
+                {"data", QString::fromLatin1(src.toBase64())},
+                {"trust", true}
+            });
+            QVERIFY2(!imp.contains("error"), qPrintable(QJsonDocument(imp).toJson()));
+            QCOMPARE(imp["result"].toObject()["user"].toBool(), true);
+            QCOMPARE(readBytes(cfgDir + "/effects/cfg_slash.qml"), src);
+            QVERIFY(!rpc(socket, "effects.delete", {{"id", "cfg_slash"}}).contains("error"));
+            QVERIFY(!QFileInfo::exists(cfgDir + "/effects/cfg_slash.qml"));
+        }
+
+        {
+            const QString cfgDir = freshSubdir("cfg-slash-symlink");
+            const QString outsideDir = freshSubdir("cfg-slash-outside");
+            QVERIFY(QFile::link(outsideDir, cfgDir + "/effects"));
+            env.unset("OMANEON_EFFECT_PATH");
+            env.set("OMANEON_CONFIG_DIR", (cfgDir + "/").toUtf8());
+
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            VirtualEnumerator enumerator;
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+
+            QCOMPARE(rpc(socket, "effects.import", {
+                         {"id", "blocked"},
+                         {"data", QString::fromLatin1(simpleEffect("Blocked").toBase64())},
+                         {"trust", true}
+                     })["error"].toObject()["code"].toString(), QString("effect_io_error"));
+            QVERIFY(!QFileInfo::exists(outsideDir + "/blocked.qml"));
+        }
+    }
+
+    void inactiveReplaceValidatesRememberedValues()
+    {
+        EnvGuard env;
+        const QString userDir = freshSubdir("user-inactive-remembered");
+        env.set("OMANEON_EFFECT_PATH", userDir.toUtf8());
+
+        const QByteArray goodV1 = R"QML(import QtQuick
+Item {
+    id: root
+    readonly property string name: "Good Inactive v1"
+    property string mode: "a"
+    readonly property var parameters: [
+        {property: "mode", label: "Mode", type: "combobox", default: "a", values: ["a", "b"]}
+    ]
+    Rectangle { anchors.fill: parent; color: "#114477" }
+})QML";
+
+        const QByteArray badWithRemembered = R"QML(import QtQuick
+Item {
+    id: root
+    readonly property string name: "Bad Inactive v2"
+    property string mode: "a"
+    onModeChanged: { if (mode === "b") missingGlobal.explode(); }
+    readonly property var parameters: [
+        {property: "mode", label: "Mode", type: "combobox", default: "a", values: ["a", "b"]}
+    ]
+    Rectangle { anchors.fill: parent; color: "#771144" }
+})QML";
+
+        QTemporaryDir runtime("/tmp/omf.XXXXXX");
+        VirtualEnumerator enumerator;
+        Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+
+        // Import goodV1, save remembered mode="b", then switch away so it is INACTIVE.
+        QVERIFY(!rpc(socket, "effects.import", {
+                     {"id", "dyn_inactive"},
+                     {"data", QString::fromLatin1(goodV1.toBase64())},
+                     {"trust", true}
+                 }).contains("error"));
+        QVERIFY(!rpc(socket, "effect.set", {
+                     {"id", "dyn_inactive"},
+                     {"parameters", QJsonObject{{"mode", "b"}}}
+                 }).contains("error"));
+        QVERIFY(!rpc(socket, "effect.set", {{"id", "solid"}}).contains("error"));
+
+        const auto catalogBefore = rpc(socket, "effects.list")["result"].toArray();
+
+        // Replacing the inactive effect with one that fails on remembered mode="b" must be rejected.
+        const auto badReply = rpc(socket, "effects.import", {
+            {"id", "dyn_inactive"},
+            {"data", QString::fromLatin1(badWithRemembered.toBase64())},
+            {"trust", true},
+            {"replace", true}
+        });
+        QCOMPARE(badReply["error"].toObject()["code"].toString(), QString("invalid_effect"));
+        QVERIFY2(badReply["error"].toObject()["message"].toString().contains("saved parameter values"),
+                 qPrintable(badReply["error"].toObject()["message"].toString()));
+
+        // Everything stays unchanged: file on disk, active effect, catalog, and selecting it still works.
+        QCOMPARE(readBytes(userDir + "/dyn_inactive.qml"), goodV1);
+        QCOMPARE(rpc(socket, "effect.get")["result"].toObject()["id"].toString(), QString("solid"));
+        QCOMPARE(rpc(socket, "effects.list")["result"].toArray(), catalogBefore);
+
+        const auto selected = rpc(socket, "effect.set", {{"id", "dyn_inactive"}});
+        QVERIFY2(!selected.contains("error"), qPrintable(QJsonDocument(selected).toJson()));
+        QCOMPARE(selected["result"].toObject()["parameters"].toArray().first().toObject()["value"].toString(),
+                 QString("b"));
+    }
+
+    void importAndDeleteFlushStateImmediately()
+    {
+        EnvGuard env;
+        const QString userDir = freshSubdir("user-flush");
+        env.set("OMANEON_EFFECT_PATH", userDir.toUtf8());
+
+        const QByteArray v1 = R"QML(import QtQuick
+Item {
+    id: root
+    readonly property string name: "Flush v1"
+    property real speed: 1
+    property string mode: "a"
+    property bool removed: false
+    readonly property var parameters: [
+        {property: "speed", label: "Speed", type: "number", default: 1, min: 0, max: 10, step: 1},
+        {property: "mode", label: "Mode", type: "combobox", default: "a", values: ["a", "b"]},
+        {property: "removed", label: "Removed", type: "boolean", default: false}
+    ]
+    Rectangle { anchors.fill: parent; color: "#aa2200" }
+})QML";
+
+        const QByteArray v2 = R"QML(import QtQuick
+Item {
+    id: root
+    readonly property string name: "Flush v2"
+    property real speed: 2
+    property string mode: "a"
+    readonly property var parameters: [
+        {property: "speed", label: "Speed", type: "number", default: 2, min: 0, max: 5, step: 1},
+        {property: "mode", label: "Mode", type: "combobox", default: "a", values: ["a", "b"]}
+    ]
+    Rectangle { anchors.fill: parent; color: "#00aa22" }
+})QML";
+
+        const QByteArray v3 = R"QML(import QtQuick
+Item {
+    id: root
+    readonly property string name: "Flush v3"
+    property real speed: 1
+    readonly property var parameters: [
+        {property: "speed", label: "Speed", type: "number", default: 1, min: 0, max: 1, step: 1}
+    ]
+    Rectangle { anchors.fill: parent; color: "#0022aa" }
+})QML";
+
+        const QString stateFile = m_configDir + "/state.json";
+        VirtualEnumerator enumerator;
+
+        // Seed state.json cleanly with active v1 having removed=true, speed=8, mode="b".
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QVERIFY(!rpc(socket, "effects.import", {
+                         {"id", "flush_fx"},
+                         {"data", QString::fromLatin1(v1.toBase64())},
+                         {"trust", true}
+                     }).contains("error"));
+            QVERIFY(!rpc(socket, "effect.set", {
+                         {"id", "flush_fx"},
+                         {"parameters", QJsonObject{{"speed", 8}, {"mode", "b"}, {"removed", true}}}
+                     }).contains("error"));
+        }
+        QVERIFY(QJsonDocument::fromJson(readBytes(stateFile)).object()["effects"]
+                    .toObject()["flush_fx"].toObject().contains("removed"));
+
+        // 1. Active replacement: state.json must be flushed BEFORE 500 ms debounce and BEFORE shutdown.
+        QByteArray crashStateAfterActiveReplace;
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QCOMPARE(rpc(socket, "effect.get")["result"].toObject()["id"].toString(), QString("flush_fx"));
+
+            const auto reply = rpc(socket, "effects.import", {
+                {"id", "flush_fx"},
+                {"data", QString::fromLatin1(v2.toBase64())},
+                {"trust", true},
+                {"replace", true}
+            });
+            QVERIFY2(!reply.contains("error"), qPrintable(QJsonDocument(reply).toJson()));
+
+            // Snapshot state.json immediately while daemon is still alive (simulating crash before debounce).
+            crashStateAfterActiveReplace = readBytes(stateFile);
+            const auto savedFx = QJsonDocument::fromJson(crashStateAfterActiveReplace)
+                                     .object()["effects"].toObject()["flush_fx"].toObject();
+            QVERIFY(!savedFx.contains("removed"));
+            QCOMPARE(savedFx["speed"].toDouble(), 2.0);
+            QCOMPARE(savedFx["mode"].toString(), QString("b"));
+        }
+
+        // Boot a fresh daemon from that crash snapshot: must restore flush_fx, NOT fall back to solid.
+        {
+            EnvGuard crashEnv;
+            const QString crashCfg = freshSubdir("crash-active");
+            writeBytes(crashCfg + "/state.json", crashStateAfterActiveReplace);
+            crashEnv.set("OMANEON_CONFIG_DIR", crashCfg.toUtf8());
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon crashedRestart(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(crashedRestart.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QCOMPARE(rpc(socket, "effect.get")["result"].toObject()["id"].toString(), QString("flush_fx"));
+        }
+
+        // 2. Inactive replacement: switch to solid, persist, then replace inactive flush_fx with v3.
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QVERIFY(!rpc(socket, "effect.set", {{"id", "solid"}}).contains("error"));
+        }
+
+        QByteArray crashStateAfterInactiveReplace;
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+
+            const auto reply = rpc(socket, "effects.import", {
+                {"id", "flush_fx"},
+                {"data", QString::fromLatin1(v3.toBase64())},
+                {"trust", true},
+                {"replace", true}
+            });
+            QVERIFY2(!reply.contains("error"), qPrintable(QJsonDocument(reply).toJson()));
+
+            // Snapshot immediately before debounce/shutdown.
+            crashStateAfterInactiveReplace = readBytes(stateFile);
+            const auto savedEffects = QJsonDocument::fromJson(crashStateAfterInactiveReplace)
+                                          .object()["effects"].toObject();
+            QVERIFY(!savedEffects.contains("flush_fx"));
+        }
+
+        {
+            EnvGuard crashEnv;
+            const QString crashCfg = freshSubdir("crash-inactive");
+            writeBytes(crashCfg + "/state.json", crashStateAfterInactiveReplace);
+            crashEnv.set("OMANEON_CONFIG_DIR", crashCfg.toUtf8());
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon crashedRestart(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(crashedRestart.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            const auto selected = rpc(socket, "effect.set", {{"id", "flush_fx"}});
+            QVERIFY2(!selected.contains("error"), qPrintable(QJsonDocument(selected).toJson()));
+        }
+
+        // 3. Delete path: remembered values are flushed out of state.json immediately.
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QVERIFY(!rpc(socket, "effect.set", {
+                         {"id", "flush_fx"},
+                         {"parameters", QJsonObject{{"speed", 0}}}
+                     }).contains("error"));
+            QVERIFY(!rpc(socket, "effect.set", {{"id", "solid"}}).contains("error"));
+        }
+        QVERIFY(QJsonDocument::fromJson(readBytes(stateFile)).object()["effects"]
+                    .toObject().contains("flush_fx"));
+
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+
+            QVERIFY(!rpc(socket, "effects.delete", {{"id", "flush_fx"}}).contains("error"));
+            const auto savedEffects = QJsonDocument::fromJson(readBytes(stateFile))
+                                          .object()["effects"].toObject();
+            QVERIFY(!savedEffects.contains("flush_fx"));
+        }
+
+        // 4. Delete revealing a bundled effect: filtered remembered values flush immediately too.
+        const QByteArray shadowSolid = R"QML(import QtQuick
+Item {
+    id: root
+    readonly property string name: "Shadow Solid"
+    property color color: "#ffffff"
+    property bool extra: false
+    readonly property var parameters: [
+        {property: "color", label: "Color", type: "color", default: "accent"},
+        {property: "extra", label: "Extra", type: "boolean", default: false}
+    ]
+    Rectangle { anchors.fill: parent; color: root.color }
+})QML";
+        writeBytes(userDir + "/solid.qml", shadowSolid);
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QVERIFY(!rpc(socket, "effect.set", {
+                         {"id", "solid"},
+                         {"parameters", QJsonObject{{"color", "#112233"}, {"extra", true}}}
+                     }).contains("error"));
+            QVERIFY(!rpc(socket, "effect.set", {{"id", "rainbow"}}).contains("error"));
+        }
+        QVERIFY(QJsonDocument::fromJson(readBytes(stateFile)).object()["effects"]
+                    .toObject()["solid"].toObject().contains("extra"));
+
+        QByteArray crashStateAfterDeleteShadow;
+        {
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon daemon(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            QVERIFY(!rpc(socket, "effects.delete", {{"id", "solid"}}).contains("error"));
+            crashStateAfterDeleteShadow = readBytes(stateFile);
+            const auto savedSolid = QJsonDocument::fromJson(crashStateAfterDeleteShadow)
+                                        .object()["effects"].toObject()["solid"].toObject();
+            QVERIFY(!savedSolid.contains("extra"));
+            QCOMPARE(savedSolid["color"].toString(), QString("#112233"));
+        }
+        {
+            EnvGuard crashEnv;
+            const QString crashCfg = freshSubdir("crash-delete-shadow");
+            writeBytes(crashCfg + "/state.json", crashStateAfterDeleteShadow);
+            crashEnv.set("OMANEON_CONFIG_DIR", crashCfg.toUtf8());
+            QTemporaryDir runtime("/tmp/omf.XXXXXX");
+            Daemon crashedRestart(runtime.filePath("daemon.sock"), &enumerator, {});
+            QString error;
+            QVERIFY2(crashedRestart.start(&error), qPrintable(error));
+            QLocalSocket socket;
+            socket.connectToServer(runtime.filePath("daemon.sock"));
+            QVERIFY(socket.waitForConnected());
+            const auto selected = rpc(socket, "effect.set", {{"id", "solid"}});
+            QVERIFY2(!selected.contains("error"), qPrintable(QJsonDocument(selected).toJson()));
+        }
+    }
+
+    void exportBrokenListedEffectsAndHealthyPrecedence()
+    {
+        EnvGuard env;
+        const QString userDir = freshSubdir("user-export-broken");
+        const QString bundledDir = freshSubdir("bundled-export-broken");
+        const QByteArray brokenUserBytes = "import QtQuick\n// Broken user effect\nItem { syntax error";
+        const QByteArray brokenBundledBytes = "import QtQuick\n// Broken bundled effect\nItem { syntax error";
+        const QByteArray brokenSolidShadow = "import QtQuick\nItem { broken shadow of solid";
+        const QByteArray brokenBig = "import QtQuick\nItem { broken\n// "
+            + QByteArray(EffectFiles::MaxBytes, 'x');
+        const QByteArray brokenBadUtf8("import QtQuick\n// \xff\xfe\nItem { broken");
+
+        writeBytes(userDir + "/broken_user.qml", brokenUserBytes);
+        writeBytes(userDir + "/solid.qml", brokenSolidShadow);
+        writeBytes(userDir + "/broken_big.qml", brokenBig);
+        writeBytes(userDir + "/broken_utf8.qml", brokenBadUtf8);
+        writeBytes(bundledDir + "/broken_bundled.qml", brokenBundledBytes);
+
+        env.set("OMANEON_EFFECT_PATH", (userDir + ":" + bundledDir).toUtf8());
+        QTemporaryDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/omf.XXXXXX");
+        QVERIFY(runtime.isValid());
+        VirtualEnumerator enumerator;
+        Daemon daemon(runtime.filePath("omaneon/daemon.sock"), &enumerator, {});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("omaneon/daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+
+        // 1. Broken listed user effect exports its exact source (via RPC and CLI).
+        const auto userExp = rpc(socket, "effects.export", {{"id", "broken_user"}});
+        QVERIFY2(!userExp.contains("error"), qPrintable(QJsonDocument(userExp).toJson()));
+        QCOMPARE(QByteArray::fromBase64(userExp["result"].toObject()["data"].toString().toLatin1()),
+                 brokenUserBytes);
+
+        const QString outDir = freshSubdir("broken-exports");
+        const QString cliOut = outDir + "/broken_user.qml";
+        const auto cliRes = runCliBinary(binaryPath(), runtime.path(),
+                                         {"effects", "export", "broken_user", cliOut});
+        QVERIFY2(cliRes.exitCode == 0, qPrintable(QString::fromUtf8(cliRes.err)));
+        QCOMPARE(readBytes(cliOut), brokenUserBytes);
+
+        // 2. Broken listed bundled effect exports its exact source when no healthy entry exists.
+        const auto bundledExp = rpc(socket, "effects.export", {{"id", "broken_bundled"}});
+        QVERIFY2(!bundledExp.contains("error"), qPrintable(QJsonDocument(bundledExp).toJson()));
+        QCOMPARE(QByteArray::fromBase64(bundledExp["result"].toObject()["data"].toString().toLatin1()),
+                 brokenBundledBytes);
+
+        // 3. Healthy entry still wins over a broken user shadow.
+        const auto solidExp = rpc(socket, "effects.export", {{"id", "solid"}});
+        QVERIFY2(!solidExp.contains("error"), qPrintable(QJsonDocument(solidExp).toJson()));
+        QCOMPARE(QByteArray::fromBase64(solidExp["result"].toObject()["data"].toString().toLatin1()),
+                 readBytes(":/effects/solid.qml"));
+
+        // 4. Size and UTF-8 checks still apply to broken listed entries.
+        const auto bigExp = rpc(socket, "effects.export", {{"id", "broken_big"}});
+        QCOMPARE(bigExp["error"].toObject()["code"].toString(), QString("effect_io_error"));
+        QVERIFY(bigExp["error"].toObject()["message"].toString().contains("256 KiB"));
+
+        const auto utf8Exp = rpc(socket, "effects.export", {{"id", "broken_utf8"}});
+        QCOMPARE(utf8Exp["error"].toObject()["code"].toString(), QString("effect_io_error"));
+        QVERIFY(utf8Exp["error"].toObject()["message"].toString().contains("UTF-8"));
+
+        // 5. Unknown ID still returns effect_not_found.
+        QCOMPARE(rpc(socket, "effects.export", {{"id", "missing"}})["error"].toObject()["code"].toString(),
+                 QString("effect_not_found"));
+    }
+
+    void maxLengthIdLifecycle()
+    {
+        EnvGuard env;
+        const QString userDir = freshSubdir("user-max-id");
+        env.set("OMANEON_EFFECT_PATH", userDir.toUtf8());
+
+        // 251 bytes + ".qml" (4 bytes) = 255 bytes (POSIX NAME_MAX).
+        const QString maxId = QStringLiteral("a") + QString(250, 'b');
+        const QString tooLongId = QString(252, 'a');
+        QCOMPARE(maxId.size(), EffectFiles::MaxIdLength);
+        QCOMPARE((maxId + ".qml").toUtf8().size(), 255);
+        QVERIFY(EffectFiles::validImportId(maxId));
+        QVERIFY(EffectFiles::validDeleteId(maxId));
+        QVERIFY(!EffectFiles::validImportId(tooLongId));
+        QVERIFY(!EffectFiles::validDeleteId(tooLongId));
+
+        QTemporaryDir runtime(qEnvironmentVariable("XDG_RUNTIME_DIR") + "/omf.XXXXXX");
+        QVERIFY(runtime.isValid());
+        VirtualEnumerator enumerator;
+        Daemon daemon(runtime.filePath("omaneon/daemon.sock"), &enumerator, {});
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(runtime.filePath("omaneon/daemon.sock"));
+        QVERIFY(socket.waitForConnected());
+
+        const QByteArray v1 = simpleEffect("Max ID v1", "#335577");
+        const QByteArray v2 = simpleEffect("Max ID v2", "#775533");
+
+        // 1. Store at the 251-char limit and activate it.
+        const auto imp1 = rpc(socket, "effects.import", {
+            {"id", maxId},
+            {"data", QString::fromLatin1(v1.toBase64())},
+            {"trust", true}
+        });
+        QVERIFY2(!imp1.contains("error"), qPrintable(QJsonDocument(imp1).toJson()));
+        QCOMPARE(readBytes(userDir + '/' + maxId + ".qml"), v1);
+        QVERIFY(!rpc(socket, "effect.set", {{"id", maxId}}).contains("error"));
+
+        // 2. Replace at the limit while active.
+        const auto imp2 = rpc(socket, "effects.import", {
+            {"id", maxId},
+            {"data", QString::fromLatin1(v2.toBase64())},
+            {"trust", true},
+            {"replace", true}
+        });
+        QVERIFY2(!imp2.contains("error"), qPrintable(QJsonDocument(imp2).toJson()));
+        QCOMPARE(readBytes(userDir + '/' + maxId + ".qml"), v2);
+        QCOMPARE(QDir(userDir).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden),
+                 QStringList{maxId + ".qml"});
+
+        // 3. Export at the limit (including writing a 255-byte destination filename via CLI).
+        const QString outDir = freshSubdir("max-id-export");
+        const QString outFile = outDir + '/' + maxId + ".qml";
+        const auto expRes = runCliBinary(binaryPath(), runtime.path(),
+                                         {"effects", "export", maxId, outFile});
+        QVERIFY2(expRes.exitCode == 0, qPrintable(QString::fromUtf8(expRes.err)));
+        QCOMPARE(readBytes(outFile), v2);
+
+        // 4. Delete at the limit.
+        QVERIFY(!rpc(socket, "effect.set", {{"id", "solid"}}).contains("error"));
+        const auto delRes = rpc(socket, "effects.delete", {{"id", maxId}});
+        QVERIFY2(!delRes.contains("error"), qPrintable(QJsonDocument(delRes).toJson()));
+        QVERIFY(!QFileInfo::exists(userDir + '/' + maxId + ".qml"));
+
+        // 5. Longer than the limit fails with a clear error on both socket and CLI.
+        const auto overReply = rpc(socket, "effects.import", {
+            {"id", tooLongId},
+            {"data", QString::fromLatin1(v1.toBase64())},
+            {"trust", true}
+        });
+        QCOMPARE(overReply["error"].toObject()["code"].toString(), QString("invalid_params"));
+        const QString overMsg = overReply["error"].toObject()["message"].toString();
+        QVERIFY2(overMsg.contains("too long") && overMsg.contains("251"), qPrintable(overMsg));
+
+        const QString srcFile = outDir + "/src.qml";
+        writeBytes(srcFile, v1);
+        const auto cliOver = runCliBinary(binaryPath(), runtime.path(),
+                                          {"effects", "import", srcFile, "--as", tooLongId, "--trust"});
+        QCOMPARE(cliOver.exitCode, 1);
+        QVERIFY(!cliOver.err.isEmpty());
+        QVERIFY(!QFileInfo::exists(userDir + '/' + tooLongId + ".qml"));
     }
 };
 

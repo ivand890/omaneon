@@ -4,7 +4,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QObject>
-#include <QSaveFile>
 #include <QUuid>
 #include <cerrno>
 #include <cstring>
@@ -28,6 +27,25 @@ struct ScopedFd {
     ScopedFd(const ScopedFd &) = delete;
     ScopedFd &operator=(const ScopedFd &) = delete;
 };
+
+struct UnlinkAtGuard {
+    int dirfd = -1;
+    QByteArray name;
+    bool armed = true;
+    ~UnlinkAtGuard()
+    {
+        if (armed && dirfd >= 0 && !name.isEmpty()) {
+            ::unlinkat(dirfd, name.constData(), 0);
+        }
+    }
+    UnlinkAtGuard(const UnlinkAtGuard &) = delete;
+    UnlinkAtGuard &operator=(const UnlinkAtGuard &) = delete;
+};
+
+QString normalizeDirectory(const QString &directory)
+{
+    return directory.isEmpty() ? directory : QDir::cleanPath(directory);
+}
 
 QString errnoText(int err)
 {
@@ -57,6 +75,72 @@ bool writeAll(int fd, const QByteArray &bytes, int *err)
     return true;
 }
 
+bool writeAtomicAt(int dirfd, const QByteArray &targetName, const QByteArray &bytes, bool replace,
+                   const std::function<void()> &beforePublish, int *errOut)
+{
+    *errOut = 0;
+    // Hidden non-.qml staging name is fixed-length so max-length IDs can be stored and never discovered mid-write.
+    const QByteArray stagedName = ".omaneon-" + QUuid::createUuid().toByteArray(QUuid::Id128) + ".tmp";
+    const int fd = ::openat(dirfd, stagedName.constData(),
+                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        *errOut = errno;
+        return false;
+    }
+    UnlinkAtGuard cleanup{dirfd, stagedName, true};
+
+    int writeErr = 0;
+    bool ok = writeAll(fd, bytes, &writeErr);
+    if (ok) {
+        while (::fsync(fd) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            writeErr = errno;
+            ok = false;
+            break;
+        }
+    }
+    if (::close(fd) != 0 && ok) {
+        writeErr = errno;
+        ok = false;
+    }
+    if (!ok) {
+        *errOut = writeErr;
+        return false;
+    }
+
+    if (beforePublish) {
+        beforePublish();
+    }
+
+    if (replace) {
+        if (::renameat(dirfd, stagedName.constData(), dirfd, targetName.constData()) != 0) {
+            *errOut = errno;
+            return false;
+        }
+        cleanup.armed = false;
+        return true;
+    }
+
+    // Publish atomically without overwriting; closes the race if the destination appeared meanwhile.
+    if (::renameat2(dirfd, stagedName.constData(), dirfd, targetName.constData(),
+                    RENAME_NOREPLACE) == 0) {
+        cleanup.armed = false;
+        return true;
+    }
+    int err = errno;
+    if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
+        if (::linkat(dirfd, stagedName.constData(), dirfd, targetName.constData(), 0) == 0) {
+            // Keep cleanup armed so the temporary link is unlinked now that targetName holds the inode.
+            return true;
+        }
+        err = errno;
+    }
+    *errOut = err;
+    return false;
+}
+
 bool isAsciiAlphaNum(ushort c)
 {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
@@ -64,12 +148,13 @@ bool isAsciiAlphaNum(ushort c)
 
 bool checkDirectoryNotSymlink(const QString &directory, QString *code, QString *error)
 {
-    if (directory.isEmpty() || directory.startsWith(':')) {
+    const QString clean = normalizeDirectory(directory);
+    if (clean.isEmpty() || clean.startsWith(':')) {
         *code = QStringLiteral("effect_io_error");
         *error = QObject::tr("No user effects directory is configured.");
         return false;
     }
-    const QByteArray encoded = QFile::encodeName(directory);
+    const QByteArray encoded = QFile::encodeName(clean);
     struct stat st {};
     if (::lstat(encoded.constData(), &st) == 0) {
         if (S_ISLNK(st.st_mode)) {
@@ -85,6 +170,34 @@ bool checkDirectoryNotSymlink(const QString &directory, QString *code, QString *
     } else if (errno != ENOENT) {
         *code = QStringLiteral("effect_io_error");
         *error = QObject::tr("Cannot access user effects directory: %1").arg(errnoText(errno));
+        return false;
+    }
+    return true;
+}
+
+bool checkTargetWritableAt(int dirfd, const QByteArray &fileName, const QString &id, bool replace,
+                           QString *code, QString *error)
+{
+    struct stat st {};
+    if (::fstatat(dirfd, fileName.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            *code = QStringLiteral("effect_io_error");
+            *error = QObject::tr("Refusing to overwrite symbolic link: %1").arg(id);
+            return false;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            *code = QStringLiteral("effect_io_error");
+            *error = QObject::tr("Refusing to overwrite non-regular file: %1").arg(id);
+            return false;
+        }
+        if (!replace) {
+            *code = QStringLiteral("effect_exists");
+            *error = QObject::tr("Effect already exists: %1. Pass --replace to overwrite.").arg(id);
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        *code = QStringLiteral("effect_io_error");
+        *error = QObject::tr("Cannot inspect effect file: %1").arg(errnoText(errno));
         return false;
     }
     return true;
@@ -114,7 +227,7 @@ bool validDeleteId(const QString &id)
         return false;
     }
     const QByteArray fileName = QFile::encodeName(id + QStringLiteral(".qml"));
-    return !fileName.isEmpty() && fileName.size() <= 255;
+    return !fileName.isEmpty() && fileName.size() <= MaxFileNameBytes;
 }
 
 QString deriveIdFromPath(const QString &filePath)
@@ -255,9 +368,15 @@ bool writeExportFile(const QString &path, const QByteArray &bytes, bool replace,
         *error = QObject::tr("Invalid destination path: %1").arg(path);
         return false;
     }
-    const QByteArray encodedPath = QFile::encodeName(path);
+    const QByteArray encodedDir = QFile::encodeName(info.absolutePath());
+    ScopedFd dirfd(::open(encodedDir.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dirfd.fd < 0) {
+        *error = QObject::tr("Cannot write effect file %1: %2").arg(path, errnoText(errno));
+        return false;
+    }
+    const QByteArray encodedFileName = QFile::encodeName(fileName);
     struct stat st {};
-    if (::lstat(encodedPath.constData(), &st) == 0) {
+    if (::fstatat(dirfd.fd, encodedFileName.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
         if (S_ISDIR(st.st_mode)) {
             *error = QObject::tr("Cannot write effect file: %1 is a directory.").arg(path);
             return false;
@@ -271,56 +390,11 @@ bool writeExportFile(const QString &path, const QByteArray &bytes, bool replace,
         return false;
     }
 
-    const QString dirPath = info.absolutePath();
-    const QString tmpPath = dirPath + QStringLiteral("/.omaneon-export-")
-        + QUuid::createUuid().toString(QUuid::Id128) + QStringLiteral(".tmp");
-    const QByteArray encodedTmp = QFile::encodeName(tmpPath);
-    const int fd = ::open(encodedTmp.constData(),
-                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
-    if (fd < 0) {
-        *error = QObject::tr("Cannot write effect file %1: %2").arg(path, errnoText(errno));
-        return false;
-    }
-    int writeErr = 0;
-    const bool written = writeAll(fd, bytes, &writeErr);
-    if (::close(fd) != 0 && written) {
-        writeErr = errno;
-    }
-    if (!written || writeErr != 0) {
-        ::unlink(encodedTmp.constData());
-        *error = QObject::tr("Cannot write effect file %1: %2").arg(path, errnoText(writeErr));
-        return false;
-    }
-
-    if (beforePublish) {
-        beforePublish();
-    }
-
-    if (replace) {
-        if (::rename(encodedTmp.constData(), encodedPath.constData()) != 0) {
-            const int err = errno;
-            ::unlink(encodedTmp.constData());
-            *error = QObject::tr("Cannot write effect file %1: %2").arg(path, errnoText(err));
-            return false;
-        }
+    int err = 0;
+    if (writeAtomicAt(dirfd.fd, encodedFileName, bytes, replace, beforePublish, &err)) {
         return true;
     }
-
-    // Publish atomically without overwriting; closes the race if the destination appeared meanwhile.
-    if (::renameat2(AT_FDCWD, encodedTmp.constData(), AT_FDCWD, encodedPath.constData(),
-                    RENAME_NOREPLACE) == 0) {
-        return true;
-    }
-    int err = errno;
-    if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
-        if (::link(encodedTmp.constData(), encodedPath.constData()) == 0) {
-            ::unlink(encodedTmp.constData());
-            return true;
-        }
-        err = errno;
-    }
-    ::unlink(encodedTmp.constData());
-    if (err == EEXIST) {
+    if (!replace && err == EEXIST) {
         *error = QObject::tr("File already exists: %1. Pass --replace to overwrite.").arg(path);
     } else {
         *error = QObject::tr("Cannot write effect file %1: %2").arg(path, errnoText(err));
@@ -375,7 +449,8 @@ bool confirmImport(const QString &id, const QString &filePath, bool trust, bool 
 int openUserDirectory(const QString &directory, bool *missing, QString *error)
 {
     *missing = false;
-    const QByteArray encoded = QFile::encodeName(directory);
+    const QString clean = normalizeDirectory(directory);
+    const QByteArray encoded = QFile::encodeName(clean);
     const int fd = ::open(encoded.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
         return fd;
@@ -398,12 +473,13 @@ int openUserDirectory(const QString &directory, bool *missing, QString *error)
 bool checkUserEffectWritable(const QString &directory, const QString &id, bool replace,
                              QString *code, QString *error)
 {
-    if (!checkDirectoryNotSymlink(directory, code, error)) {
+    const QString cleanDir = normalizeDirectory(directory);
+    if (!checkDirectoryNotSymlink(cleanDir, code, error)) {
         return false;
     }
     bool missing = false;
     QString openError;
-    ScopedFd dirfd(openUserDirectory(directory, &missing, &openError));
+    ScopedFd dirfd(openUserDirectory(cleanDir, &missing, &openError));
     if (missing) {
         return true;
     }
@@ -413,77 +489,72 @@ bool checkUserEffectWritable(const QString &directory, const QString &id, bool r
         return false;
     }
     const QByteArray fileName = QFile::encodeName(id + QStringLiteral(".qml"));
-    struct stat st {};
-    if (::fstatat(dirfd.fd, fileName.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (S_ISLNK(st.st_mode)) {
-            *code = QStringLiteral("effect_io_error");
-            *error = QObject::tr("Refusing to overwrite symbolic link: %1").arg(id);
-            return false;
-        }
-        if (!S_ISREG(st.st_mode)) {
-            *code = QStringLiteral("effect_io_error");
-            *error = QObject::tr("Refusing to overwrite non-regular file: %1").arg(id);
-            return false;
-        }
-        if (!replace) {
-            *code = QStringLiteral("effect_exists");
-            *error = QObject::tr("Effect already exists: %1. Pass --replace to overwrite.").arg(id);
-            return false;
-        }
-    } else if (errno != ENOENT) {
-        *code = QStringLiteral("effect_io_error");
-        *error = QObject::tr("Cannot inspect effect file: %1").arg(errnoText(errno));
-        return false;
-    }
-    return true;
+    return checkTargetWritableAt(dirfd.fd, fileName, id, replace, code, error);
 }
 
 bool writeUserEffect(const QString &directory, const QString &id, const QByteArray &bytes,
-                     bool replace, QString *code, QString *error)
+                     bool replace, QString *code, QString *error,
+                     const std::function<void()> &beforePublish)
 {
-    if (!checkDirectoryNotSymlink(directory, code, error)) {
+    const QString cleanDir = normalizeDirectory(directory);
+    if (!checkDirectoryNotSymlink(cleanDir, code, error)) {
         return false;
     }
-    if (!QDir().mkpath(directory)) {
+    if (!QDir().mkpath(cleanDir)) {
         *code = QStringLiteral("effect_io_error");
         *error = QObject::tr("Cannot create user effects directory.");
         return false;
     }
-    if (!checkUserEffectWritable(directory, id, replace, code, error)) {
-        return false;
-    }
-    const QString targetPath = QDir(directory).filePath(id + QStringLiteral(".qml"));
-    QSaveFile file(targetPath);
-    if (!file.open(QIODevice::WriteOnly)) {
+    bool missing = false;
+    QString openError;
+    ScopedFd dirfd(openUserDirectory(cleanDir, &missing, &openError));
+    if (dirfd.fd < 0) {
         *code = QStringLiteral("effect_io_error");
-        *error = QObject::tr("Cannot save effect file: %1").arg(file.errorString());
+        *error = missing ? QObject::tr("Cannot create user effects directory.") : openError;
         return false;
     }
-    if (file.write(bytes) != bytes.size()) {
-        const QString err = file.errorString();
-        file.cancelWriting();
-        *code = QStringLiteral("effect_io_error");
-        *error = QObject::tr("Cannot save effect file: %1").arg(err);
+    const QByteArray fileName = QFile::encodeName(id + QStringLiteral(".qml"));
+    if (!checkTargetWritableAt(dirfd.fd, fileName, id, replace, code, error)) {
         return false;
     }
-    if (!file.commit()) {
-        *code = QStringLiteral("effect_io_error");
-        *error = QObject::tr("Cannot save effect file: %1").arg(file.errorString());
+    int err = 0;
+    if (writeAtomicAt(dirfd.fd, fileName, bytes, replace, beforePublish, &err)) {
+        return true;
+    }
+    if (!replace && err == EEXIST) {
+        struct stat raced {};
+        if (::fstatat(dirfd.fd, fileName.constData(), &raced, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(raced.st_mode)) {
+                *code = QStringLiteral("effect_io_error");
+                *error = QObject::tr("Refusing to overwrite symbolic link: %1").arg(id);
+                return false;
+            }
+            if (!S_ISREG(raced.st_mode)) {
+                *code = QStringLiteral("effect_io_error");
+                *error = QObject::tr("Refusing to overwrite non-regular file: %1").arg(id);
+                return false;
+            }
+        }
+        *code = QStringLiteral("effect_exists");
+        *error = QObject::tr("Effect already exists: %1. Pass --replace to overwrite.").arg(id);
         return false;
     }
-    return true;
+    *code = QStringLiteral("effect_io_error");
+    *error = QObject::tr("Cannot save effect file: %1").arg(errnoText(err));
+    return false;
 }
 
 bool checkUserEffectDeletable(const QString &directory, const QString &id, bool *notFound,
                               QString *code, QString *error)
 {
     *notFound = false;
-    if (!checkDirectoryNotSymlink(directory, code, error)) {
+    const QString cleanDir = normalizeDirectory(directory);
+    if (!checkDirectoryNotSymlink(cleanDir, code, error)) {
         return false;
     }
     bool missing = false;
     QString openError;
-    ScopedFd dirfd(openUserDirectory(directory, &missing, &openError));
+    ScopedFd dirfd(openUserDirectory(cleanDir, &missing, &openError));
     if (missing) {
         *notFound = true;
         return false;
@@ -521,12 +592,13 @@ bool deleteUserEffect(const QString &directory, const QString &id, bool *notFoun
                       QString *code, QString *error)
 {
     *notFound = false;
-    if (!checkDirectoryNotSymlink(directory, code, error)) {
+    const QString cleanDir = normalizeDirectory(directory);
+    if (!checkDirectoryNotSymlink(cleanDir, code, error)) {
         return false;
     }
     bool missing = false;
     QString openError;
-    ScopedFd dirfd(openUserDirectory(directory, &missing, &openError));
+    ScopedFd dirfd(openUserDirectory(cleanDir, &missing, &openError));
     if (missing) {
         *notFound = true;
         return false;

@@ -2704,6 +2704,7 @@ Daemon::Result Daemon::effectFileCommand(const QString &action, const QJsonObjec
         if (reloadedActive) {
             effectLoaded(false);
             saveState();
+            m_settings.flush();
         } else if (m_effectValues.contains(id)) {
             const auto filtered = m_renderer.filterRemembered(id, m_effectValues.value(id).toObject());
             if (filtered != m_effectValues.value(id).toObject()) {
@@ -2713,6 +2714,7 @@ Daemon::Result Daemon::effectFileCommand(const QString &action, const QJsonObjec
                     m_effectValues.insert(id, filtered);
                 }
                 saveState();
+                m_settings.flush();
             }
         }
         return {entry, {}, {}};
@@ -2723,11 +2725,8 @@ Daemon::Result Daemon::effectFileCommand(const QString &action, const QJsonObjec
             return {{}, "invalid_params", tr("Expected effect id.")};
         }
         const QString id = idValue.toString();
-        const QString path = m_renderer.filePath(id);
+        const QString path = m_renderer.exportPath(id);
         if (path.isEmpty()) {
-            if (m_renderer.hasEntry(id)) {
-                return {{}, "invalid_effect", tr("Effect '%1' has errors and cannot be exported.").arg(id)};
-            }
             return {{}, "effect_not_found", tr("Unknown effect: %1").arg(id)};
         }
         QFile file(path);
@@ -2765,9 +2764,11 @@ Daemon::Result Daemon::effectFileCommand(const QString &action, const QJsonObjec
                     m_effectValues.insert(id, filtered);
                 }
                 saveState();
+                m_settings.flush();
             } else if (m_renderer.filePath(id).isEmpty()) {
                 m_effectValues.remove(id);
                 saveState();
+                m_settings.flush();
             }
         }
         return {QJsonObject{{"id", id}}, {}, {}};

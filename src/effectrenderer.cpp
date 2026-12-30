@@ -434,13 +434,18 @@ bool EffectRenderer::initialize(QString *error)
 QStringList EffectRenderer::effectPaths()
 {
     if (qEnvironmentVariableIsSet("OMANEON_EFFECT_PATH")) {
-        return qEnvironmentVariable("OMANEON_EFFECT_PATH").split(':', Qt::SkipEmptyParts);
+        QStringList paths;
+        for (const auto &entry : qEnvironmentVariable("OMANEON_EFFECT_PATH").split(':', Qt::SkipEmptyParts)) {
+            paths.append(QDir::cleanPath(entry));
+        }
+        return paths;
     }
     const QString config = HostConfig::directory();
     if (config.isEmpty()) {
         return {QStringLiteral("/usr/share/omaneon/effects")};
     }
-    return {config + QStringLiteral("/effects"), QStringLiteral("/usr/share/omaneon/effects")};
+    return {QDir::cleanPath(config + QStringLiteral("/effects")),
+            QStringLiteral("/usr/share/omaneon/effects")};
 }
 
 QString EffectRenderer::userEffectPath()
@@ -450,7 +455,7 @@ QString EffectRenderer::userEffectPath()
         return paths.isEmpty() ? QString() : paths.first();
     }
     const QString config = HostConfig::directory();
-    return config.isEmpty() ? QString() : config + QStringLiteral("/effects");
+    return config.isEmpty() ? QString() : QDir::cleanPath(config + QStringLiteral("/effects"));
 }
 
 namespace {
@@ -502,14 +507,17 @@ QJsonArray EffectRenderer::discover(const QStringList &paths, const QString &use
 {
     d->files.clear();
     d->userFiles.clear();
-    d->userDirectory = userDirectory;
-    d->bundledDirectories.clear();
     const QString cleanUser = userDirectory.isEmpty() ? QString() : QDir::cleanPath(userDirectory);
+    d->userDirectory = cleanUser;
+    d->bundledDirectories.clear();
     QJsonArray entries;
     for (qsizetype i = 0; i < paths.size(); ++i) {
-        const auto &directory = paths[i];
-        const bool isUser = i == 0 && !userDirectory.isEmpty() && directory == userDirectory;
-        if (!isUser && (cleanUser.isEmpty() || QDir::cleanPath(directory) != cleanUser)) {
+        const QString directory = paths[i].isEmpty() ? QString() : QDir::cleanPath(paths[i]);
+        if (directory.isEmpty()) {
+            continue;
+        }
+        const bool isUser = i == 0 && !cleanUser.isEmpty() && directory == cleanUser;
+        if (!isUser && (cleanUser.isEmpty() || directory != cleanUser)) {
             d->bundledDirectories.append(directory);
         }
         for (const auto &file : QDir(directory).entryInfoList({"*.qml"}, QDir::Files, QDir::Name)) {
@@ -575,14 +583,19 @@ QString EffectRenderer::userDirectory() const { return d->userDirectory; }
 bool EffectRenderer::activeIsUser() const { return d->activeIsUser; }
 QString EffectRenderer::filePath(const QString &id) const { return d->files.value(id); }
 
-bool EffectRenderer::hasEntry(const QString &id) const
+QString EffectRenderer::exportPath(const QString &id) const
 {
+    const QString healthy = d->files.value(id);
+    if (!healthy.isEmpty()) {
+        return healthy;
+    }
     for (const auto &value : d->entries) {
-        if (value.toObject().value("id").toString() == id) {
-            return true;
+        const auto entry = value.toObject();
+        if (entry.value("id").toString() == id) {
+            return entry.value("path").toString();
         }
     }
-    return false;
+    return {};
 }
 
 bool EffectRenderer::isBundled(const QString &id) const
@@ -628,7 +641,11 @@ bool EffectRenderer::importEffect(const QString &id, const QByteArray &bytes, bo
     *reloadedActive = false;
     if (!EffectFiles::validImportId(id)) {
         *code = QStringLiteral("invalid_params");
-        *error = QObject::tr("Invalid effect ID: %1. Use ASCII letters, digits, '-' and '_', starting with a letter or digit.").arg(id);
+        if (id.size() > EffectFiles::MaxIdLength) {
+            *error = QObject::tr("Effect ID is too long (at most %1 characters).").arg(EffectFiles::MaxIdLength);
+        } else {
+            *error = QObject::tr("Invalid effect ID: %1. Use ASCII letters, digits, '-' and '_', starting with a letter or digit.").arg(id);
+        }
         return false;
     }
     if (!EffectFiles::validateSourceBytes(bytes, error)) {
@@ -661,15 +678,20 @@ bool EffectRenderer::importEffect(const QString &id, const QByteArray &bytes, bo
     const QJsonObject catalogEntry = makeCatalogEntry(id, targetPath, {}, *validated, true);
 
     const bool active = d->id == id && d->active;
-    if (active && !remembered.isEmpty()) {
-        // Validate the active reload with kept remembered values before writing to disk.
+    if (!remembered.isEmpty()) {
+        // Validate with kept remembered values before writing to disk for both active reloads
+        // and inactive replacements so a later selection cannot fail on saved values.
         auto candidate = std::make_unique<Effect>();
         if (!candidate->create(targetPath, remembered, d->palette, &validationError, &bytes, true)) {
             *code = QStringLiteral("invalid_effect");
-            *error = validationError;
+            *error = active
+                ? validationError
+                : QObject::tr("Effect fails with saved parameter values: %1").arg(validationError);
             return false;
         }
-        validated = std::move(candidate);
+        if (active) {
+            validated = std::move(candidate);
+        }
     }
 
     if (!EffectFiles::writeUserEffect(d->userDirectory, id, bytes, replace, code, error)) {

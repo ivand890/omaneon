@@ -28,7 +28,7 @@ public:
     bool activeIsUser() const;
     bool isBundled(const QString &id) const;
     QString filePath(const QString &id) const;
-    bool hasEntry(const QString &id) const;
+    QString exportPath(const QString &id) const;
     QJsonObject filterRemembered(const QString &id, const QJsonObject &remembered) const;
     bool importEffect(const QString &id, const QByteArray &bytes, bool replace,
                       const QJsonObject &remembered, QJsonObject *entry,
