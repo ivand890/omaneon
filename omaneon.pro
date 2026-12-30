@@ -67,3 +67,6 @@ SOURCES += src/screenview.cpp
 
 HEADERS += src/portalscreensource.h src/portalscreenhelpers.h
 SOURCES += src/portalscreensource.cpp src/portalscreenhelpers.cpp
+
+HEADERS += src/identify.h
+SOURCES += src/identify.cpp

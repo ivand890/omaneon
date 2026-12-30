@@ -303,6 +303,11 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     m_effectValues = m_settings.state().value("effects").toObject();
     m_deviceValues = m_settings.state().value("devices").toObject();
     connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::restoreDevices);
+    connect(m_devices.get(), &DeviceManager::changed, this, [this] {
+        if (m_identify.prune(m_devices->devices(), monotonicMs())) {
+            scheduleIdentifyTimer();
+        }
+    });
     connect(m_devices.get(), &DeviceManager::changed, this, &Daemon::wake);
     m_renderer.setTheme(m_theme.palette());
     m_color = QColor(m_theme.accent());
@@ -319,6 +324,9 @@ Daemon::Daemon(const QString &socketPath, DeviceEnumerator *enumerator, const QS
     m_frames.setTimerType(Qt::PreciseTimer);
     m_refresh.setSingleShot(true);
     connect(&m_refresh, &QTimer::timeout, this, &Daemon::wake);
+    m_identifyTimer.setSingleShot(true);
+    m_identifyTimer.setTimerType(Qt::PreciseTimer);
+    connect(&m_identifyTimer, &QTimer::timeout, this, &Daemon::onIdentifyTimer);
     if (m_ownedEnumerator) {
         setSleepNotifier(new LogindSleepNotifier(this));
     }
@@ -362,6 +370,7 @@ Daemon::~Daemon()
 {
     m_frames.stop();
     m_refresh.stop();
+    m_identifyTimer.stop();
     for (const auto &subscriber : m_previewSubscribers) {
         disconnect(subscriber.bytesWritten);
         disconnect(subscriber.disconnected);
@@ -602,6 +611,52 @@ void Daemon::setIdlePolicy(int settleFrames, int refreshMs)
     wake();
 }
 
+void Daemon::setIdentifyPolicy(int durationMs, int phaseMs)
+{
+    m_identify.setPolicy(durationMs, phaseMs);
+}
+
+void Daemon::scheduleIdentifyTimer()
+{
+    const int delay = m_identify.nextTransitionMs(monotonicMs());
+    if (delay > 0 && !m_sleeping) {
+        m_identifyTimer.start(delay);
+    } else {
+        m_identifyTimer.stop();
+    }
+}
+
+void Daemon::stopIdentify(bool wakeAfter)
+{
+    const bool wasActive = m_identify.stop(monotonicMs());
+    m_identifyTimer.stop();
+    if (wasActive && wakeAfter) {
+        wake();
+        if (m_uptime.isValid() && !m_sleeping) {
+            m_frames.start(0);
+        }
+    }
+}
+
+void Daemon::onIdentifyTimer()
+{
+    if (m_sleeping) {
+        return;
+    }
+    const qint64 now = monotonicMs();
+    const bool expired = m_identify.advance(now);
+    scheduleIdentifyTimer();
+    if (expired) {
+        wake();
+        if (m_uptime.isValid()) {
+            m_frames.start(0);
+        }
+    } else if (m_identify.active() && m_uptime.isValid()) {
+        // Trigger an immediate frame on phase boundaries even when fps is low.
+        m_frames.start(0);
+    }
+}
+
 void Daemon::setScreenSource(std::unique_ptr<ScreenSource> source)
 {
     stopScreen();
@@ -708,6 +763,12 @@ void Daemon::renderFrame()
     if (m_sleeping) {
         return;
     }
+    const qint64 nowMs = monotonicMs();
+    if (m_identify.advance(nowMs)) {
+        m_identifyTimer.stop();
+        m_quietFrames = 0;
+        m_settleBaselines.clear();
+    }
     const auto devices = m_devices->devices();
     const auto audio = m_frameSource ? AudioValues{} : audioValues();
     const auto screen = m_frameSource ? QImage{} : screenFrame();
@@ -744,6 +805,9 @@ void Daemon::renderFrame()
                 m_corrections[id].configure(values);
             }
             m_corrections[id].apply(colors);
+            if (m_identify.active()) {
+                m_identify.apply(id, device, colors, nowMs);
+            }
             m_devices->setFrame(id, colors);
             frames.insert(id, std::move(colors));
         }
@@ -766,7 +830,8 @@ void Daemon::renderFrame()
     // Only running devices retain baselines; wake() also resets unchanged colors.
     m_settleBaselines = std::move(baselines);
     m_lastFrames = std::move(frames);
-    if (!m_frameSource && !m_renderer.animated() && m_quietFrames >= m_settleFrames && settled) {
+    if (!m_frameSource && !m_renderer.animated() && !m_identify.active()
+        && m_quietFrames >= m_settleFrames && settled) {
         m_idle = true;
         m_refresh.start(m_refreshMs);
         return;
@@ -1781,6 +1846,13 @@ void Daemon::registerMethods()
     });
     m_methods.insert("ping", [](const QJsonObject &, Reply reply) { reply({}); });
     m_methods.insert("status", [this](const QJsonObject &, Reply reply) {
+        if (m_identify.advance(monotonicMs())) {
+            m_identifyTimer.stop();
+            wake();
+            if (m_uptime.isValid() && !m_sleeping) {
+                m_frames.start(0);
+            }
+        }
         const auto devices = m_devices->devices();
         QJsonObject deviceStates;
         for (const auto &value : devices) {
@@ -1800,7 +1872,7 @@ void Daemon::registerMethods()
                            {"fps", m_targetFps},
                            {"measuredFps", m_frameRate.measured(m_uptime.elapsed())}, {"idle", m_idle},
                            {"theme", m_theme.name()}, {"effect", m_renderer.id()}, {"audio", audioStatus()},
-                           {"screen", screenStatus()},
+                           {"screen", screenStatus()}, {"identify", m_identify.status()},
                            {"renderBackend", m_renderer.backend()}, {"renderMs", m_renderMs}}, {}, {}});
     });
     m_methods.insert("devices.list", [this](const QJsonObject &, Reply reply) {
@@ -1916,6 +1988,118 @@ void Daemon::registerMethods()
             }
             reply({QJsonObject{}, code, message});
         });
+    });
+    m_methods.insert("identify.start", [this](const QJsonObject &params, Reply reply) {
+        if (m_sleeping) {
+            reply({{}, "device_unavailable", tr("Daemon is suspending.")});
+            return;
+        }
+        const auto rawTargets = params.value("targets");
+        if (!rawTargets.isArray()) {
+            reply({{}, "invalid_params", tr("Expected a non-empty targets array.")});
+            return;
+        }
+        const auto array = rawTargets.toArray();
+        if (array.isEmpty() || array.size() > Layout::MaxMembers) {
+            reply({{}, "invalid_params", tr("Expected between 1 and %1 targets.").arg(Layout::MaxMembers)});
+            return;
+        }
+        QList<Layout::Target> requested;
+        requested.reserve(array.size());
+        std::set<Layout::Target> seen;
+        QSet<QString> wholeDevices;
+        QSet<QString> zonedDevices;
+        for (const auto &entry : array) {
+            Layout::Target target;
+            if (!Layout::targetFromJson(entry, &target) || target.zone.size() > 64) {
+                reply({{}, "invalid_params", tr("Invalid identify target.")});
+                return;
+            }
+            if (!seen.insert(target).second
+                || (target.zone.isEmpty() && zonedDevices.contains(target.device))
+                || (!target.zone.isEmpty() && wholeDevices.contains(target.device))) {
+                reply({{}, "invalid_params", tr("Duplicate or overlapping identify target.")});
+                return;
+            }
+            if (target.zone.isEmpty()) {
+                wholeDevices.insert(target.device);
+            } else {
+                zonedDevices.insert(target.device);
+            }
+            requested.append(std::move(target));
+        }
+        QHash<QString, QJsonObject> byId;
+        for (const auto &value : m_devices->devices()) {
+            const auto device = value.toObject();
+            byId.insert(device.value("id").toString(), device);
+        }
+        QList<Layout::Target> blinking;
+        blinking.reserve(requested.size());
+        QJsonArray skipped;
+        QString firstUnavailableState;
+        for (const auto &target : std::as_const(requested)) {
+            const auto it = byId.constFind(target.device);
+            if (it == byId.cend()) {
+                reply({{}, "device_not_found", tr("Unknown device: %1").arg(target.device)});
+                return;
+            }
+            const auto &device = it.value();
+            if (!target.zone.isEmpty()) {
+                const auto zones = device.value("zones").toArray();
+                if (zones.isEmpty()) {
+                    reply({{}, "invalid_params", tr("Device does not declare zones.")});
+                    return;
+                }
+                const bool zoneFound = std::any_of(zones.cbegin(), zones.cend(),
+                    [&target](const QJsonValue &z) { return z.toObject().value("id") == target.zone; });
+                if (!zoneFound) {
+                    reply({{}, "invalid_params", tr("Unknown zone: %1").arg(target.zone)});
+                    return;
+                }
+            }
+            const auto state = device.value("state").toString();
+            if (state == "running") {
+                blinking.append(target);
+            } else {
+                if (firstUnavailableState.isEmpty()) {
+                    firstUnavailableState = state;
+                }
+                auto entry = Layout::targetToJson(target);
+                entry.insert("state", state);
+                skipped.append(entry);
+            }
+        }
+        if (blinking.isEmpty()) {
+            QString message;
+            if (requested.size() == 1) {
+                if (firstUnavailableState == "absent") {
+                    message = tr("Device is off.");
+                } else if (firstUnavailableState == "starting") {
+                    message = tr("Device is still starting.");
+                } else if (firstUnavailableState == "failed") {
+                    message = tr("Device has failed.");
+                } else {
+                    message = tr("Device is unavailable.");
+                }
+            } else {
+                message = tr("No target device is running.");
+            }
+            reply({{}, "device_unavailable", message});
+            return;
+        }
+        m_identify.start(monotonicMs(), std::move(blinking));
+        scheduleIdentifyTimer();
+        wake();
+        if (m_uptime.isValid() && !m_sleeping) {
+            m_frames.start(0);
+        }
+        auto result = m_identify.status();
+        result.insert("skipped", skipped);
+        reply({result, {}, {}});
+    });
+    m_methods.insert("identify.stop", [this](const QJsonObject &, Reply reply) {
+        stopIdentify(true);
+        reply({m_identify.status(), {}, {}});
     });
 }
 
@@ -2406,6 +2590,7 @@ void Daemon::setSleepNotifier(SleepNotifier *notifier)
         }
         m_sleeping = sleeping;
         if (sleeping) {
+            stopIdentify(false);
             stopAudio();
             if (m_screenBuffer && m_screenSource->status().state == ScreenSource::State::Denied) {
                 m_screenDenied = true;

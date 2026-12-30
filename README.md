@@ -93,6 +93,8 @@ service with `systemctl --user restart omaneon`.
 | `omaneon profile rename <name> <new-name> [--json]` | Change a profile’s name |
 | `omaneon profile duplicate <name> <new-name> [--json]` | Copy a saved setup |
 | `omaneon profile delete <name> [--json]` | Delete a profile and keep the current lighting |
+| `omaneon identify <device> [zone] [--json]` | Blink a device or zone white and off for 5 seconds to locate it |
+| `omaneon identify --stop [--json]` | Stop an active identify blink immediately |
 | `omaneon --help` | Usage |
 | `omaneon --version` | Client version |
 
@@ -130,6 +132,14 @@ later keep their own placements, visibility and correction overrides.
 current setup across restarts. To keep them in the profile, run
 `omaneon profile update "Evening light"`. Names match in full, ignoring case.
 Quote names with spaces and use `--` before names beginning with `--`.
+
+To locate a physical device or channel, run `omaneon identify <device>` or
+`omaneon identify <device> <zone>` (zones work even when the controller is not
+split). The target alternates between half-intensity white and off once per
+second for 5 seconds while other lights keep showing the active effect, even
+when global or device brightness is 0. Run `omaneon identify --stop` to end it
+early. Identifying never modifies layout, output correction, saved state or
+profiles.
 
 In the window, the **Lights** view centers the canvas between the Effects/Devices
 sidebar and a contextual inspector (effect parameters and global brightness when
