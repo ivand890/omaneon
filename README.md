@@ -78,6 +78,9 @@ service with `systemctl --user restart omaneon`.
 | `omaneon devices [--json]` | List connected devices and their state |
 | `omaneon device <id> [name=value ...] [--json]` | Inspect or update typed plugin parameters |
 | `omaneon effects [--json]` | List effects and rejected effects with errors |
+| `omaneon effects import <file> [--as <id>] [--replace] [--trust] [--json]` | Import a `.qml` effect into the user effects directory without restarting the daemon |
+| `omaneon effects export <id> <file> [--replace] [--json]` | Export a bundled or user effect's `.qml` source unchanged |
+| `omaneon effects delete <id> [--json]` | Delete a user effect (including a broken one; bundled and active effects are refused) |
 | `omaneon effect [id] [name=value ...] [--json]` | Read or select an effect and update its parameters |
 | `omaneon color [#rrggbb] [--json]` | Read or select the solid fill; quote hex colors in the shell |
 | `omaneon output [--device <id-prefix>] [gamma=value saturation=value brightness=value] [--json]` | Show or adjust LED correction; device values accept `inherit` |
@@ -305,7 +308,23 @@ State and layout save atomically and survive restarts. Corrupt state files are
 preserved with a `.bad` suffix. Restart the daemon after changing `config.json`.
 User plugins live in `~/.config/omaneon/plugins`; bundled plugins are in
 `/usr/share/omaneon/plugins`. `OMANEON_PLUGIN_PATH` overrides these search paths.
-Effects have corresponding user and system directories; see the effect API.
+Effects use `effects/` under the configuration directory (default
+`~/.config/omaneon/effects`) and `/usr/share/omaneon/effects`; `OMANEON_EFFECT_PATH`
+overrides those search paths, with its first entry acting as the user effects
+directory.
+
+To share an effect, export it with `omaneon effects export <id> <file>` (pass
+`--replace` to overwrite an existing file) and import it with
+`omaneon effects import <file> [--as <id>] [--replace] [--trust]`. Effect files
+must be valid UTF-8 and at most 256 KiB; comments and formatting are preserved
+unchanged, and current parameter values are not included. An effect is a QML
+program that runs with your user permissions, so only import effects from an
+author you trust: interactive imports show a warning and ask for confirmation
+before any code runs, and non-interactive or `--json` imports require `--trust`.
+Imports never shadow bundled effects (use `--as` to pick another ID), and
+`omaneon effects delete <id>` removes only files in the user effects directory
+(the active effect cannot be deleted until you select another one). See the
+[effect API](docs/EFFECT-API.md) for ID and validation rules.
 
 ## Safety and troubleshooting
 

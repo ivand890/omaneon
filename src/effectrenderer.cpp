@@ -1,4 +1,6 @@
 #include "effectrenderer.h"
+#include "effectfiles.h"
+#include "hostconfig.h"
 #include "parameters.h"
 #include "screenview.h"
 #include "theme.h"
@@ -156,12 +158,19 @@ struct Effect
         }
     }
 
-    bool create(const QString &path, const QJsonObject &values, const QJsonObject &palette, QString *error)
+    bool create(const QString &path, const QJsonObject &values, const QJsonObject &palette, QString *error,
+                const QByteArray *sourceBytes = nullptr, bool filterValues = false)
     {
         Budget::Guard guard(budget);
         const QUrl url = path.startsWith(':') ? QUrl("qrc" + path) : QUrl::fromLocalFile(path);
-        QQmlComponent component(&engine, url, QQmlComponent::PreferSynchronous);
-        std::unique_ptr<QObject> object(component.create());
+        QQmlComponent component(&engine);
+        if (sourceBytes) {
+            component.setData(*sourceBytes, url);
+        } else {
+            component.loadUrl(url, QQmlComponent::PreferSynchronous);
+        }
+        std::unique_ptr<QObject> object(
+            component.status() == QQmlComponent::Ready ? component.create() : nullptr);
         auto *item = qobject_cast<QQuickItem *>(object.get());
         if (!item || component.isError()) {
             *error = component.errorString();
@@ -235,15 +244,26 @@ struct Effect
             seen.insert(key);
             specs.append(spec);
         }
-        for (auto it = values.begin(); it != values.end(); ++it) {
-            if (!seen.contains(it.key())) {
-                *error = QObject::tr("Unknown parameter: %1").arg(it.key());
-                return false;
+        if (!filterValues) {
+            for (auto it = values.begin(); it != values.end(); ++it) {
+                if (!seen.contains(it.key())) {
+                    *error = QObject::tr("Unknown parameter: %1").arg(it.key());
+                    return false;
+                }
             }
         }
         for (const auto &spec : specs) {
             const auto key = spec.value("property").toString();
-            QVariant value = values.contains(key) ? values.value(key).toVariant() : spec.value("default");
+            QVariant value = spec.value("default");
+            if (values.contains(key)) {
+                const QVariant candidate = values.value(key).toVariant();
+                if (Parameters::effectValue(spec, candidate)) {
+                    value = candidate;
+                } else if (!filterValues) {
+                    *error = QObject::tr("Invalid parameter value: %1").arg(key);
+                    return false;
+                }
+            }
             if (!Parameters::effectValue(spec, value)) {
                 *error = QObject::tr("Invalid parameter value: %1").arg(key);
                 return false;
@@ -279,6 +299,10 @@ struct EffectRenderer::Private
     QString id;
     QImage lastFrame;
     QMap<QString, QString> files;
+    QSet<QString> userFiles;
+    QString userDirectory;
+    QStringList bundledDirectories;
+    bool activeIsUser = false;
     QOffscreenSurface surface;
     QOpenGLContext context;
     std::unique_ptr<QRhi> rhi;
@@ -412,14 +436,82 @@ QStringList EffectRenderer::effectPaths()
     if (qEnvironmentVariableIsSet("OMANEON_EFFECT_PATH")) {
         return qEnvironmentVariable("OMANEON_EFFECT_PATH").split(':', Qt::SkipEmptyParts);
     }
-    return {QDir::homePath() + "/.config/omaneon/effects", "/usr/share/omaneon/effects"};
+    const QString config = HostConfig::directory();
+    if (config.isEmpty()) {
+        return {QStringLiteral("/usr/share/omaneon/effects")};
+    }
+    return {config + QStringLiteral("/effects"), QStringLiteral("/usr/share/omaneon/effects")};
 }
 
-QJsonArray EffectRenderer::discover(const QStringList &paths)
+QString EffectRenderer::userEffectPath()
+{
+    if (qEnvironmentVariableIsSet("OMANEON_EFFECT_PATH")) {
+        const auto paths = effectPaths();
+        return paths.isEmpty() ? QString() : paths.first();
+    }
+    const QString config = HostConfig::directory();
+    return config.isEmpty() ? QString() : config + QStringLiteral("/effects");
+}
+
+namespace {
+QJsonArray specsToJson(const QList<QVariantMap> &specs)
+{
+    QVariantList list;
+    for (const auto &spec : specs) {
+        list.append(spec);
+    }
+    return QJsonArray::fromVariantList(list);
+}
+
+QJsonObject makeCatalogEntry(const QString &id, const QString &path, const QString &error,
+                             const Effect &candidate, bool user)
+{
+    QJsonObject entry{{"id", id}, {"path", path}, {"error", error},
+                      {"name", id}, {"description", ""}, {"parameters", QJsonArray{}},
+                      {"user", user}};
+    if (error.isEmpty()) {
+        entry.insert("name", candidate.root->property("name").toString());
+        entry.insert("description", candidate.root->property("description").toString());
+        entry.insert("parameters", specsToJson(candidate.specs));
+    }
+    return entry;
+}
+
+void insertCatalogEntry(QJsonArray *entries, const QJsonObject &entry)
+{
+    const bool user = entry.value("user").toBool();
+    const QString id = entry.value("id").toString();
+    qsizetype pos = entries->size();
+    for (qsizetype i = 0; i < entries->size(); ++i) {
+        const auto existing = entries->at(i).toObject();
+        const bool existingUser = existing.value("user").toBool();
+        if (user && !existingUser) {
+            pos = i;
+            break;
+        }
+        if (user == existingUser && existing.value("id").toString() > id) {
+            pos = i;
+            break;
+        }
+    }
+    entries->insert(pos, entry);
+}
+}
+
+QJsonArray EffectRenderer::discover(const QStringList &paths, const QString &userDirectory)
 {
     d->files.clear();
+    d->userFiles.clear();
+    d->userDirectory = userDirectory;
+    d->bundledDirectories.clear();
+    const QString cleanUser = userDirectory.isEmpty() ? QString() : QDir::cleanPath(userDirectory);
     QJsonArray entries;
-    for (const auto &directory : paths) {
+    for (qsizetype i = 0; i < paths.size(); ++i) {
+        const auto &directory = paths[i];
+        const bool isUser = i == 0 && !userDirectory.isEmpty() && directory == userDirectory;
+        if (!isUser && (cleanUser.isEmpty() || QDir::cleanPath(directory) != cleanUser)) {
+            d->bundledDirectories.append(directory);
+        }
         for (const auto &file : QDir(directory).entryInfoList({"*.qml"}, QDir::Files, QDir::Name)) {
             const auto id = file.completeBaseName();
             if (d->files.contains(id)) {
@@ -428,21 +520,13 @@ QJsonArray EffectRenderer::discover(const QStringList &paths)
             Effect candidate;
             QString error;
             candidate.create(file.absoluteFilePath(), {}, d->palette, &error);
-            QJsonObject entry{{"id", id}, {"path", file.absoluteFilePath()}, {"error", error},
-                              {"name", id}, {"description", ""}, {"parameters", QJsonArray{}}};
             if (error.isEmpty()) {
                 d->files.insert(id, file.absoluteFilePath());
-                entry.insert("name", candidate.root->property("name").toString());
-                entry.insert("description", candidate.root->property("description").toString());
-                entry.insert("parameters", QJsonArray::fromVariantList([&candidate] {
-                    QVariantList list;
-                    for (const auto &spec : candidate.specs) {
-                        list.append(spec);
-                    }
-                    return list;
-                }()));
+                if (isUser) {
+                    d->userFiles.insert(id);
+                }
             }
-            entries.append(entry);
+            entries.append(makeCatalogEntry(id, file.absoluteFilePath(), error, candidate, isUser));
         }
     }
     d->entries = entries;
@@ -462,6 +546,7 @@ bool EffectRenderer::load(const QString &id, const QJsonObject &parameters, QStr
     candidate->root->setParentItem(d->window->contentItem());
     d->active = std::move(candidate);
     d->id = id;
+    d->activeIsUser = d->userFiles.contains(id);
     return true;
 }
 
@@ -469,7 +554,9 @@ bool EffectRenderer::loadFallback(QString *error, const QString &bundledPath)
 {
     // Emergency startup must bypass user overrides and remembered invalid parameters.
     const auto previous = d->files.value("solid");
+    const bool previousUser = d->userFiles.contains("solid");
     d->files.insert("solid", bundledPath);
+    d->userFiles.remove("solid");
     if (load("solid", {}, error)) {
         return true;
     }
@@ -478,7 +565,224 @@ bool EffectRenderer::loadFallback(QString *error, const QString &bundledPath)
         return true;
     }
     d->files.insert("solid", previous);
+    if (previousUser) {
+        d->userFiles.insert("solid");
+    }
     return false;
+}
+
+QString EffectRenderer::userDirectory() const { return d->userDirectory; }
+bool EffectRenderer::activeIsUser() const { return d->activeIsUser; }
+QString EffectRenderer::filePath(const QString &id) const { return d->files.value(id); }
+
+bool EffectRenderer::hasEntry(const QString &id) const
+{
+    for (const auto &value : d->entries) {
+        if (value.toObject().value("id").toString() == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EffectRenderer::isBundled(const QString &id) const
+{
+    if (id.isEmpty() || id.contains('/') || id.contains(QChar('\0'))) {
+        return false;
+    }
+    const QString fileName = id + QStringLiteral(".qml");
+    for (const auto &directory : d->bundledDirectories) {
+        const QFileInfo info(QDir(directory).filePath(fileName));
+        if (info.isFile() || info.isSymLink()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QJsonObject EffectRenderer::filterRemembered(const QString &id, const QJsonObject &remembered) const
+{
+    QJsonObject filtered;
+    for (const auto &value : d->entries) {
+        const auto entry = value.toObject();
+        if (entry.value("id").toString() != id || !entry.value("error").toString().isEmpty()) {
+            continue;
+        }
+        for (const auto &specValue : entry.value("parameters").toArray()) {
+            const auto spec = specValue.toObject();
+            const QString key = spec.value("property").toString();
+            if (remembered.contains(key)
+                && Parameters::effectValue(spec.toVariantMap(), remembered.value(key).toVariant())) {
+                filtered.insert(key, remembered.value(key));
+            }
+        }
+        break;
+    }
+    return filtered;
+}
+
+bool EffectRenderer::importEffect(const QString &id, const QByteArray &bytes, bool replace,
+                                  const QJsonObject &remembered, QJsonObject *entry,
+                                  bool *reloadedActive, QString *code, QString *error)
+{
+    *reloadedActive = false;
+    if (!EffectFiles::validImportId(id)) {
+        *code = QStringLiteral("invalid_params");
+        *error = QObject::tr("Invalid effect ID: %1. Use ASCII letters, digits, '-' and '_', starting with a letter or digit.").arg(id);
+        return false;
+    }
+    if (!EffectFiles::validateSourceBytes(bytes, error)) {
+        *code = QStringLiteral("invalid_params");
+        return false;
+    }
+    if (d->userDirectory.isEmpty() || d->userDirectory.startsWith(':')) {
+        *code = QStringLiteral("effect_io_error");
+        *error = QObject::tr("No user effects directory is configured.");
+        return false;
+    }
+    if (isBundled(id)) {
+        *code = QStringLiteral("effect_bundled");
+        *error = QObject::tr("Cannot shadow bundled effect '%1'. Use --as to import it under another ID.").arg(id);
+        return false;
+    }
+    if (!EffectFiles::checkUserEffectWritable(d->userDirectory, id, replace, code, error)) {
+        return false;
+    }
+
+    const QString targetPath = QFileInfo(QDir(d->userDirectory).filePath(id + QStringLiteral(".qml")))
+                                   .absoluteFilePath();
+    auto validated = std::make_unique<Effect>();
+    QString validationError;
+    if (!validated->create(targetPath, {}, d->palette, &validationError, &bytes, false)) {
+        *code = QStringLiteral("invalid_effect");
+        *error = validationError;
+        return false;
+    }
+    const QJsonObject catalogEntry = makeCatalogEntry(id, targetPath, {}, *validated, true);
+
+    const bool active = d->id == id && d->active;
+    if (active && !remembered.isEmpty()) {
+        // Validate the active reload with kept remembered values before writing to disk.
+        auto candidate = std::make_unique<Effect>();
+        if (!candidate->create(targetPath, remembered, d->palette, &validationError, &bytes, true)) {
+            *code = QStringLiteral("invalid_effect");
+            *error = validationError;
+            return false;
+        }
+        validated = std::move(candidate);
+    }
+
+    if (!EffectFiles::writeUserEffect(d->userDirectory, id, bytes, replace, code, error)) {
+        return false;
+    }
+
+    for (qsizetype i = d->entries.size() - 1; i >= 0; --i) {
+        const auto existing = d->entries.at(i).toObject();
+        if (existing.value("id").toString() == id && existing.value("user").toBool()) {
+            d->entries.removeAt(i);
+        }
+    }
+    insertCatalogEntry(&d->entries, catalogEntry);
+    d->files.insert(id, targetPath);
+    d->userFiles.insert(id);
+
+    if (active) {
+        validated->root->setParentItem(d->window->contentItem());
+        d->active = std::move(validated);
+        d->activeIsUser = true;
+        *reloadedActive = true;
+    }
+    if (entry) {
+        QJsonObject resolvedRemembered;
+        if (!remembered.isEmpty()) {
+            resolvedRemembered.insert(id, filterRemembered(id, remembered));
+        }
+        for (const auto &item : catalog(resolvedRemembered)) {
+            const auto obj = item.toObject();
+            if (obj.value("id").toString() == id && obj.value("user").toBool()) {
+                *entry = obj;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+bool EffectRenderer::deleteEffect(const QString &id, bool *revealedBundled, QString *code, QString *error)
+{
+    *revealedBundled = false;
+    if (!EffectFiles::validDeleteId(id)) {
+        *code = QStringLiteral("invalid_params");
+        *error = QObject::tr("Invalid effect ID: %1").arg(id);
+        return false;
+    }
+    if (d->userDirectory.isEmpty() || d->userDirectory.startsWith(':')) {
+        *code = QStringLiteral("effect_io_error");
+        *error = QObject::tr("No user effects directory is configured.");
+        return false;
+    }
+    bool notFound = false;
+    if (!EffectFiles::checkUserEffectDeletable(d->userDirectory, id, &notFound, code, error)) {
+        if (notFound) {
+            if (isBundled(id)) {
+                *code = QStringLiteral("effect_bundled");
+                *error = QObject::tr("Bundled effects cannot be deleted.");
+            } else {
+                *code = QStringLiteral("effect_not_found");
+                *error = QObject::tr("Unknown effect: %1").arg(id);
+            }
+        }
+        return false;
+    }
+    if (d->id == id && d->activeIsUser) {
+        *code = QStringLiteral("effect_active");
+        *error = QObject::tr("Cannot delete the active effect; select another effect first.");
+        return false;
+    }
+    if (!EffectFiles::deleteUserEffect(d->userDirectory, id, &notFound, code, error)) {
+        if (notFound) {
+            if (isBundled(id)) {
+                *code = QStringLiteral("effect_bundled");
+                *error = QObject::tr("Bundled effects cannot be deleted.");
+            } else {
+                *code = QStringLiteral("effect_not_found");
+                *error = QObject::tr("Unknown effect: %1").arg(id);
+            }
+        }
+        return false;
+    }
+
+    for (qsizetype i = d->entries.size() - 1; i >= 0; --i) {
+        const auto existing = d->entries.at(i).toObject();
+        if (existing.value("id").toString() == id && existing.value("user").toBool()) {
+            d->entries.removeAt(i);
+        }
+    }
+    const bool wasWinningUser = d->userFiles.remove(id);
+    if (wasWinningUser) {
+        d->files.remove(id);
+        const QString fileName = id + QStringLiteral(".qml");
+        for (const auto &directory : d->bundledDirectories) {
+            const QFileInfo file(QDir(directory).filePath(fileName));
+            if (!file.isFile()) {
+                continue;
+            }
+            if (d->files.contains(id)) {
+                break;
+            }
+            Effect candidate;
+            QString bundledError;
+            candidate.create(file.absoluteFilePath(), {}, d->palette, &bundledError);
+            if (bundledError.isEmpty()) {
+                d->files.insert(id, file.absoluteFilePath());
+                *revealedBundled = true;
+            }
+            insertCatalogEntry(&d->entries,
+                               makeCatalogEntry(id, file.absoluteFilePath(), bundledError,
+                                                candidate, false));
+        }
+    }
+    return true;
 }
 
 bool EffectRenderer::animated() const

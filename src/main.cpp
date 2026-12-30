@@ -3,12 +3,14 @@
 #include "cli.h"
 #include "doctor.h"
 #include "daemon.h"
+#include "effectfiles.h"
 #include "pipewireaudiosource.h"
 #include "portalscreensource.h"
 #include "daemonclient.h"
 #include "shape.h"
 #include "theme.h"
 #include "translator.h"
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QJsonArray>
@@ -138,8 +140,135 @@ int colorCommand(QCoreApplication &app, const Cli::Options &options)
     });
 }
 
+int effectsFileCommand(QCoreApplication &app, const Cli::Options &options)
+{
+    QTextStream in(stdin);
+    QTextStream out(stdout);
+    QTextStream err(stderr);
+    QString method;
+    QJsonObject params;
+    if (options.effectsAction == Cli::EffectsAction::Import) {
+        const bool interactive = ::isatty(STDIN_FILENO) != 0 && ::isatty(STDERR_FILENO) != 0;
+        if (!options.trust && (options.json || !interactive)) {
+            EffectFiles::confirmImport({}, options.effectFile, false, options.json, interactive, in, err);
+            return 1;
+        }
+        const QString id = options.effectAs.isEmpty()
+            ? EffectFiles::deriveIdFromPath(options.effectFile)
+            : options.effectAs;
+        if (!EffectFiles::validImportId(id)) {
+            err << QObject::tr("Invalid effect ID: %1. Use ASCII letters, digits, '-' and '_', starting with a letter or digit.")
+                       .arg(id);
+            if (options.effectAs.isEmpty()) {
+                err << ' ' << QObject::tr("Use --as <id> to choose a valid ID.");
+            }
+            err << Qt::endl;
+            return 1;
+        }
+        QByteArray bytes;
+        QString fileError;
+        if (!EffectFiles::readSourceFile(options.effectFile, &bytes, &fileError)) {
+            err << fileError << Qt::endl;
+            return 1;
+        }
+        if (!EffectFiles::confirmImport(id, options.effectFile, options.trust, options.json,
+                                        interactive, in, err)) {
+            return 1;
+        }
+        method = QStringLiteral("effects.import");
+        params = QJsonObject{
+            {"id", id},
+            {"data", QString::fromLatin1(bytes.toBase64())},
+            {"trust", true},
+            {"replace", options.replace}
+        };
+    } else if (options.effectsAction == Cli::EffectsAction::Export) {
+        method = QStringLiteral("effects.export");
+        params = QJsonObject{{"id", options.effect}};
+    } else {
+        method = QStringLiteral("effects.delete");
+        params = QJsonObject{{"id", options.effect}};
+    }
+
+    DaemonClient client(daemonSocketPath());
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &app, [&] {
+        err << QObject::tr("Daemon connection timed out.") << Qt::endl;
+        app.exit(1);
+    });
+    QObject::connect(&client, &DaemonClient::connectionFailed, &app,
+                     [&](bool unavailable, const QString &message) {
+        err << (unavailable ? QObject::tr("Daemon is not running.") : message) << Qt::endl;
+        app.exit(unavailable ? 3 : 1);
+    });
+    bool requested = false;
+    QObject::connect(&client, &DaemonClient::changed, &app, [&] {
+        if (!client.connected() || requested) {
+            return;
+        }
+        requested = true;
+        deadline.stop();
+        client.request(method, params, [&](const QJsonObject &result, const QString &error) {
+            if (!error.isEmpty()) {
+                err << error << Qt::endl;
+                app.exit(1);
+                return;
+            }
+            if (options.effectsAction == Cli::EffectsAction::Import) {
+                if (options.json) {
+                    out << QJsonDocument(result).toJson(QJsonDocument::Compact) << Qt::endl;
+                } else {
+                    out << QObject::tr("Imported effect %1.").arg(result.value("id").toString())
+                        << Qt::endl;
+                }
+            } else if (options.effectsAction == Cli::EffectsAction::Export) {
+                QByteArray bytes;
+                QString decodeError;
+                if (!EffectFiles::decodeBase64Source(result.value("data").toString(), &bytes, &decodeError)) {
+                    err << decodeError << Qt::endl;
+                    app.exit(1);
+                    return;
+                }
+                QString writeError;
+                if (!EffectFiles::writeExportFile(options.effectFile, bytes, options.replace, &writeError)) {
+                    err << writeError << Qt::endl;
+                    app.exit(1);
+                    return;
+                }
+                const QString id = result.value("id").toString();
+                if (options.json) {
+                    out << QJsonDocument(QJsonObject{
+                               {"id", id},
+                               {"path", QFileInfo(options.effectFile).absoluteFilePath()}
+                           }).toJson(QJsonDocument::Compact)
+                        << Qt::endl;
+                } else {
+                    out << QObject::tr("Exported effect %1 to %2.").arg(id, options.effectFile)
+                        << Qt::endl;
+                }
+            } else {
+                const QString id = result.value("id").toString();
+                if (options.json) {
+                    out << QJsonDocument(result).toJson(QJsonDocument::Compact) << Qt::endl;
+                } else {
+                    out << QObject::tr("Deleted effect %1.").arg(id) << Qt::endl;
+                }
+            }
+            app.exit(0);
+        }, 5000);
+    });
+    deadline.start(2000);
+    QTimer::singleShot(0, &client, &DaemonClient::connectToDaemon);
+    return app.exec();
+}
+
 int effectCommand(QCoreApplication &app, const Cli::Options &options)
 {
+    if (options.command == Cli::Command::Effects
+        && options.effectsAction != Cli::EffectsAction::List) {
+        return effectsFileCommand(app, options);
+    }
     if (options.command == Cli::Command::Effects || (options.effect.isEmpty()
         && options.assignments.isEmpty())) {
         return sendOneRequest(app, options.command == Cli::Command::Effects ? "effects.list" : "effect.get",
@@ -847,7 +976,9 @@ int main(int argc, char *argv[])
     case Cli::Command::Help:
         QTextStream(stdout) << QObject::tr("Usage: omaneon [doctor [--json] | daemon | status [--json] | devices [--json] | "
                                           "device <device-id> [name=value ...] [--json] | "
-                                          "theme [--json] | color [#rrggbb] [--json] | effects [--json] | "
+                                          "theme [--json] | color [#rrggbb] [--json] | "
+                                          "effects [import <file> [--as <id>] [--replace] [--trust] | "
+                                          "export <id> <file> [--replace] | delete <id>] [--json] | "
                                           "profile [list | save <name> [--replace] | apply <name> | update <name> | "
                                           "rename <name> <new-name> | duplicate <name> <new-name> | delete <name>] [--json] | "
                                           "effect [id] [name=value ...] [--json] | "

@@ -8,6 +8,7 @@
 #include "compositeenumerator.h"
 #include "smbusenumerator.h"
 #include "hostconfig.h"
+#include "effectfiles.h"
 #include <QCoreApplication>
 #include <QBuffer>
 #include <QDir>
@@ -427,8 +428,9 @@ bool Daemon::start(QString *error)
         return false;
     }
     auto paths = EffectRenderer::effectPaths();
+    const QString userEffects = EffectRenderer::userEffectPath();
     paths.append(":/effects");
-    m_renderer.discover(paths);
+    m_renderer.discover(paths, userEffects);
     const auto savedId = m_settings.state().value("activeEffect").toString("solid");
     if (!selectEffect(savedId, {}, error)) {
         qWarning().noquote() << tr("Cannot restore effect: %1").arg(*error);
@@ -853,6 +855,11 @@ void Daemon::registerMethods()
     m_methods.insert("effects.list", [this](const QJsonObject &, Reply reply) {
         reply({m_renderer.catalog(m_effectValues), {}, {}});
     });
+    for (const QString action : {"import", "export", "delete"}) {
+        m_methods.insert("effects." + action, [this, action](const QJsonObject &params, Reply reply) {
+            reply(effectFileCommand(action, params));
+        });
+    }
     m_methods.insert("canvas.get", [this](const QJsonObject &, Reply reply) {
         QByteArray bytes;
         QBuffer buffer(&bytes);
@@ -2663,4 +2670,107 @@ Daemon::Result Daemon::applyProfile(const QString &id)
     m_layout = std::move(parsed);
     effectLoaded(keepCapture);
     return {};
+}
+
+Daemon::Result Daemon::effectFileCommand(const QString &action, const QJsonObject &params)
+{
+    if (action == "import") {
+        if (params.contains("trust") && !params.value("trust").isBool()) {
+            return {{}, "invalid_params", tr("Expected a boolean trust flag.")};
+        }
+        if (!params.value("trust").toBool()) {
+            return {{}, "effect_untrusted", tr("Importing an effect requires explicit trust confirmation.")};
+        }
+        if (!params.value("id").isString() || !params.value("data").isString()) {
+            return {{}, "invalid_params", tr("Expected effect id and base64 source data.")};
+        }
+        if (params.contains("replace") && !params.value("replace").isBool()) {
+            return {{}, "invalid_params", tr("Expected a boolean replace flag.")};
+        }
+        QByteArray bytes;
+        QString error;
+        if (!EffectFiles::decodeBase64Source(params.value("data").toString(), &bytes, &error)) {
+            return {{}, "invalid_params", error};
+        }
+        const QString id = params.value("id").toString();
+        const bool replace = params.value("replace").toBool(false);
+        QJsonObject entry;
+        bool reloadedActive = false;
+        QString code;
+        if (!m_renderer.importEffect(id, bytes, replace, m_effectValues.value(id).toObject(),
+                                     &entry, &reloadedActive, &code, &error)) {
+            return {{}, code, error};
+        }
+        if (reloadedActive) {
+            effectLoaded(false);
+            saveState();
+        } else if (m_effectValues.contains(id)) {
+            const auto filtered = m_renderer.filterRemembered(id, m_effectValues.value(id).toObject());
+            if (filtered != m_effectValues.value(id).toObject()) {
+                if (filtered.isEmpty()) {
+                    m_effectValues.remove(id);
+                } else {
+                    m_effectValues.insert(id, filtered);
+                }
+                saveState();
+            }
+        }
+        return {entry, {}, {}};
+    }
+    if (action == "export") {
+        const auto idValue = params.value("id");
+        if (!idValue.isString() || idValue.toString().isEmpty()) {
+            return {{}, "invalid_params", tr("Expected effect id.")};
+        }
+        const QString id = idValue.toString();
+        const QString path = m_renderer.filePath(id);
+        if (path.isEmpty()) {
+            if (m_renderer.hasEntry(id)) {
+                return {{}, "invalid_effect", tr("Effect '%1' has errors and cannot be exported.").arg(id)};
+            }
+            return {{}, "effect_not_found", tr("Unknown effect: %1").arg(id)};
+        }
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            return {{}, "effect_io_error", tr("Cannot read effect source.")};
+        }
+        const QByteArray bytes = file.read(EffectFiles::MaxBytes + 1);
+        if (file.error() != QFileDevice::NoError) {
+            return {{}, "effect_io_error", tr("Cannot read effect source.")};
+        }
+        QString error;
+        if (!EffectFiles::validateSourceBytes(bytes, &error)) {
+            return {{}, "effect_io_error", error};
+        }
+        return {QJsonObject{{"id", id}, {"data", QString::fromLatin1(bytes.toBase64())}}, {}, {}};
+    }
+    if (action == "delete") {
+        const auto idValue = params.value("id");
+        if (!idValue.isString() || idValue.toString().isEmpty()) {
+            return {{}, "invalid_params", tr("Expected effect id.")};
+        }
+        const QString id = idValue.toString();
+        bool revealedBundled = false;
+        QString code;
+        QString error;
+        if (!m_renderer.deleteEffect(id, &revealedBundled, &code, &error)) {
+            return {{}, code, error};
+        }
+        if (m_effectValues.contains(id)) {
+            if (revealedBundled) {
+                const auto filtered = m_renderer.filterRemembered(id, m_effectValues.value(id).toObject());
+                if (filtered.isEmpty()) {
+                    m_effectValues.remove(id);
+                } else {
+                    m_effectValues.insert(id, filtered);
+                }
+                saveState();
+            } else if (m_renderer.filePath(id).isEmpty()) {
+                m_effectValues.remove(id);
+                saveState();
+            }
+        }
+        return {QJsonObject{{"id", id}}, {}, {}};
+    }
+    return {{}, "unknown_method", tr("Unknown method.")};
 }
