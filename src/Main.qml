@@ -117,6 +117,13 @@ ApplicationWindow {
         onActivated: editor.showAll()
     }
     Shortcut {
+        sequence: "L"
+        autoRepeat: false
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+                 && daemonClient.connected && win.page === "lights" && editor.canIdentify
+        onActivated: editor.identifySelection()
+    }
+    Shortcut {
         sequence: "Ctrl+Z"
         enabled: !win.editing && !profiles.menuVisible && !win.helpVisible
         onActivated: daemonClient.undoLayout()
@@ -928,6 +935,7 @@ ApplicationWindow {
                                         readonly property int selectedChildCount: modelData.selectedChildCount ?? 0
                                         readonly property bool hasSelectedChild: !!modelData.hasSelectedChild
                                         readonly property bool selected: !!modelData.selected
+                                        readonly property bool identifying: !!modelData.identifying
                                         readonly property bool canHide: !!modelData.canHide
                                         readonly property bool isHidden: !!modelData.hidden
                                         readonly property int hiddenChildCount: modelData.hiddenChildCount ?? 0
@@ -968,7 +976,9 @@ ApplicationWindow {
                                             } else if (!modelData.connected) {
                                                 base = qsTr("%1 · %2").arg(label).arg(qsTr("Not connected"))
                                             }
-                                            return hasHiddenBadge ? qsTr("%1 · %2").arg(base).arg(hiddenBadgeText) : base
+                                            if (hasHiddenBadge)
+                                                base = qsTr("%1 · %2").arg(base).arg(hiddenBadgeText)
+                                            return identifying ? qsTr("%1 · %2").arg(base).arg(qsTr("Identifying")) : base
                                         }
                                         objectName: isSection ? "lightsSection-ungrouped"
                                                   : isGroup ? "lightsGroup-" + modelData.groupId
@@ -1047,10 +1057,26 @@ ApplicationWindow {
                                             border.color: theme.accent
 
                                             // The arrow is shorter than the row; the strip below it still selects.
+                                            // Right-click anywhere on a selectable row identifies without changing selection.
                                             MouseArea {
                                                 anchors.fill: parent
+                                                acceptedButtons: Qt.LeftButton | Qt.RightButton
                                                 enabled: mainRowButton.enabled
-                                                onClicked: mainRowButton.click()
+                                                onPressed: mouse => {
+                                                    if (mouse.button === Qt.RightButton) {
+                                                        if (lightsDevItem.isGroup)
+                                                            editor.identifyGroup(lightsDevItem.modelData.groupId)
+                                                        else if (lightsDevItem.isMember)
+                                                            editor.identifyMember(lightsDevItem.modelData.id, lightsDevItem.modelData.zone)
+                                                        else
+                                                            editor.identify(lightsDevItem.modelData.id, lightsDevItem.modelData.zone)
+                                                        mouse.accepted = true
+                                                    }
+                                                }
+                                                onClicked: mouse => {
+                                                    if (mouse.button === Qt.LeftButton)
+                                                        mainRowButton.click()
+                                                }
                                             }
 
                                             // Keep the fold arrow and the row button as sibling controls so fast
@@ -1196,7 +1222,7 @@ ApplicationWindow {
                                                             }
                                                             RowLayout {
                                                                 visible: lightsDevItem.isGroup || (lightsDevItem.foldable && lightsDevItem.folded)
-                                                                         || lightsDevItem.hasHiddenBadge
+                                                                         || lightsDevItem.hasHiddenBadge || lightsDevItem.identifying
                                                                 Layout.fillWidth: true
                                                                 Layout.topMargin: 2
                                                                 spacing: 4
@@ -1214,6 +1240,7 @@ ApplicationWindow {
                                                                     Layout.minimumWidth: 0
                                                                     Layout.fillWidth: !(lightsDevItem.folded && lightsDevItem.hasSelectedChild)
                                                                                       && !lightsDevItem.hasHiddenBadge
+                                                                                      && !lightsDevItem.identifying
                                                                 }
                                                                 Rectangle {
                                                                     objectName: lightsDevItem.isGroup
@@ -1259,9 +1286,31 @@ ApplicationWindow {
                                                                         font.bold: true
                                                                     }
                                                                 }
+                                                                Rectangle {
+                                                                    objectName: lightsDevItem.isGroup
+                                                                        ? "lightsIdentifyingBadgeGroup-" + lightsDevItem.modelData.groupId
+                                                                        : lightsDevItem.isZone
+                                                                            ? "lightsIdentifyingBadge-" + lightsDevItem.modelData.id + "-" + lightsDevItem.modelData.zone
+                                                                            : "lightsIdentifyingBadge-" + lightsDevItem.modelData.id
+                                                                    visible: lightsDevItem.identifying
+                                                                    radius: Math.max(4, theme.radius)
+                                                                    color: theme.accent
+                                                                    implicitWidth: identifyingBadgeLabel.implicitWidth + 10
+                                                                    implicitHeight: identifyingBadgeLabel.implicitHeight + 2
+                                                                    Label {
+                                                                        id: identifyingBadgeLabel
+                                                                        anchors.centerIn: parent
+                                                                        text: qsTr("Identifying")
+                                                                        textFormat: Text.PlainText
+                                                                        color: theme.accentForeground
+                                                                        font.pixelSize: 10
+                                                                        font.bold: true
+                                                                    }
+                                                                }
                                                                 Item {
                                                                     visible: (lightsDevItem.folded && lightsDevItem.hasSelectedChild)
                                                                              || lightsDevItem.hasHiddenBadge
+                                                                             || lightsDevItem.identifying
                                                                     Layout.fillWidth: true
                                                                 }
                                                             }

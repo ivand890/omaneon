@@ -41,6 +41,8 @@ Item {
         {section: qsTr("View"), keys: qsTr("F"), action: qsTr("Fit all")},
         {section: qsTr("View"), keys: qsTr("V"), action: qsTr("Hide or show selection on canvas")},
         {section: qsTr("View"), keys: qsTr("Shift+V"), action: qsTr("Show all on canvas")},
+        {section: qsTr("View"), keys: qsTr("L"), action: qsTr("Identify selection on hardware")},
+        {section: qsTr("View"), keys: qsTr("Right-click"), action: qsTr("Identify item or group on hardware")},
 
         // Arrange
         {section: qsTr("Arrange"), keys: qsTr("Arrows"), action: qsTr("Move selection")},

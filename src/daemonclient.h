@@ -87,6 +87,11 @@ public:
     void request(const QString &method, const QJsonObject &params, Reply reply, int timeoutMs = 2000);
     void requestValue(const QString &method, const QJsonObject &params, ValueReply reply, int timeoutMs = 2000);
     Q_INVOKABLE void setFillColor(const QString &color);
+    const QList<Layout::Target> &identifyTargets() const { return m_identifyTargets; }
+    const QList<Layout::Target> &lastIdentifyRequest() const { return m_lastIdentifyRequest; }
+    bool identifyActive() const { return !m_identifyTargets.isEmpty(); }
+    void startIdentify(const QList<Layout::Target> &targets, const QList<Layout::Target> &requested = {});
+    void stopIdentify();
 
 signals:
     void changed();
@@ -103,6 +108,7 @@ private:
     friend class ShapeTests;
     friend class HiddenTests;
     friend class GroupTests;
+    friend class IdentifyTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -117,6 +123,10 @@ private:
     void handleEvent(const QString &event, const QJsonObject &params);
     void syncPreviewSubscription();
     void pollPreview();
+    void acceptIdentifyState(const QJsonObject &identify);
+    void syncStatusIdentify();
+    void syncIdentifyPoll();
+    void pollIdentifyStatus();
     void applyQueued();
     void sendPlacements();
     struct LayoutState {
@@ -199,7 +209,12 @@ private:
     QVariantList m_profiles;
     bool m_profileBusy = false;
     quint64 m_statusFloor = 0;
+    quint64 m_identifyStatusFloor = 0;
+    quint64 m_identifyRequestId = 0;
     quint64 m_lightingRevision = 0;
+    QList<Layout::Target> m_identifyTargets;
+    QList<Layout::Target> m_lastIdentifyRequest;
+    QTimer m_identifyPoll;
     QVariantList m_devices;
     QString m_color;
     QString m_error;

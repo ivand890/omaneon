@@ -1,15 +1,28 @@
 #include "cli.h"
 #include "daemon.h"
+#include "daemonclient.h"
 #include "identify.h"
+#include "layouteditor.h"
 #include "sleepnotifier.h"
+#include "theme.h"
+#include "translator.h"
 #include "virtualenumerator.h"
 #include <QDir>
 #include <QFile>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
+#include <QLocalServer>
 #include <QLocalSocket>
+#include <QPainter>
 #include <QProcess>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <QtTest>
@@ -182,6 +195,70 @@ class IdentifyTests : public QObject
                          __FILE__, __LINE__);
         }
         return reply["result"].toArray();
+    }
+
+    static QQuickItem *findItem(QQuickItem *item, const QString &name)
+    {
+        if (!item) {
+            return nullptr;
+        }
+        if (item->objectName() == name) {
+            return item;
+        }
+        for (auto *child : item->childItems()) {
+            if (auto *found = findItem(child, name)) {
+                return found;
+            }
+        }
+        return nullptr;
+    }
+
+    struct WindowHarness {
+        std::unique_ptr<Theme> theme;
+        std::unique_ptr<Translator> translator;
+        std::unique_ptr<DaemonClient> client;
+        std::unique_ptr<QQmlApplicationEngine> engine;
+        std::unique_ptr<QSignalSpy> warnings;
+        QQuickWindow *window = nullptr;
+        LayoutEditor *editor = nullptr;
+    };
+
+    void setupWindow(WindowHarness &h, int monitorIntervalMs = 50)
+    {
+        if (!QDir(config).exists("theme")) {
+            QVERIFY(QDir(config).mkdir("theme"));
+            writeFile(config + "/theme/colors.toml",
+                      "mode = \"dark\"\naccent = \"#7aa2f7\"\nbackground = \"#1a1b26\"\n"
+                      "lighter_background = \"#24283b\"\nforeground = \"#a9b1d6\"\n");
+        }
+        h.theme = std::make_unique<Theme>(config, nullptr, "/nonexistent/hyprctl");
+        h.translator = std::make_unique<Translator>(config + "/language", ":/i18n");
+        h.client = std::make_unique<DaemonClient>(root.filePath("omaneon/daemon.sock"));
+        h.client->startMonitoring(monitorIntervalMs);
+        h.engine = std::make_unique<QQmlApplicationEngine>();
+        h.engine->rootContext()->setContextProperty("theme", h.theme.get());
+        h.engine->rootContext()->setContextProperty("translator", h.translator.get());
+        h.engine->rootContext()->setContextProperty("daemonClient", h.client.get());
+        h.warnings = std::make_unique<QSignalSpy>(h.engine.get(), &QQmlEngine::warnings);
+        h.engine->load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!h.engine->rootObjects().isEmpty());
+        h.window = qobject_cast<QQuickWindow *>(h.engine->rootObjects().first());
+        QVERIFY(h.window);
+        h.window->resize(1160, 800);
+        h.window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(h.window));
+        h.editor = h.window->findChild<LayoutEditor *>("layoutEditor");
+        QVERIFY(h.editor);
+    }
+
+    static QImage paintEditor(LayoutEditor *editor)
+    {
+        QImage image(editor->size().toSize(), QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        editor->paint(&painter);
+        painter.end();
+        return image;
     }
 
 private slots:
@@ -1087,6 +1164,862 @@ export function Shutdown() {}
             Q_UNUSED(out2);
             Q_UNUSED(err2);
         }
+    }
+
+    void windowCanvasAndListRightClick()
+    {
+        addVirtual(0);
+        addVirtual(1);
+        addVirtual(2);
+        addVirtual(3);
+        startDaemon();
+        daemon->setIdentifyPolicy(5000, 60);
+        call("color.set", {{"color", "#114488"}});
+        // virtual:0 and virtual:1 overlap at (0.28, 0.25); virtual:2 is split; virtual:3 is separate.
+        call("layout.set", {{"id", "virtual:0"}, {"placement", Layout::json({0.06, 0.12, 0.30, 0.28, 0})}});
+        call("layout.set", {{"id", "virtual:1"}, {"placement", Layout::json({0.20, 0.12, 0.30, 0.28, 0})}});
+        call("layout.set", {{"id", "virtual:2"}, {"placement", Layout::json({0.58, 0.12, 0.36, 0.28, 0})}});
+        call("layout.set", {{"id", "virtual:3"}, {"placement", Layout::json({0.06, 0.56, 0.30, 0.28, 0})}});
+        call("layout.split", {{"id", "virtual:2"}});
+        call("profile.save", {{"name", "Base"}});
+        QCOMPARE(call("status")["unsavedChanges"].toBool(), false);
+
+        WindowHarness h;
+        setupWindow(h, 50);
+        QTRY_VERIFY(h.client->connected() && h.client->devices().size() == 4
+                    && h.client->layout().size() == 4 && !h.client->previewImage().isNull());
+        QTRY_VERIFY(h.editor->width() > 100 && h.editor->height() > 100);
+
+        const auto item = [&](const QString &name) { return findItem(h.window->contentItem(), name); };
+        const auto pt = [&](double x, double y) {
+            return h.editor->mapToScene(QPointF(x * h.editor->width(), y * h.editor->height())).toPoint();
+        };
+        const auto syncFrame = [&] {
+            QSignalSpy rendered(h.window, &QQuickWindow::frameSwapped);
+            h.window->update();
+            QVERIFY(rendered.wait(2000));
+        };
+        const auto clickItem = [&](const QString &name, Qt::MouseButton btn = Qt::LeftButton,
+                                   Qt::KeyboardModifiers mods = {}) {
+            syncFrame();
+            auto *target = item(name);
+            QVERIFY2(target && target->isVisible() && target->isEnabled(), qPrintable(name));
+            QTest::mouseClick(h.window, btn, mods,
+                              target->mapToScene(target->boundingRect().center()).toPoint());
+        };
+        const auto daemonTargets = [&] {
+            return call("status")["identify"].toObject()["targets"].toArray();
+        };
+        const auto daemonActive = [&] {
+            return call("status")["identify"].toObject()["active"].toBool();
+        };
+
+        const auto undoBefore = h.client->m_undo.size();
+        const auto redoBefore = h.client->m_redo.size();
+
+        // Right-click empty canvas does nothing and keeps selection empty.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.85, 0.85));
+        QTest::qWait(40);
+        QCOMPARE(daemonActive(), false);
+        QCOMPARE(h.editor->selectionCount(), 0);
+
+        // Select virtual:3 first, then right-click virtual:0: selection MUST stay on virtual:3.
+        h.editor->setSelected("virtual:3");
+        QCOMPARE(h.editor->selected(), QString("virtual:3"));
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QCOMPARE(h.editor->selected(), QString("virtual:3"));
+        QCOMPARE(h.editor->selectionCount(), 1);
+        QVERIFY(!h.client->layoutDragging());
+        QCOMPARE(h.client->m_undo.size(), undoBefore);
+        QCOMPARE(h.client->m_redo.size(), redoBefore);
+        QCOMPARE(call("status")["unsavedChanges"].toBool(), false);
+
+        // Right-click empty canvas while active does NOT stop or deselect.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.85, 0.85));
+        QTest::qWait(40);
+        QCOMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QCOMPARE(h.editor->selected(), QString("virtual:3"));
+
+        // Right-click virtual:0 again stops it.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QTRY_COMPARE(daemonActive(), false);
+        QCOMPARE(h.editor->selected(), QString("virtual:3"));
+
+        // Rapid double right-click: press 1 starts, press 2 stops, doubleClick does not reset or restart.
+        const auto pos0 = pt(0.12, 0.25);
+        QTest::mousePress(h.window, Qt::RightButton, Qt::NoModifier, pos0);
+        QTest::mouseRelease(h.window, Qt::RightButton, Qt::NoModifier, pos0);
+        QTest::mousePress(h.window, Qt::RightButton, Qt::NoModifier, pos0);
+        QTest::mouseRelease(h.window, Qt::RightButton, Qt::NoModifier, pos0);
+        QTRY_COMPARE(daemonActive(), false);
+        QCOMPARE(h.editor->selected(), QString("virtual:3"));
+        QCOMPARE(h.client->m_undo.size(), undoBefore);
+
+        // Right-clicking something else replaces the blink without changing selection.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.42, 0.25));
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+        QCOMPARE(h.editor->selected(), QString("virtual:3"));
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.42, 0.25));
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Overlapping items and stacking order: default order puts virtual:1 above virtual:0.
+        // Click once at overlap to establish click-cycling state, then verify right-click preserves it.
+        const auto overlapPt = pt(0.28, 0.25);
+        QTest::mouseClick(h.window, Qt::LeftButton, Qt::NoModifier, overlapPt);
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        const auto clickedBefore = h.editor->m_clicked;
+        const auto lastClickBefore = h.editor->m_lastClick;
+        QCOMPARE(clickedBefore, (Layout::Target{"virtual:1", {}}));
+        // Right-click at overlap identifies virtual:1 (topmost / selected) without altering cycle state.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, overlapPt);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+        QCOMPARE(h.editor->m_clicked, clickedBefore);
+        QCOMPARE(h.editor->m_lastClick, lastClickBefore);
+        QCOMPARE(h.editor->m_next, Layout::Target{});
+        // A second left-click at overlap still cycles to virtual:0 underneath!
+        QTest::mouseClick(h.window, Qt::LeftButton, Qt::NoModifier, overlapPt);
+        QCOMPARE(h.editor->selected(), QString("virtual:0"));
+        // Now virtual:0 is selected (painted on top at overlap): right-click at overlap identifies virtual:0.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, overlapPt);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QCOMPARE(h.editor->selected(), QString("virtual:0"));
+        // Reorder virtual:0 above virtual:1 and deselect: right-click at overlap identifies topmost (virtual:0).
+        h.editor->bringToFront();
+        QTRY_COMPARE(h.client->m_layoutPending, 0);
+        h.editor->setSelected({});
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, overlapPt);
+        QTRY_COMPARE(daemonActive(), false); // was already virtual:0, so stops it
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, overlapPt);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, overlapPt);
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Right-click during an active left-button drag must not interrupt the drag or trigger identify.
+        h.editor->setSelected("virtual:3");
+        const double xBeforeDrag = h.client->layout()["virtual:3"].toMap()["x"].toDouble();
+        QTest::mousePress(h.window, Qt::LeftButton, Qt::NoModifier, pt(0.20, 0.70));
+        QTest::mouseMove(h.window, pt(0.30, 0.70));
+        QCOMPARE(h.editor->m_gesture, LayoutEditor::Gesture::Drag);
+        QTest::mousePress(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QTest::mouseRelease(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QCOMPARE(h.editor->m_gesture, LayoutEditor::Gesture::Drag);
+        QCOMPARE(daemonActive(), false);
+        QTest::mouseMove(h.window, pt(0.35, 0.70));
+        QTest::mouseRelease(h.window, Qt::LeftButton, Qt::NoModifier, pt(0.35, 0.70));
+        QTRY_COMPARE(h.client->m_layoutPending, 0);
+        QVERIFY(h.client->layout()["virtual:3"].toMap()["x"].toDouble() > xBeforeDrag + 0.05);
+        QCOMPARE(daemonActive(), false);
+
+        // Right-click during an active middle-button pan must not interrupt the pan or identify.
+        const auto rectBeforePan = h.editor->canvasRect();
+        QTest::mousePress(h.window, Qt::MiddleButton, Qt::NoModifier, pt(0.50, 0.50));
+        QCOMPARE(h.editor->m_gesture, LayoutEditor::Gesture::Pan);
+        QTest::mousePress(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QTest::mouseRelease(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QCOMPARE(h.editor->m_gesture, LayoutEditor::Gesture::Pan);
+        QCOMPARE(daemonActive(), false);
+        QTest::mouseMove(h.window, pt(0.55, 0.55));
+        QTest::mouseRelease(h.window, Qt::MiddleButton, Qt::NoModifier, pt(0.55, 0.55));
+        QVERIFY(h.editor->canvasRect() != rectBeforePan);
+        h.editor->fit();
+
+        // Right-click during an active rectangle selection must not interrupt it or identify.
+        QTest::mousePress(h.window, Qt::LeftButton, Qt::NoModifier, pt(0.88, 0.88));
+        QCOMPARE(h.editor->m_gesture, LayoutEditor::Gesture::Rectangle);
+        QTest::mousePress(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QTest::mouseRelease(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QCOMPARE(h.editor->m_gesture, LayoutEditor::Gesture::Rectangle);
+        QCOMPARE(daemonActive(), false);
+        QTest::mouseRelease(h.window, Qt::LeftButton, Qt::NoModifier, pt(0.88, 0.88));
+
+        // Split device zone right-click on canvas blinks ONLY that zone's LEDs while other zone keeps effect.
+        const auto leftPlacement = h.editor->m_placements.value({"virtual:2", "left"});
+        const auto leftCenter = pt(leftPlacement.x + leftPlacement.width / 2.0,
+                                   leftPlacement.y + leftPlacement.height / 2.0);
+        const auto baselinePackets = writePackets(devices, "virtual:2");
+        QTRY_VERIFY(!writePackets(devices, "virtual:2").isEmpty());
+        const QByteArray effectPacket = writePackets(devices, "virtual:2").last();
+        const QRgb rightRgb0 = qRgb(uchar(effectPacket[7]), uchar(effectPacket[8]), uchar(effectPacket[9]));
+        const QRgb rightRgb1 = qRgb(uchar(effectPacket[10]), uchar(effectPacket[11]), uchar(effectPacket[12]));
+        const QByteArray expectedLeftOn = packetFor({Identify::OnColor, Identify::OnColor, rightRgb0, rightRgb1});
+        const QByteArray expectedLeftOff = packetFor({Identify::OffColor, Identify::OffColor, rightRgb0, rightRgb1});
+
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, leftCenter);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:2"}, {"zone", "left"}}}));
+        QTRY_COMPARE(writePackets(devices, "virtual:2").last(), expectedLeftOn);
+        QTRY_COMPARE(writePackets(devices, "virtual:2").last(), expectedLeftOff);
+        // Stop left zone blink.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, leftCenter);
+        QTRY_COMPARE(daemonActive(), false);
+        QTRY_COMPARE(writePackets(devices, "virtual:2").last(), effectPacket);
+
+        // Groups: create group {virtual:0, virtual:3}.
+        h.editor->select("virtual:0", {});
+        h.editor->selectTarget({"virtual:3", {}}, true, false);
+        QCOMPARE(h.editor->selectionCount(), 2);
+        h.editor->group();
+        QTRY_COMPARE(h.client->m_layoutPending, 0);
+        const QString groupId = h.client->groups().firstKey();
+        QVERIFY(!groupId.isEmpty());
+
+        // Nothing selected: right-click virtual:0 on canvas identifies the WHOLE group {virtual:0, virtual:3}.
+        h.editor->setSelected({});
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, pt(0.12, 0.25));
+        QTRY_COMPARE(daemonTargets().size(), 2);
+        QCOMPARE(h.editor->selectionCount(), 0);
+        // Right-click virtual:3 (other member of same group) stops the whole group blink.
+        const auto v3Placement = h.editor->m_placements.value({"virtual:3", {}});
+        const auto v3Center = pt(v3Placement.x + v3Placement.width / 2.0,
+                                 v3Placement.y + v3Placement.height / 2.0);
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, v3Center);
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Isolated group member (keyboard I): right-click isolated member identifies ONLY it,
+        // preserving isolation; right-click the other member identifies the whole group while preserving isolation.
+        h.editor->selectGroup(groupId);
+        QCOMPARE(h.editor->selectionCount(), 2);
+        h.editor->isolate();
+        QCOMPARE(h.editor->selectionCount(), 1);
+        const QString isolatedDev = h.editor->selected();
+        const QString otherDev = isolatedDev == "virtual:0" ? "virtual:3" : "virtual:0";
+        const auto isolatedPt = isolatedDev == "virtual:0" ? pt(0.12, 0.25) : v3Center;
+        const auto otherPt = otherDev == "virtual:0" ? pt(0.12, 0.25) : v3Center;
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, isolatedPt);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", isolatedDev}}}));
+        QCOMPARE(h.editor->selectionCount(), 1);
+        QCOMPARE(h.editor->selected(), isolatedDev);
+        // Right-clicking the other member replaces with whole group without changing isolated selection!
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, otherPt);
+        QTRY_COMPARE(daemonTargets().size(), 2);
+        QCOMPARE(h.editor->selectionCount(), 1);
+        QCOMPARE(h.editor->selected(), isolatedDev);
+        // Stop via other member.
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, otherPt);
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Devices list right-click: whole split device, unfolded zone, grouped device, hidden device.
+        h.editor->setSelected("virtual:1");
+        h.editor->setListView("devices");
+        clickItem("lightsDevice-virtual:2", Qt::RightButton);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:2"}}}));
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        // Unfold virtual:2 and right-click right zone row.
+        h.editor->setFolded("device:virtual:2", false);
+        QTRY_VERIFY(item("lightsZone-virtual:2-right") && item("lightsZone-virtual:2-right")->isVisible());
+        clickItem("lightsZone-virtual:2-right", Qt::RightButton);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:2"}, {"zone", "right"}}}));
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        // Right-click grouped device row in Devices list identifies whole group.
+        clickItem("lightsDevice-virtual:0", Qt::RightButton);
+        QTRY_COMPARE(daemonTargets().size(), 2);
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        // Hide virtual:1 on canvas, then right-click virtual:1 in Devices list -> still blinks!
+        h.editor->toggleSelectionVisibility();
+        QTRY_COMPARE(h.client->m_layoutPending, 0);
+        QVERIFY(h.editor->selectionAllHidden());
+        clickItem("lightsDevice-virtual:1", Qt::RightButton);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+        QTRY_VERIFY(item("lightsIdentifyingBadge-virtual:1") && item("lightsIdentifyingBadge-virtual:1")->isVisible());
+        clickItem("lightsDevice-virtual:1", Qt::RightButton);
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Groups list right-click: group header -> whole group; unfolded member -> single member!
+        h.editor->setListView("groups");
+        QTRY_VERIFY(item("lightsGroup-" + groupId) && item("lightsGroup-" + groupId)->isVisible());
+        clickItem("lightsGroup-" + groupId, Qt::RightButton);
+        QTRY_COMPARE(daemonTargets().size(), 2);
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        h.editor->setFolded("group:" + groupId, false);
+        QTRY_VERIFY(item("lightsDevice-virtual:0") && item("lightsDevice-virtual:0")->isVisible());
+        clickItem("lightsDevice-virtual:0", Qt::RightButton);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        clickItem("lightsDevice-virtual:0", Qt::RightButton);
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Compact mode: right-click in Devices tab and on canvas does NOT change selection or compactTab!
+        h.window->resize(640, 460);
+        h.window->setProperty("compactTab", "devices");
+        syncFrame();
+        QVERIFY(h.window->property("compact").toBool());
+        h.editor->setListView("devices");
+        QTRY_VERIFY(item("lightsDevice-virtual:1") && item("lightsDevice-virtual:1")->isVisible());
+        clickItem("lightsDevice-virtual:1", Qt::RightButton);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+        QCOMPARE(h.window->property("compactTab").toString(), QString("devices"));
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        // Right-click virtual:2 left zone on compact canvas also keeps compactTab on "devices".
+        const auto compactLeft = pt(leftPlacement.x + leftPlacement.width / 2.0,
+                                    leftPlacement.y + leftPlacement.height / 2.0);
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, compactLeft);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:2"}, {"zone", "left"}}}));
+        QCOMPARE(h.window->property("compactTab").toString(), QString("devices"));
+        QCOMPARE(h.editor->selected(), QString("virtual:1"));
+        QTest::mouseClick(h.window, Qt::RightButton, Qt::NoModifier, compactLeft);
+        QTRY_COMPARE(daemonActive(), false);
+
+        QVERIFY(h.warnings->isEmpty());
+    }
+
+    void windowShortcutInspectorAndGuards()
+    {
+        addVirtual(0);
+        addVirtual(1);
+        addVirtual(2);
+        startDaemon();
+        daemon->setIdentifyPolicy(5000, 60);
+        call("layout.split", {{"id", "virtual:2"}});
+
+        WindowHarness h;
+        setupWindow(h, 50);
+        QTRY_VERIFY(h.client->connected() && h.client->devices().size() == 3
+                    && h.client->layout().size() == 3);
+        QTRY_VERIFY(h.editor->width() > 100 && h.editor->height() > 100);
+
+        const auto item = [&](const QString &name) { return findItem(h.window->contentItem(), name); };
+        const auto syncFrame = [&] {
+            QSignalSpy rendered(h.window, &QQuickWindow::frameSwapped);
+            h.window->update();
+            QVERIFY(rendered.wait(2000));
+        };
+        const auto clickItem = [&](const QString &name) {
+            syncFrame();
+            auto *target = item(name);
+            QVERIFY2(target && target->isVisible() && target->isEnabled(), qPrintable(name));
+            QTest::mouseClick(h.window, Qt::LeftButton, Qt::NoModifier,
+                              target->mapToScene(target->boundingRect().center()).toPoint());
+        };
+        const auto daemonTargets = [&] {
+            return call("status")["identify"].toObject()["targets"].toArray();
+        };
+        const auto daemonActive = [&] {
+            return call("status")["identify"].toObject()["active"].toBool();
+        };
+
+        // Nothing selected: canIdentify is false, identifyButton hidden, L does nothing.
+        QCOMPARE(h.editor->selectionCount(), 0);
+        QVERIFY(!h.editor->canIdentify());
+        auto *identifyBtn = item("identifyButton");
+        QVERIFY(identifyBtn);
+        QVERIFY(!identifyBtn->isVisible());
+        h.editor->forceActiveFocus();
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTest::qWait(40);
+        QCOMPARE(daemonActive(), false);
+
+        // Single device selected: L starts and stops; autorepeat does NOT stop!
+        h.editor->setSelected("virtual:0");
+        QVERIFY(h.editor->canIdentify());
+        QTRY_VERIFY(identifyBtn->isVisible() && identifyBtn->isEnabled());
+        QCOMPARE(identifyBtn->property("checked").toBool(), false);
+        QCOMPARE(identifyBtn->property("text").toString(), QString("Identify"));
+
+        h.editor->forceActiveFocus();
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QTRY_VERIFY(h.editor->selectionIdentifying());
+        QCOMPARE(identifyBtn->property("checked").toBool(), true);
+        QCOMPARE(identifyBtn->property("text").toString(), QString("Stop identifying"));
+
+        // Send an autorepeat Key_L press: Shortcut has autoRepeat: false, so blink MUST stay active.
+        {
+            QKeyEvent repeatPress(QEvent::KeyPress, Qt::Key_L, Qt::NoModifier, QStringLiteral("l"), true);
+            QCoreApplication::sendEvent(h.window, &repeatPress);
+            QKeyEvent repeatRelease(QEvent::KeyRelease, Qt::Key_L, Qt::NoModifier, QStringLiteral("l"), true);
+            QCoreApplication::sendEvent(h.window, &repeatRelease);
+            QTest::qWait(40);
+            QCOMPARE(daemonActive(), true);
+        }
+
+        // Inspector button stops it and reads inactive again.
+        clickItem("identifyButton");
+        QTRY_COMPARE(daemonActive(), false);
+        QTRY_VERIFY(!h.editor->selectionIdentifying());
+        QCOMPARE(identifyBtn->property("checked").toBool(), false);
+        QCOMPARE(identifyBtn->property("text").toString(), QString("Identify"));
+
+        // Inspector button starts it again; L stops it.
+        clickItem("identifyButton");
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        h.editor->forceActiveFocus();
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Hidden item selected: L and Inspector button still identify and stop it.
+        h.editor->toggleSelectionVisibility();
+        QTRY_COMPARE(h.client->m_layoutPending, 0);
+        QVERIFY(h.editor->selectionAllHidden());
+        QVERIFY(h.editor->canIdentify());
+        QVERIFY(identifyBtn->isVisible() && identifyBtn->isEnabled());
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        clickItem("identifyButton");
+        QTRY_COMPARE(daemonActive(), false);
+        h.editor->showAll();
+        QTRY_COMPARE(h.client->m_layoutPending, 0);
+
+        // Multi-selection including whole device + its own zone (deduplication / overlap normalization):
+        // Selecting virtual:2 (whole) and virtual:2:left and virtual:1 must normalize to {virtual:2, virtual:1}.
+        h.editor->setSelection({{"virtual:2", {}}, {"virtual:2", "left"}, {"virtual:1", {}}, {"virtual:1", {}}},
+                               {"virtual:2", {}});
+        QCOMPARE(h.editor->selectionCount(), 4);
+        clickItem("identifyButton");
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{
+            QJsonObject{{"id", "virtual:2"}}, QJsonObject{{"id", "virtual:1"}}}));
+        QVERIFY(h.client->error().isEmpty());
+        QTRY_VERIFY(h.editor->selectionIdentifying());
+        h.editor->forceActiveFocus();
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Guards: typing in zoneName and groupName must type 'l'/'L' and NOT trigger identify.
+        h.editor->select("virtual:2", "left");
+        syncFrame();
+        auto *zoneField = item("zoneName");
+        QVERIFY(zoneField && zoneField->isVisible());
+        zoneField->forceActiveFocus();
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTest::qWait(40);
+        QCOMPARE(daemonActive(), false);
+        QVERIFY(zoneField->property("text").toString().contains('l', Qt::CaseInsensitive));
+        QTest::keyClick(h.window, Qt::Key_Escape);
+
+        h.editor->select("virtual:0", {});
+        h.editor->selectTarget({"virtual:1", {}}, true, false);
+        h.editor->group();
+        QTRY_COMPARE(h.client->m_layoutPending, 0);
+        syncFrame();
+        auto *groupField = item("groupName");
+        QVERIFY(groupField && groupField->isVisible());
+        groupField->forceActiveFocus();
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTest::qWait(40);
+        QCOMPARE(daemonActive(), false);
+        QTest::keyClick(h.window, Qt::Key_Escape);
+
+        // Guard: ShortcutsOverlay open -> L does not identify; also verify L and Right-click appear in overlay.
+        h.editor->forceActiveFocus();
+        h.window->setProperty("helpVisible", true);
+        syncFrame();
+        auto *searchField = item("shortcutSearch");
+        QVERIFY(searchField && searchField->isVisible());
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTest::qWait(40);
+        QCOMPARE(daemonActive(), false);
+        auto *shortcutList = item("shortcutList");
+        QVERIFY(shortcutList);
+        const auto entries = shortcutList->parentItem()->parentItem()->parentItem()->parentItem()->parentItem()
+            ->property("entries").toList();
+        bool foundL = false, foundRightClick = false;
+        for (const auto &entryVal : entries) {
+            const auto entry = entryVal.toMap();
+            if (entry["keys"].toString() == "L" && entry["action"].toString().contains("Identify", Qt::CaseInsensitive)) {
+                foundL = true;
+            }
+            if (entry["keys"].toString() == "Right-click"
+                && entry["action"].toString().contains("Identify", Qt::CaseInsensitive)) {
+                foundRightClick = true;
+            }
+        }
+        QVERIFY(foundL);
+        QVERIFY(foundRightClick);
+        h.window->setProperty("helpVisible", false);
+        syncFrame();
+
+        // Guard: Profile menu open -> L does not identify.
+        clickItem("profileButton");
+        auto *profileMenu = h.window->findChild<QObject *>("profileMenu");
+        QVERIFY(profileMenu);
+        QTRY_VERIFY(profileMenu->property("visible").toBool());
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTest::qWait(40);
+        QCOMPARE(daemonActive(), false);
+        QTest::keyClick(h.window, Qt::Key_Escape);
+        QTRY_VERIFY(!profileMenu->property("visible").toBool());
+
+        // Guard: Devices page -> L does not identify.
+        h.window->setProperty("page", "devices");
+        syncFrame();
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTest::qWait(40);
+        QCOMPARE(daemonActive(), false);
+        h.window->setProperty("page", "lights");
+        syncFrame();
+
+        // Guard: Disconnected daemon -> canIdentify is false, L does nothing.
+        stopDaemon();
+        QTRY_VERIFY(!h.client->connected());
+        QVERIFY(!h.editor->canIdentify());
+        QTest::keyClick(h.window, Qt::Key_L);
+        QTest::qWait(40);
+        QVERIFY(!h.client->identifyActive());
+
+        QVERIFY(h.warnings->isEmpty());
+    }
+
+    void windowHighlightExternalExpiryAndDisconnect()
+    {
+        addVirtual(0);
+        addVirtual(1);
+        addVirtual(2);
+        startDaemon();
+        // Short blink policy with slow 1000 ms main monitor interval to prove prompt expiry (< 600 ms).
+        daemon->setIdentifyPolicy(240, 60);
+        call("color.set", {{"color", "#203040"}});
+        call("layout.set", {{"id", "virtual:0"}, {"placement", Layout::json({0.06, 0.12, 0.30, 0.28, 0})}});
+        call("layout.set", {{"id", "virtual:1"}, {"placement", Layout::json({0.42, 0.12, 0.30, 0.28, 0})}});
+        call("layout.set", {{"id", "virtual:2"}, {"placement", Layout::json({0.06, 0.56, 0.40, 0.28, 0})}});
+        call("layout.split", {{"id", "virtual:2"}});
+        call("layout.setShape", {{"id", "virtual:2"}, {"zone", "left"}, {"shape", QJsonObject{{"type", "ring"}}}});
+
+        WindowHarness h;
+        setupWindow(h, 1000);
+        QTRY_VERIFY(h.client->connected() && h.client->devices().size() == 3
+                    && h.client->layout().size() == 3 && !h.client->previewImage().isNull());
+        QTRY_VERIFY(h.editor->width() > 100 && h.editor->height() > 100);
+
+        // Capture distinct baselines: unselected, hovered, selected.
+        h.editor->setSelected({});
+        const QImage baseUnselected = paintEditor(h.editor);
+        const auto v1Placement = h.editor->m_placements.value({"virtual:1", {}});
+        const QPointF v1Px(
+            (v1Placement.x + v1Placement.width / 2.0) * h.editor->width(),
+            (v1Placement.y + v1Placement.height / 2.0) * h.editor->height());
+        h.editor->updateHover(v1Px);
+        const QImage hoveredV1 = paintEditor(h.editor);
+        h.editor->updateHover({-1, -1});
+        h.editor->setSelected("virtual:1");
+        const QImage selectedV1 = paintEditor(h.editor);
+        h.editor->setSelected({});
+
+        // Start long blink for visual paint comparisons.
+        daemon->setIdentifyPolicy(5000, 60);
+        // External/CLI start on virtual:1 (unselected) highlights canvas distinctly from normal, hover, and selected!
+        call("identify.start", {{"targets", QJsonArray{QJsonObject{{"id", "virtual:1"}}}}});
+        // Force a refresh so we don't wait 1s for the first external poll to arrive.
+        h.client->refresh();
+        QTRY_VERIFY(h.client->identifyActive());
+        const QImage identifyingUnselected = paintEditor(h.editor);
+        QVERIFY(identifyingUnselected != baseUnselected);
+        QVERIFY(identifyingUnselected != hoveredV1);
+        QVERIFY(identifyingUnselected != selectedV1);
+        // Steady 0 Hz highlight: painting again produces identical pixels.
+        QCOMPARE(paintEditor(h.editor), identifyingUnselected);
+
+        // Also distinct when selected + identifying vs selected alone.
+        h.editor->setSelected("virtual:1");
+        const QImage identifyingSelected = paintEditor(h.editor);
+        QVERIFY(identifyingSelected != selectedV1);
+        QVERIFY(identifyingSelected != identifyingUnselected);
+        QVERIFY(h.editor->selectionIdentifying());
+
+        // External/CLI stop clears highlight promptly (driven by fast 100 ms identify poll, not 1000 ms retry!).
+        QElapsedTimer stopTimer;
+        stopTimer.start();
+        call("identify.stop");
+        QTRY_VERIFY_WITH_TIMEOUT(!h.client->identifyActive(), 500);
+        QVERIFY2(stopTimer.elapsed() < 500, qPrintable(QString("Stop took %1 ms").arg(stopTimer.elapsed())));
+        QCOMPARE(paintEditor(h.editor), selectedV1);
+
+        // Whole split-device highlight (all zones of virtual:2 highlighted) vs single ring zone (virtual:2:left).
+        h.editor->setSelected({});
+        const QList<Layout::Target> expectedV2{{"virtual:2", {}}};
+        const QList<Layout::Target> expectedV2Left{{"virtual:2", "left"}};
+        call("identify.start", {{"targets", QJsonArray{QJsonObject{{"id", "virtual:2"}}}}});
+        h.client->refresh();
+        QTRY_COMPARE(h.client->identifyTargets(), expectedV2);
+        const QImage wholeSplitHighlight = paintEditor(h.editor);
+        QVERIFY(wholeSplitHighlight != baseUnselected);
+        // Ring-shaped left zone highlight differs from both base and whole split device highlight.
+        call("identify.start", {{"targets", QJsonArray{QJsonObject{{"id", "virtual:2"}, {"zone", "left"}}}}});
+        h.client->refresh();
+        QTRY_COMPARE(h.client->identifyTargets(), expectedV2Left);
+        const QImage leftZoneHighlight = paintEditor(h.editor);
+        QVERIFY(leftZoneHighlight != baseUnselected);
+        QVERIFY(leftZoneHighlight != wholeSplitHighlight);
+        call("identify.stop");
+        QTRY_VERIFY_WITH_TIMEOUT(!h.client->identifyActive(), 500);
+
+        // Prompt expiry with 1000 ms main monitor interval: highlight clears well within 650 ms of 240 ms blink!
+        daemon->setIdentifyPolicy(240, 60);
+        h.editor->setSelected("virtual:1");
+        h.editor->identifySelection();
+        QTRY_VERIFY(h.client->identifyActive());
+        QElapsedTimer expiryTimer;
+        expiryTimer.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!h.client->identifyActive(), 700);
+        QVERIFY2(expiryTimer.elapsed() < 700, qPrintable(QString("Expiry took %1 ms").arg(expiryTimer.elapsed())));
+        QCOMPARE(paintEditor(h.editor), selectedV1);
+
+        // Disconnect while blinking clears highlight immediately.
+        daemon->setIdentifyPolicy(5000, 60);
+        h.editor->identifySelection();
+        QTRY_VERIFY(h.client->identifyActive());
+        QVERIFY(paintEditor(h.editor) != selectedV1);
+        stopDaemon();
+        QTRY_VERIFY(!h.client->connected());
+        QVERIFY(!h.client->identifyActive());
+        QVERIFY(!h.editor->selectionIdentifying());
+        QVERIFY(h.warnings->isEmpty());
+    }
+
+    void windowUnpluggedUnavailableAndPrunedMembers()
+    {
+        const QString mixPlugins = root.filePath("mix-window-plugins");
+        QVERIFY(QDir().mkpath(mixPlugins));
+        writeFile(mixPlugins + "/mix.js", R"JS(
+// Source: test plugin for Omaneon window identify tests.
+let isAbsent = false;
+export function Name() { return "Window Mix"; }
+export function Publisher() { return "Omaneon"; }
+export function Type() { return "virtual"; }
+export function Size() { return [2, 1]; }
+export function LedNames() { return ["L1", "L2"]; }
+export function LedPositions() { return [[0, 0], [1, 0]]; }
+export function Initialize() {
+    const reply = device.read(1, 0);
+    if (reply && reply.length > 0 && reply[0] === 1) {
+        isAbsent = true;
+        device.setAbsent(true);
+    } else if (reply && reply.length > 0 && reply[0] === 2) {
+        throw new Error("Init failed");
+    }
+}
+export function Render() {
+    if (isAbsent) {
+        device.setAbsent(true);
+        return;
+    }
+    const rgb = device.colors();
+    device.write([0xa5].concat(rgb), 1 + rgb.length);
+}
+export function Shutdown() {}
+)JS");
+
+        addVirtual(0, "ok0");
+        addVirtual(1, "ok1");
+        addVirtual(2, "absent");
+        addVirtual(3, "fail");
+        addVirtual(4, "starting");
+        QVERIFY(devices.queueReadReply("virtual:2", QByteArray(1, char(1))));
+        QVERIFY(devices.queueReadReply("virtual:3", QByteArray(1, char(2))));
+
+        // Pre-seed remembered unplugged devices virtual:7, virtual:8, virtual:9 and disjoint groups.
+        const QString groupWithUnplugged = QString(32, 'a');
+        const QString groupOnlyUnplugged = QString(32, 'b');
+        const QString groupWithAbsent = QString(32, 'c');
+        const QString groupTwoRunning = QString(32, 'd');
+        writeFile(config + "/layout.json", QJsonDocument(QJsonObject{
+            {"version", 1},
+            {"placements", QJsonObject{
+                {"virtual:0", Layout::json({0.05, 0.10, 0.20, 0.20, 0})},
+                {"virtual:1", Layout::json({0.30, 0.10, 0.20, 0.20, 0})},
+                {"virtual:2", Layout::json({0.55, 0.10, 0.20, 0.20, 0})},
+                {"virtual:3", Layout::json({0.05, 0.45, 0.20, 0.20, 0})},
+                {"virtual:4", Layout::json({0.30, 0.45, 0.20, 0.20, 0})},
+                {"virtual:7", Layout::json({0.55, 0.45, 0.20, 0.20, 0})},
+                {"virtual:8", Layout::json({0.78, 0.45, 0.20, 0.20, 0})},
+                {"virtual:9", Layout::json({0.78, 0.10, 0.20, 0.20, 0})}
+            }},
+            {"names", QJsonObject{
+                {"virtual:7", "Old Strip A"},
+                {"virtual:8", "Old Strip B"},
+                {"virtual:9", "Old Strip C"}
+            }},
+            {"groups", Layout::groupsToJson({
+                {groupWithUnplugged, {"With Unplugged", {{"virtual:0", {}}, {"virtual:9", {}}}}},
+                {groupOnlyUnplugged, {"Only Unplugged", {{"virtual:7", {}}, {"virtual:8", {}}}}},
+                {groupWithAbsent, {"With Absent", {{"virtual:1", {}}, {"virtual:2", {}}}}},
+            })}
+        }).toJson());
+
+        BlockingVirtualEnumerator blocking(&devices);
+        startDaemon({mixPlugins}, false, &blocking);
+        QTRY_VERIFY([&] {
+            const auto states = call("status")["deviceStates"].toObject();
+            return states["running"].toInt() == 2 && states["absent"].toInt() == 1
+                && states["failed"].toInt() == 1 && states["starting"].toInt() == 1;
+        }());
+
+        WindowHarness h;
+        setupWindow(h, 50);
+        QTRY_VERIFY(h.client->connected() && h.client->devices().size() == 5
+                    && h.client->groups().size() == 3);
+        const auto daemonTargets = [&] {
+            return call("status")["identify"].toObject()["targets"].toArray();
+        };
+        const auto daemonActive = [&] {
+            return call("status")["identify"].toObject()["active"].toBool();
+        };
+
+        // Group with remembered unplugged member + running member: unplugged member is left out,
+        // virtual:0 blinks with no error, and a second trigger stops it!
+        h.editor->selectGroup(groupWithUnplugged);
+        h.editor->identifySelection();
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QTRY_VERIFY(h.editor->selectionIdentifying());
+        QVERIFY(h.client->error().isEmpty());
+        h.editor->identifySelection();
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Group with ONLY unplugged members: fails with daemon's clear error shown in client error banner.
+        h.editor->selectGroup(groupOnlyUnplugged);
+        h.editor->identifySelection();
+        QTRY_VERIFY(h.client->error().contains("Unknown device"));
+        QCOMPARE(daemonActive(), false);
+
+        // Group with running + absent: daemon skips absent, virtual:1 blinks, selectionIdentifying is true,
+        // and triggering again stops it!
+        h.editor->selectGroup(groupWithAbsent);
+        h.editor->identifySelection();
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+        QTRY_VERIFY(h.editor->selectionIdentifying());
+        QVERIFY(h.client->error().isEmpty());
+
+        // Right-clicking an isolated absent member, or a failed/starting single device while virtual:1
+        // is blinking: shows daemon's clear error in the error banner and leaves virtual:1 blinking!
+        auto *errorLabel = findItem(h.window->contentItem(), "daemonError");
+        QVERIFY(errorLabel);
+        h.editor->identifyMember("virtual:2", {});
+        QTRY_COMPARE(h.client->error(), QString("Device is off."));
+        QCOMPARE(errorLabel->property("text").toString(), QString("Device is off."));
+        QCOMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+        h.editor->identify("virtual:3", {});
+        QTRY_COMPARE(h.client->error(), QString("Device has failed."));
+        QCOMPARE(errorLabel->property("text").toString(), QString("Device has failed."));
+        QCOMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+        h.editor->identify("virtual:4", {});
+        QTRY_COMPARE(h.client->error(), QString("Device is still starting."));
+        QCOMPARE(errorLabel->property("text").toString(), QString("Device is still starting."));
+        QCOMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:1"}}}));
+
+        // Right-clicking the absent member's row in Devices view resolves to the whole group (which is
+        // blinking on virtual:1) and stops it!
+        h.editor->identify("virtual:2", {});
+        QTRY_COMPARE(daemonActive(), false);
+
+        // Pruning tolerance: start blinking {virtual:0, virtual:1}, unplug virtual:1 so daemon prunes it,
+        // and verify triggering {virtual:0, virtual:1} again STOPS the blink instead of restarting!
+        call("layout.restore", {{"devices", QJsonObject{}},
+            {"groups", Layout::groupsToJson({
+                {groupTwoRunning, {"Pair", {{"virtual:0", {}}, {"virtual:1", {}}}}}})}});
+        QTRY_VERIFY(h.client->groups().contains(groupTwoRunning));
+        h.editor->selectGroup(groupTwoRunning);
+        h.editor->identifySelection();
+        QTRY_COMPARE(daemonTargets().size(), 2);
+        devices.removeEndpoint("virtual:1");
+        const QList<Layout::Target> expectedV0{{"virtual:0", {}}};
+        QTRY_COMPARE(daemonTargets(), (QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QTRY_COMPARE(h.client->identifyTargets(), expectedV0);
+        QVERIFY(h.editor->selectionIdentifying());
+        h.editor->identifySelection();
+        QTRY_COMPARE(daemonActive(), false);
+
+        blocking.releaseStarting();
+        QVERIFY(h.warnings->isEmpty());
+    }
+
+    void clientPollingLagAndStaleReplies()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString sockPath = dir.filePath("fake.sock");
+        QLocalServer server;
+        QVERIFY(server.listen(sockPath));
+
+        DaemonClient client(sockPath);
+        client.connectToDaemon();
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *peer = server.nextPendingConnection();
+        QVERIFY(peer);
+        QTRY_VERIFY(client.connected());
+
+        LayoutEditor editor;
+        editor.setClient(&client);
+
+        auto readRequest = [&]() -> QJsonObject {
+            QElapsedTimer t;
+            t.start();
+            while (!peer->canReadLine() && t.elapsed() < 2000) {
+                QTest::qWait(1);
+            }
+            return QJsonDocument::fromJson(peer->readLine()).object();
+        };
+        auto sendReply = [&](const QString &id, const QJsonObject &result) {
+            peer->write(QJsonDocument(QJsonObject{{"id", id}, {"result", result}})
+                        .toJson(QJsonDocument::Compact) + '\n');
+            peer->flush();
+        };
+        auto statusResult = [](bool active, const QJsonArray &targets, const QString &profileName = {}) {
+            QJsonObject st{
+                {"version", "0.1.0"}, {"protocol", 1}, {"pid", 1}, {"uptimeSeconds", 5},
+                {"identify", QJsonObject{{"active", active}, {"targets", targets}}}
+            };
+            if (!profileName.isEmpty()) {
+                st.insert("activeProfile", QJsonObject{{"id", QString(32, 'a')}, {"name", profileName}});
+                st.insert("unsavedChanges", false);
+            }
+            return st;
+        };
+
+        // 1. In-flight status poll sent BEFORE identify.start must not undo the highlight when it arrives later.
+        client.request("status", {}, [](const QJsonObject &, const QString &) {});
+        const auto oldStatusReq = readRequest();
+        QCOMPARE(oldStatusReq["method"].toString(), QString("status"));
+
+        editor.identify("virtual:0", {});
+        const auto startReq = readRequest();
+        QCOMPARE(startReq["method"].toString(), QString("identify.start"));
+        QVERIFY(client.identifyActive());
+        QCOMPARE(client.identifyTargets(), (QList<Layout::Target>{{"virtual:0", {}}}));
+
+        // Deliver the older status (active=false) BEFORE startReq replies: highlight must stay!
+        // Other status fields (like activeProfile) still update cleanly.
+        sendReply(oldStatusReq["id"].toString(), statusResult(false, {}, "Work"));
+        QTRY_COMPARE(client.status()["activeProfile"].toMap()["name"].toString(), QString("Work"));
+        QVERIFY(client.identifyActive());
+        QCOMPARE(client.status()["identify"].toMap()["active"].toBool(), true);
+
+        // 2. Quick second right-click BEFORE startReq replies must send identify.stop (not a second start),
+        //    and the late startReq reply must NOT revive the highlight!
+        editor.identify("virtual:0", {});
+        const auto stopReq = readRequest();
+        QCOMPARE(stopReq["method"].toString(), QString("identify.stop"));
+        QVERIFY(!client.identifyActive());
+
+        // Now deliver the late startReq reply (active=true): must be ignored!
+        sendReply(startReq["id"].toString(),
+                  {{"active", true}, {"targets", QJsonArray{QJsonObject{{"id", "virtual:0"}}}}});
+        QTest::qWait(20);
+        QVERIFY(!client.identifyActive());
+        sendReply(stopReq["id"].toString(), {{"active", false}, {"targets", QJsonArray{}}});
+        QTest::qWait(20);
+        QVERIFY(!client.identifyActive());
+
+        // 3. An older status reply (active=true) arriving AFTER identify.stop must NOT revive the highlight.
+        editor.identify("virtual:0", {});
+        const auto start2 = readRequest();
+        sendReply(start2["id"].toString(),
+                  {{"active", true}, {"targets", QJsonArray{QJsonObject{{"id", "virtual:0"}}}}});
+        QTRY_VERIFY(client.identifyActive());
+
+        client.request("status", {}, [](const QJsonObject &, const QString &) {});
+        const auto staleActiveStatus = readRequest();
+        editor.identify("virtual:0", {});
+        const auto stop2 = readRequest();
+        QCOMPARE(stop2["method"].toString(), QString("identify.stop"));
+        QVERIFY(!client.identifyActive());
+
+        sendReply(staleActiveStatus["id"].toString(),
+                  statusResult(true, QJsonArray{QJsonObject{{"id", "virtual:0"}}}));
+        QTest::qWait(20);
+        QVERIFY(!client.identifyActive());
+        sendReply(stop2["id"].toString(), {{"active", false}, {"targets", QJsonArray{}}});
+        QTest::qWait(20);
+        QVERIFY(!client.identifyActive());
     }
 };
 

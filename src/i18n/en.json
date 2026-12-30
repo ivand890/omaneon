@@ -729,5 +729,12 @@
   "Expected device id or --stop.": "Expected device id or --stop.",
   "Stopped identifying.": "Stopped identifying.",
   "Identifying: %1": "Identifying: %1",
-  "Skipped: %1": "Skipped: %1"
+  "Skipped: %1": "Skipped: %1",
+  "Identify": "Identify",
+  "Identify selection": "Identify selection",
+  "Stop identifying": "Stop identifying",
+  "Identifying": "Identifying",
+  "Right-click": "Right-click",
+  "Identify selection on hardware": "Identify selection on hardware",
+  "Identify item or group on hardware": "Identify item or group on hardware"
 }

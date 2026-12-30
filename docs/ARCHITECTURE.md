@@ -155,6 +155,26 @@ is pruned immediately and does not resume blinking if it returns within the
 remaining duration; when no targets remain, the blink ends. Suspending cancels
 any active blink without resuming it after wake.
 
+In the window, right-clicking an item on the canvas or in the Devices/Groups
+list sends `identify.start` for what a plain left click there would select
+(whole group unless the clicked member is isolated on the canvas or clicked as
+a member row in Groups view) without changing selection, focus, click-cycling
+state or any active drag/pan/rectangle gesture. Right-clicking the same blinking
+item stops it with `identify.stop`, and right-clicking anything else replaces
+the blink. The `L` shortcut (guarded like `V`, without autorepeat) and the
+inspector's **Identify** button do the same for the current selection, including
+hidden items. Before sending, `LayoutEditor` deduplicates targets, drops zones
+covered by a whole-device target, and omits remembered unplugged devices or
+unreported zones when at least one known target remains (falling back to the
+normalized list otherwise so the daemon reports its error). `DaemonClient`
+tracks `status.identify` with a dedicated request floor so older status replies
+cannot clear or revive the highlight, polls `status` every 100 ms while a blink
+is active so expiry or CLI changes appear promptly, and clears the highlight on
+disconnect. `LayoutEditor::paint` draws a steady translucent wash and high-contrast
+outer halo over blinking targets (0 Hz, distinct from selection and hover), and
+list rows show an `Identifying` badge. Identify requests never modify layout
+history, drag state or profile unsaved status.
+
 ## Layout
 
 Layout is a value class with validated JSON serialization and independent layout.json persistence. Each device

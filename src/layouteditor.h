@@ -32,6 +32,8 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(bool selectionAllHidden READ selectionAllHidden NOTIFY changed)
     Q_PROPERTY(bool selectionAnyHidden READ selectionAnyHidden NOTIFY changed)
     Q_PROPERTY(bool canArrange READ canArrange NOTIFY changed)
+    Q_PROPERTY(bool canIdentify READ canIdentify NOTIFY changed)
+    Q_PROPERTY(bool selectionIdentifying READ selectionIdentifying NOTIFY changed)
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(bool canShape READ canShape NOTIFY changed)
@@ -93,6 +95,12 @@ public:
     Q_INVOKABLE void showAll();
     bool canArrange() const;
     Q_INVOKABLE void arrange();
+    bool canIdentify() const;
+    bool selectionIdentifying() const;
+    Q_INVOKABLE void identifySelection();
+    Q_INVOKABLE void identify(const QString &id, const QString &zone);
+    Q_INVOKABLE void identifyMember(const QString &id, const QString &zone);
+    Q_INVOKABLE void identifyGroup(const QString &groupId);
     Q_INVOKABLE void renameGroup(const QString &name);
     Q_INVOKABLE void isolate();
     Q_INVOKABLE void extend(bool skip);
@@ -145,6 +153,7 @@ protected:
 private:
     friend class ShapeTests;
     friend class GroupTests;
+    friend class IdentifyTests;
     using Target = Layout::Target;
     class RowModel;
     static QString deviceFoldKey(const QString &id);
@@ -195,6 +204,12 @@ private:
     void reorder(Layout::OrderAction action);
     Layout::Items arrangeChanges() const;
     mutable std::optional<Layout::Items> m_arrangeChanges;
+    static QList<Target> normalizeIdentifyTargets(const QList<Target> &raw);
+    QList<Target> knownIdentifyTargets(const QList<Target> &targets, bool runningOnly = false) const;
+    bool isTargetIdentifying(const Target &target) const;
+    bool isIdentifyingTargets(const QList<Target> &raw) const;
+    void identifyTargets(const QList<Target> &raw);
+    void identifyAt(QPointF point);
     void clientChanged();
     QPointer<Translator> m_translator;
     DaemonClient *m_client = nullptr;
@@ -203,6 +218,8 @@ private:
     Layout::Groups m_groups;
     Layout::Order m_order;
     Layout::Hidden m_hidden;
+    QList<Target> m_identifyTargets;
+    bool m_connected = false;
     QMap<Target, QString> m_membership;
     QVariantList m_deviceBaseRows;
     QVariantList m_groupBaseRows;

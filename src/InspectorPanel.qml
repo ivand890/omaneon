@@ -278,6 +278,44 @@ Rectangle {
                     }
                 }
 
+                PlacementButton {
+                    id: identifyButton
+                    objectName: "identifyButton"
+                    readonly property bool active: !!root.editor?.selectionIdentifying
+                    Layout.fillWidth: true
+                    visible: root.hasSelection
+                    enabled: !!root.editor?.canIdentify
+                    checkable: true
+                    checked: active
+                    text: active ? qsTr("Stop identifying") : qsTr("Identify")
+                    Accessible.name: active ? qsTr("Stop identifying") : qsTr("Identify selection")
+                    background: Rectangle {
+                        radius: Math.max(4, theme.radius)
+                        color: parent.checked ? theme.accent
+                            : (parent.enabled && (parent.visualFocus || parent.hovered)
+                               ? theme.selection : "transparent")
+                        border.width: parent.visualFocus ? 2 : 1
+                        border.color: parent.visualFocus
+                            ? (parent.checked ? theme.foreground : theme.accent)
+                            : (parent.checked ? theme.accent : theme.border)
+                    }
+                    contentItem: Label {
+                        text: parent.text
+                        color: parent.checked ? theme.accentForeground
+                            : (parent.enabled ? theme.foreground : theme.secondaryText)
+                        font.bold: parent.checked
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    onClicked: {
+                        identifyButton.checked = Qt.binding(() => identifyButton.active)
+                        root.editor.identifySelection()
+                        root.editor.forceActiveFocus()
+                    }
+                }
+
                 GridLayout {
                     visible: root.multiple
                     Layout.fillWidth: true

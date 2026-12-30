@@ -135,11 +135,16 @@ Quote names with spaces and use `--` before names beginning with `--`.
 
 To locate a physical device or channel, run `omaneon identify <device>` or
 `omaneon identify <device> <zone>` (zones work even when the controller is not
-split). The target alternates between half-intensity white and off once per
-second for 5 seconds while other lights keep showing the active effect, even
-when global or device brightness is 0. Run `omaneon identify --stop` to end it
-early. Identifying never modifies layout, output correction, saved state or
-profiles.
+split). In the window, right-click any device, zone or group on the canvas or
+in the Devices/Groups list to blink it without changing the selection (right-click
+again to stop, or right-click something else to switch), or press `L` / click
+**Identify** in the inspector to blink the current selection (including hidden
+items). Blinking items are steadily highlighted on the canvas and marked in the
+list, including blinks started from the CLI. The target alternates between
+half-intensity white and off once per second for 5 seconds while other lights
+keep showing the active effect, even when global or device brightness is 0. Run
+`omaneon identify --stop` to end it early. Identifying never modifies layout,
+output correction, saved state or profiles.
 
 In the window, the **Lights** view centers the canvas between the Effects/Devices
 sidebar and a contextual inspector (effect parameters and global brightness when
@@ -249,6 +254,8 @@ the active profile. Applying any profile discards those changes.
 | View | F | Fit all |
 | View | V | Hide or show selection on canvas |
 | View | Shift+V | Show all on canvas |
+| View | L | Identify selection on hardware |
+| View | Right-click | Identify item or group on hardware |
 | Arrange | Arrows | Move selection |
 | Arrange | Shift+Arrows | Move selection 5× faster |
 | Arrange | Alt+Arrows | Move selection finely |
