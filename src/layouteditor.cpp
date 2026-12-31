@@ -267,12 +267,22 @@ bool LayoutEditor::isSingleRing() const
     return selectionCount() == 1 && isRing(m_selected);
 }
 
-bool LayoutEditor::canShape() const
+bool LayoutEditor::canShapeTarget(const Target &target) const
 {
-    if (selectionCount() != 1 || !m_placements.contains(m_selected)) {
+    if (!m_placements.contains(target) && !m_inactive.contains(target)) {
         return false;
     }
-    return !selectedZone().isEmpty() || (!split() && !m_shapeZoned.contains(selected()));
+    if (!target.zone.isEmpty()) {
+        return true;
+    }
+    const bool isSplit = m_entries.value(target.device).toMap()
+        .value("zoneLayout").toMap().value("split").toBool();
+    return !isSplit && !m_shapeZoned.contains(target.device);
+}
+
+bool LayoutEditor::canShape() const
+{
+    return selectionCount() == 1 && m_placements.contains(m_selected) && canShapeTarget(m_selected);
 }
 
 bool LayoutEditor::unsplitZoned() const
@@ -897,6 +907,107 @@ void LayoutEditor::arrange()
     if (!changes.isEmpty()) {
         m_client->setItems(changes, true);
     }
+}
+
+bool LayoutEditor::canCopySize() const
+{
+    return m_gesture != Gesture::Drag && selectionCount() == 1 && m_placements.contains(m_selected);
+}
+
+LayoutEditor::PastePlan LayoutEditor::buildPastePlan(bool withShape) const
+{
+    if (m_gesture == Gesture::Drag || !m_copied || !m_placements.contains(m_selected)) {
+        return {};
+    }
+    const auto items = selectedItems();
+    if (items.isEmpty() || items.size() > Layout::MaxMembers) {
+        return {};
+    }
+    PastePlan plan;
+    plan.valid = true;
+    for (auto it = items.cbegin(); it != items.cend(); ++it) {
+        const auto &target = it.key();
+        const auto &current = it.value();
+        const bool zone = !target.zone.isEmpty();
+        const QPointF center = Layout::map(current, {0.5, 0.5});
+        const double low = zone ? -3.0 : 0.0;
+        const double high = zone ? 4.0 : 1.0;
+        const auto placeCenter = [low, high](double c, double half) {
+            double pos = qBound(low - half, c - half, high - half);
+            // Reconstructing an edge center can round one ulp past the wire limits.
+            if (pos + half < low) {
+                pos = std::nextafter(pos, high);
+            } else if (pos + half > high) {
+                pos = std::nextafter(pos, low);
+            }
+            return pos;
+        };
+        const Placement candidate{
+            placeCenter(center.x(), m_copied->width / 2.0),
+            placeCenter(center.y(), m_copied->height / 2.0),
+            m_copied->width,
+            m_copied->height,
+            m_copied->rotation
+        };
+        Placement validated;
+        if (!Layout::placementFromJson(Layout::json(candidate), &validated, nullptr, zone)) {
+            return {};
+        }
+        if (current.width != validated.width || current.height != validated.height
+            || current.rotation != validated.rotation) {
+            plan.placements.insert(target, validated);
+        }
+        if (canShapeTarget(target)) {
+            plan.hasShapeTarget = true;
+            if (withShape && m_copied->shape) {
+                plan.shapes.insert(target, *m_copied->shape);
+            }
+        }
+    }
+    return plan;
+}
+
+bool LayoutEditor::canPasteSize() const
+{
+    return buildPastePlan(false).valid;
+}
+
+bool LayoutEditor::canPasteShape() const
+{
+    if (!m_copied || !m_copied->shape) {
+        return false;
+    }
+    const auto plan = buildPastePlan(true);
+    return plan.valid && plan.hasShapeTarget;
+}
+
+void LayoutEditor::copySize()
+{
+    if (m_gesture != Gesture::Idle || !canCopySize()) {
+        return;
+    }
+    const Placement p = current();
+    CopiedStyle style{p.width, p.height, p.rotation, {}};
+    if (canShapeTarget(m_selected)) {
+        style.shape = shapeFor(m_selected);
+    }
+    m_copied = style;
+    emit changed();
+}
+
+void LayoutEditor::pasteSize(bool withShape)
+{
+    if (!m_client || m_gesture != Gesture::Idle) {
+        return;
+    }
+    if (withShape && !canPasteShape()) {
+        return;
+    }
+    const auto plan = buildPastePlan(withShape);
+    if (!plan.valid || (plan.placements.isEmpty() && plan.shapes.isEmpty())) {
+        return;
+    }
+    m_client->setItemsAndShapes(plan.placements, plan.shapes);
 }
 
 QString LayoutEditor::customZoneName() const
@@ -2294,6 +2405,7 @@ void LayoutEditor::mouseMoveEvent(QMouseEvent *event)
         m_origin = selectionBox();
         m_client->beginLayoutDrag();
         m_gesture = Gesture::Drag;
+        emit changed();
     } else if (!m_client->layoutDragging()) {
         m_gesture = Gesture::Idle;
         m_clicked = {};

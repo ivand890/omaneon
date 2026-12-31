@@ -243,13 +243,14 @@ during a drag, while edits are queued/in flight, or after a newer local edit.
 The next successful poll reflects changes from other clients. Transform history
 keeps the before and after placements of changed targets. Split, rejoin and
 device reset history includes hidden zone placements on rejoined controllers.
-Automatic placements stay automatic across reset, undo and redo. A shape
-edit records only its target's shape and any placement adjustment made for
-`ring`. On undo or redo, `DaemonClient` sends that adjustment with the shape
-patch in one `layout.restore` request. The client
-updates the history stacks only after the daemon accepts a shape change,
-including undo and redo. Later edits keep their original order while replies
-are pending. Geometry undo steps preserve current shapes.
+Automatic placements stay automatic across reset, undo and redo. `LayoutState`
+holds a map of target shapes alongside target placements, so both single-target
+shape edits (including `ring` rounding) and multi-target pastes send all shape
+and placement patches (merging zones of the same controller into one
+`zoneShapes` object) in a single `layout.restore` request with one undo step.
+The client updates the history stacks only after the daemon accepts the request,
+including undo and redo, and rolls back the optimistic preview while repairing
+any later pending edits on rejection. Geometry undo steps preserve current shapes.
 
 Groups are named sets of whole devices and split zones. Each target keeps its
 own placement, including automatic placement, and belongs to at most one group.
@@ -435,6 +436,24 @@ stacking order, groups, names, split state, shapes, selection and the view.
 The button is disabled when there are no changes to make. The editor reuses
 the computed changes for the action until the selection changes or it rebuilds
 visible placements after a layout, group, shape or visibility update.
+
+`LayoutEditor` keeps a window-local copied style (`width`, `height`, `rotation`
+and optional `Shape`, omitted when copied from a target that cannot have a
+shape) independent of the system clipboard. `copySize()` snapshots the single
+selected item's effective geometry (including automatic placements);
+`pasteSize(withShape)` computes exact center-preserving placements for every
+selected target (including members of selected groups without altering group
+rotations, nudging edge centers by at most one ulp so reconstructed centers stay
+within wire limits), validates every target against `Layout::placementFromJson`
+so out-of-range sizes (such as a sub-`0.02` zone copied onto a whole device)
+disable pasting rather than partially applying or clamping, and sends all
+changed placements and shapeable targets' shapes through
+`DaemonClient::setItemsAndShapes` in one acknowledged `layout.restore` without
+ring rounding or no-op undo steps. Window shortcuts bind `Meta+C`/`Ctrl+C`,
+`Meta+V`/`Ctrl+V` and `Meta+Shift+V`/`Ctrl+Shift+V` with `autoRepeat: false`,
+disabled while `win.typing` is true, during a canvas drag, when disconnected,
+with overlays open, or outside the Lights page; the inspector exposes matching
+**Copy size**, **Paste size** and **Paste size and shape** buttons.
 The list shows membership and highlights all selected rows. The inspector
 offers a name field for a group, stacking order actions
 (Bring to front, Bring forward, Send backward and Send to back, also bound to

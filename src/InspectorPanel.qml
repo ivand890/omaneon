@@ -204,6 +204,23 @@ Rectangle {
                     }
                 }
 
+                component ActionToolTip: ToolTip {
+                    id: tip
+                    visible: parent.hovered && tip.text.length > 0
+                    delay: 500
+                    exit: Transition {}
+                    contentItem: Text {
+                        text: tip.text
+                        textFormat: Text.PlainText
+                        color: theme.foreground
+                    }
+                    background: Rectangle {
+                        color: theme.surface
+                        radius: 4
+                        border.color: theme.border
+                    }
+                }
+
                 component PlacementButton: Button {
                     Accessible.name: text
                     flat: true
@@ -469,6 +486,65 @@ Rectangle {
                                     Accessible.name: modelData.label
                                 }
                             }
+                        }
+                    }
+                }
+
+                GridLayout {
+                    objectName: "copyPasteSizeGrid"
+                    visible: (!root.multiple && root.showPlacement)
+                        || (!!root.editor?.hasCopiedSize && (root.multiple || root.showPlacement))
+                    Layout.fillWidth: true
+                    columns: root.compact ? 3 : 2
+                    columnSpacing: 8
+                    rowSpacing: 8
+
+                    PlacementButton {
+                        objectName: "copySizeButton"
+                        Layout.fillWidth: !root.compact
+                        Layout.preferredWidth: root.compact ? -1 : 1
+                        Layout.columnSpan: !root.compact && !root.editor?.hasCopiedSize ? 2 : 1
+                        visible: !root.multiple && root.showPlacement
+                        enabled: !!root.editor?.canCopySize
+                        text: qsTr("Copy size")
+                        onClicked: {
+                            root.editor.copySize()
+                            root.editor.forceActiveFocus()
+                        }
+                        ActionToolTip {
+                            text: qsTr("Copy size, rotation and shape (Super+C / Ctrl+C)")
+                        }
+                    }
+                    PlacementButton {
+                        objectName: "pasteSizeButton"
+                        Layout.fillWidth: !root.compact
+                        Layout.preferredWidth: root.compact ? -1 : 1
+                        Layout.columnSpan: !root.compact && root.multiple ? 2 : 1
+                        visible: !!root.editor?.hasCopiedSize && (root.multiple || root.showPlacement)
+                        enabled: !!root.editor?.canPasteSize
+                        text: qsTr("Paste size")
+                        onClicked: {
+                            root.editor.pasteSize(false)
+                            root.editor.forceActiveFocus()
+                        }
+                        ActionToolTip {
+                            text: qsTr("Paste size and rotation (Super+V / Ctrl+V)")
+                        }
+                    }
+                    PlacementButton {
+                        objectName: "pasteSizeAndShapeButton"
+                        Layout.fillWidth: !root.compact
+                        Layout.preferredWidth: root.compact ? -1 : 1
+                        Layout.columnSpan: !root.compact ? 2 : 1
+                        visible: !!root.editor?.hasCopiedSize && (root.multiple || root.showPlacement)
+                        enabled: !!root.editor?.canPasteShape
+                        text: qsTr("Paste size and shape")
+                        onClicked: {
+                            root.editor.pasteSize(true)
+                            root.editor.forceActiveFocus()
+                        }
+                        ActionToolTip {
+                            text: qsTr("Paste size, rotation and shape (Super+Shift+V / Ctrl+Shift+V)")
                         }
                     }
                 }

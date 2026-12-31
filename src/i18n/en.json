@@ -714,5 +714,17 @@
   "Show": "Show",
   "Shift+V": "Shift+V",
   "Hide or show selection on canvas": "Hide or show selection on canvas",
-  "Show all on canvas": "Show all on canvas"
+  "Show all on canvas": "Show all on canvas",
+  "Copy size": "Copy size",
+  "Paste size": "Paste size",
+  "Paste size and shape": "Paste size and shape",
+  "Copy size, rotation and shape": "Copy size, rotation and shape",
+  "Paste size and rotation": "Paste size and rotation",
+  "Paste size, rotation and shape": "Paste size, rotation and shape",
+  "Copy size, rotation and shape (Super+C / Ctrl+C)": "Copy size, rotation and shape (Super+C / Ctrl+C)",
+  "Paste size and rotation (Super+V / Ctrl+V)": "Paste size and rotation (Super+V / Ctrl+V)",
+  "Paste size, rotation and shape (Super+Shift+V / Ctrl+Shift+V)": "Paste size, rotation and shape (Super+Shift+V / Ctrl+Shift+V)",
+  "Super+C / Ctrl+C": "Super+C / Ctrl+C",
+  "Super+V / Ctrl+V": "Super+V / Ctrl+V",
+  "Super+Shift+V / Ctrl+Shift+V": "Super+Shift+V / Ctrl+Shift+V"
 }
