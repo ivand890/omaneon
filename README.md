@@ -15,7 +15,7 @@ the window and is restored after suspend.
 | MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`) | Onboard LEDs and JRAINBOW, verified 2026-11-14 |
 | ASUS NVIDIA Aura GPU, ENE at `0x67` | RTX 3060, AUMA0-E6K5-0107, 19 LEDs, verified 2026-11-14 |
 | Logitech G502 HERO (`046d:c08b`), primary and logo zones | Protocol checked on the owner's mouse; colors, hand-back and reconnect confirmed |
-| Aula F75 (`258a:010c`, model `0xCD`, wired) | Virtual transport tests only; hardware verification pending |
+| Aula F75 (`258a:010c`, model `0xCD`, wired) | Every key checked on the owner's keyboard, 2026-11-30; it returns to its own effect when Omaneon stops |
 | Logitech G733 (`046d:0ab5` receiver, interface 3) | Protocol checked on the owner's headset; keeps the last color after Omaneon stops, until a power cycle |
 | Virtual strip | Hardware-free automated tests |
 
@@ -31,11 +31,13 @@ effects cost almost nothing on the GPU. Raise it if smooth GPU animation matters
 
 ## Install from source
 
-On Arch Linux / Omarchy, install the base development tools and Qt 6 base,
-declarative and Wayland packages (matching GUI private headers are required).
-From this checkout:
+Omaneon is at an early version and runs on Arch Linux and Omarchy. Each device
+above was checked on a single unit.
 
 ```sh
+sudo pacman -S --needed base-devel git qt6-base qt6-declarative qt6-wayland libpipewire
+git clone https://github.com/ivand890/omaneon.git
+cd omaneon
 bin/install
 systemctl --user enable --now omaneon
 omaneon doctor
@@ -358,6 +360,8 @@ Read [PLUGIN-API.md](docs/PLUGIN-API.md), [EFFECT-API.md](docs/EFFECT-API.md) an
 [CLEAN-ROOM.md](docs/CLEAN-ROOM.md) before contributing. The
 [architecture](docs/ARCHITECTURE.md), [decisions](docs/DECISIONS.md) and
 [roadmap](docs/ROADMAP.md) describe the implementation and remaining work.
+The [changelog](CHANGELOG.md) lists features and known issues for each version,
+and [RELEASING.md](docs/RELEASING.md) has the release steps.
 
 Plugin and effect authors must add every visible English name, description,
 parameter label, combo-box label and fixed thrown error to `src/i18n/en.json`.

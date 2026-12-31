@@ -22,9 +22,9 @@
 ## After the MVP
 
 - HTML/canvas effect runtime.
-- Audio-reactive effects (PipeWire).
-- Screen ambilight (Wayland capture).
-- Aula F75, Logitech G502 HERO and G733 plugins.
+- Audio-reactive effects (PipeWire; done).
+- Screen ambilight (Wayland capture; done).
+- Aula F75, Logitech G502 HERO and G733 plugins (done).
 - Fan control and sensors.
 - Licensing review, then make the repository public.
 
