@@ -357,7 +357,8 @@ resolved by closing the other lighting application yourself.
 ## Writing plugins and effects
 
 Read [PLUGIN-API.md](docs/PLUGIN-API.md), [EFFECT-API.md](docs/EFFECT-API.md) and
-[CLEAN-ROOM.md](docs/CLEAN-ROOM.md) before contributing. The
+[CLEAN-ROOM.md](docs/CLEAN-ROOM.md) before contributing, and
+[CONTRIBUTING.md](CONTRIBUTING.md) for the workflow. The
 [architecture](docs/ARCHITECTURE.md), [decisions](docs/DECISIONS.md) and
 [roadmap](docs/ROADMAP.md) describe the implementation and remaining work.
 The [changelog](CHANGELOG.md) lists features and known issues for each version,

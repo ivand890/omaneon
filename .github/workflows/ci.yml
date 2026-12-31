@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Arch is the supported platform. It has no /dev access to real devices here.
+    container: archlinux:base-devel
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed git qt6-base qt6-declarative qt6-wayland libpipewire ttf-dejavu
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The daemon never runs as root, and one test is skipped for root.
+      - name: Prepare an unprivileged user
+        run: |
+          useradd -m tester
+          chown -R tester: .
+          install -d -m 700 -o tester -g tester /run/omaneon-ci
+      - name: Build
+        run: runuser -u tester -- bin/build
+      - name: Test
+        run: runuser -u tester -- env XDG_RUNTIME_DIR=/run/omaneon-ci bin/test
