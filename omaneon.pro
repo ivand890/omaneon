@@ -28,8 +28,8 @@ HEADERS += src/hidrawenumerator.h src/hidrawtransport.h src/compositeenumerator.
 SOURCES += src/hidrawenumerator.cpp src/hidrawtransport.cpp src/compositeenumerator.cpp
 
 QT += opengl
-HEADERS += src/parameters.h src/effectrenderer.h src/layout.h src/shape.h src/sampler.h
-SOURCES += src/parameters.cpp src/effectrenderer.cpp src/layout.cpp src/shape.cpp src/sampler.cpp
+HEADERS += src/parameters.h src/effectrenderer.h src/effectfiles.h src/layout.h src/shape.h src/sampler.h
+SOURCES += src/parameters.cpp src/effectrenderer.cpp src/effectfiles.cpp src/layout.cpp src/shape.cpp src/sampler.cpp
 
 QT += gui-private
 HEADERS += src/settings.h src/profiles.h

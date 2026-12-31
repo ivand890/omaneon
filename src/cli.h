@@ -16,6 +16,10 @@ enum class LayoutAction {
     Default, Reset, Zones, Split, Rejoin, Rename, Shape
 };
 
+enum class EffectsAction {
+    List, Import, Export, Delete
+};
+
 struct Options {
     Command command = Command::Window;
     bool json = false;
@@ -27,7 +31,12 @@ struct Options {
     QJsonValue shape;
     bool reset = false;
     LayoutAction layoutAction = LayoutAction::Default;
+    EffectsAction effectsAction = EffectsAction::List;
     QString effect;
+    QString effectFile;
+    QString effectAs;
+    bool replace = false;
+    bool trust = false;
     QString profileAction;
     QJsonObject profileParams;
     QStringList assignments;

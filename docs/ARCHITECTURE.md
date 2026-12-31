@@ -727,7 +727,10 @@ Missing IDs and unparseable requests use a null response ID.
 | `devices.get` | One device snapshot with LEDs; requires `id` |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
 | `plugins.list` | Array of `{"name":"…","path":"…","type":"hid/smbus/virtual","state":"loaded" or "rejected","error":"…"}` |
-| `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
+| `effects.list` | Array of `{id, name, description, parameters: [spec], error, path, user}` including rejected effects; `user` is true for entries in the user's effects directory |
+| `effects.import` | Params: `{id, data, trust, replace?}` where `data` is base64-encoded UTF-8 `.qml` source (at most 256 KiB) and `trust` must be `true`; validates before writing atomically to the user's effects directory, updates the catalogue live (reloading with valid remembered values if active), and returns the imported catalogue entry |
+| `effects.export` | Params: `{id}`; returns `{id, data}` with the exact base64-encoded UTF-8 source bytes of a listed bundled or user effect (preferring a healthy entry) |
+| `effects.delete` | Params: `{id}`; deletes a regular `.qml` file directly in the user's effects directory (including a broken one), refusing bundled, active or symlinked targets, reveals any shadowed bundled effect, and returns `{id}` |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
 | `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices or when `includeHidden` is set) where present. Optional `includeGroups: true`, `includeOrder: true` and `includeHidden: true` wrap this result as `{devices, groups?, order?, hidden?}`. Groups and hidden items include unplugged automatic targets in `devices`. Order alone adds no device entries and retains unplugged targets in `order` |
@@ -801,6 +804,13 @@ Uptime is monotonic whole seconds since listening started.
 | `layout_io_error` | The daemon could not persist an atomic layout/shape update |
 | `device_not_found` | No device with the supplied ID |
 | `device_unavailable` | Device is starting, absent, failed, stopping, or its parameter queue is full |
+| `effect_not_found` | No effect with the supplied ID |
+| `effect_exists` | A user effect with that ID already exists and `replace` was not true |
+| `effect_bundled` | Attempted to shadow a bundled effect on import or delete a bundled effect |
+| `effect_active` | Attempted to delete the currently active user effect |
+| `effect_untrusted` | `effects.import` called without `trust: true` |
+| `invalid_effect` | Imported effect source failed QML/API validation (including with saved parameter values) |
+| `effect_io_error` | No user effects directory is configured, a symlink was refused, or filesystem I/O failed |
 
 Other request errors keep the connection open. The shared async client has
 per-request timeouts and supports array results; the window retries connections
