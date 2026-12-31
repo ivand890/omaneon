@@ -75,6 +75,11 @@ file. File-by-file verification of those notices **needs the owner**.
 
 ## Update for v0.1.0
 
+On 2026-12-31 the owner accepted the three sources marked "Needs the owner" in
+the protocol notes table: the G733 captures, mystic-why and the vendor tree
+behind Hypercolor's Nollie knowledge. They are used only as facts about the
+devices, and no code or capture file from them is included.
+
 Reviewed on **2026-12-28** against `main` at `bfa8cba`. This covers the files
 added since the audited commit.
 

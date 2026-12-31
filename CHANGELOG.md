@@ -3,7 +3,7 @@
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor
 version may change the plugin API, the effect API or the CLI.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-31)
 
 First public release.
 
@@ -43,6 +43,9 @@ Each device was checked on one unit. The README lists what was verified.
   GPU can disappear. A fix is included but has not been confirmed over repeated
   suspend cycles on real hardware. If it happens, run
   `systemctl --user restart omaneon`.
+- The ASUS GPU can stop with "plugin exceeded 1000 ms execution budget" when its
+  bus is slow, for example at login. It stays in that state until you run
+  `systemctl --user restart omaneon`. Other devices are not affected.
 - The Logitech G733 keeps the last color after Omaneon stops, until it is
   switched off and on.
 - Animated effects on the ASUS GPU use noticeable CPU, so it updates twice per

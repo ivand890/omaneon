@@ -14,7 +14,7 @@ Settled with the owner on 2026-11-13. Change one only by asking the owner.
 | 8 | MVP devices | Nollie 8 v2 (USB, 8 channels), MSI Mystic Light motherboard (USB `1462:7d30`), ASUS Aura GPU (SMBus). Aula F75 (`258a:010c`), Logitech G502 HERO and G733 come later. |
 | 9 | License | MIT. |
 | 10 | Language | Interface, docs, code and commits in English. |
-| 11 | Repository | Private on GitHub until an MVP exists and the licensing review is done, then public. |
+| 11 | Repository | Private on GitHub until an MVP exists and the licensing review is done, then public. The public repository is a new one that keeps the history of `main`; earlier issues and pull requests stay in a private archive, so older commit messages and documents may cite numbers that do not match the public ones. Decided with the owner on 2026-12-31. |
 | 12 | Name | `omaneon`: binary, package, `.desktop` file, icon and Wayland app id. |
 | 13 | Binary | One binary. `omaneon daemon` runs the service, `omaneon` opens the window, and other subcommands (`omaneon status`, `omaneon effect set ...`) drive the daemon without a display, each with `--json`. |
 | 14 | Control channel | The window and the CLI talk to the daemon over a local socket in `$XDG_RUNTIME_DIR`. |
