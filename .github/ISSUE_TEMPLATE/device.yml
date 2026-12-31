@@ -1,0 +1,32 @@
+name: Device support
+description: Ask for a device that Omaneon does not support
+labels: [enhancement, hardware]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach files from SignalRGB or vendor firmware. Remove serial numbers. See [CLEAN-ROOM.md](https://github.com/ivand890/omaneon/blob/main/docs/CLEAN-ROOM.md).
+  - type: input
+    id: model
+    attributes:
+      label: Model
+    validations:
+      required: true
+  - type: input
+    id: id
+    attributes:
+      label: USB ID or bus
+      description: For example `046d:c08b` from `lsusb`. Do not scan SMBus addresses; writing to the wrong one can affect other components.
+    validations:
+      required: true
+  - type: textarea
+    id: protocol
+    attributes:
+      label: Protocol information
+      description: Public documentation, or open source projects that support it, with their license.
+  - type: checkboxes
+    id: testing
+    attributes:
+      label: Testing
+      options:
+        - label: I own this device and can test a plugin

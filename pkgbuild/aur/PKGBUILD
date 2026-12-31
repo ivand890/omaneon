@@ -11,9 +11,9 @@ optdepends=('i2c-tools: inspecting I2C buses when debugging GPU lighting'
             'xdg-desktop-portal: Ambilight monitor capture with a ScreenCast backend')
 install=omaneon.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Placeholder: replaced with the tagged release tarball's SHA-256 when publishing to the AUR.
-# Left as a non-matching hash instead of SKIP so makepkg refuses an unverified archive.
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+# SHA-256 of the tagged release tarball. When pkgver changes, reset it to 64 zeros until the
+# new tarball exists; never use SKIP, so makepkg refuses an unverified archive.
+sha256sums=('2e39e64780d587d603f2238b977201147ad17a6b4fb386e89ab3cdd93cf84a4f')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"

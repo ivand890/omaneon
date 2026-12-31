@@ -1,5 +1,13 @@
 # Third-party references
 
+## Omacut and Monologue
+
+[Omacut](https://github.com/omacom/omacut) and
+[Monologue](https://github.com/omacom/monologue), MIT,
+Copyright (c) 2026 David Heinemeier Hansson. Source of the project layout and
+of the theme and language following in `src/theme.cpp` and
+`src/translator.cpp`. The MIT permission notice is in [LICENSE](LICENSE).
+
 ## Hypercolor
 
 [Hypercolor](https://github.com/hyperb1iss/hypercolor), Apache-2.0.
