@@ -9,7 +9,7 @@ Only the owner publishes a release or changes the repository's visibility.
    - `Version` in `src/cli.h`
    - `pkgver` in `pkgbuild/PKGBUILD`
    - `pkgver` in `pkgbuild/aur/PKGBUILD`; also reset `pkgrel` to 1 in both
-     recipes.
+     recipes, and the AUR checksum to 64 zeros.
 2. In `CHANGELOG.md`, replace "unreleased" with the date and review the known
    issues. Check the device table in the README.
 3. Run `bin/build` and `bin/test`, then merge the pull request.
