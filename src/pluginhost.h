@@ -6,6 +6,7 @@
 #include <QPoint>
 #include <QSize>
 #include <QVariant>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <QRgb>
@@ -56,7 +57,7 @@ public:
     void attachTransport(Transport *transport);
     bool initialize();
     bool render(const QList<QList<int>> &colors);
-    bool renderFrame(const QList<QRgb> &colors);
+    bool renderFrame(const QList<QRgb> &colors, bool *pendingWrites = nullptr);
     QVariantMap values() const { return m_values; }
     bool shutdown(bool suspending);
     bool setProperty(const QString &property, const QVariant &value);
@@ -66,6 +67,8 @@ public:
     bool absent() const;
     QString name() const;
     void setName(const QString &name);
+    QString deviceId() const;
+    void setDeviceId(const QString &id);
 
     Q_INVOKABLE bool smbusAvailable() const;
     Q_INVOKABLE QJSValue smbusOperation(int kind, QJSValue command, QJSValue value);
@@ -88,6 +91,13 @@ signals:
 
 private:
     struct Watchdog;
+    struct CallTelemetry
+    {
+        std::chrono::steady_clock::time_point started;
+        int busOperations = 0;
+        QString slowestKind;
+        qint64 slowestNs = -1;
+    };
     QJSEngine *m_engine;
     std::unique_ptr<Watchdog> m_watchdog;
     Transport *m_transport;
@@ -98,7 +108,10 @@ private:
     QList<QRgb> m_colors;
     QString m_error;
     QString m_name;
+    QString m_deviceId;
     QString m_path;
+    QString m_activeCall;
+    CallTelemetry m_telemetry;
     int m_budgetMs;
     bool m_probeAttempted = false;
     bool m_probeActive = false;
@@ -106,6 +119,7 @@ private:
     int m_probeReads = 0;
     bool m_initializeAttempted = false;
     bool m_guardActive = false;
+    bool m_budgetExpired = false;
     bool m_loaded = false;
     bool m_initialized = false;
     bool m_stopped = false;
@@ -116,11 +130,13 @@ private:
 
     bool loadMetadata(const QString &path);
     bool fail(const QString &message);
-    bool guarded(const std::function<QJSValue()> &operation, QJSValue *result);
+    QString deviceLabel() const;
+    void recordBusOperation(const QString &kind, std::chrono::steady_clock::time_point started);
+    bool guarded(const QString &callName, const std::function<QJSValue()> &operation, QJSValue *result);
     bool call(const QString &exportName, QJSValue *result, const QJSValueList &args = {});
     bool layout(QJSValue size, QJSValue names, QJSValue positions, PluginMetadata *out);
     bool parseZones(QJSValue value, const PluginMetadata &layoutMeta, QList<PluginZone> *out);
-    QJSValue jsError(const QString &message);
+    QJSValue jsError(const QString &message, const QString &code = {});
     QJSValue transfer(QJSValue bytes, QJSValue length, bool feature);
     QJSValue byteArray(const QByteArray &bytes);
 };

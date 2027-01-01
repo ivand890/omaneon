@@ -17,6 +17,9 @@ class SmbusBus
 {
 public:
     virtual ~SmbusBus() = default;
+    // A timed-out helper can still own a kernel request. Only replace it once retired.
+    enum class State { Ready, Retiring, Failed };
+    virtual State state() const { return State::Ready; }
     virtual SmbusResult readByteData(int address, int command) = 0;
     virtual SmbusResult writeByteData(int address, int command, int value) = 0;
     virtual SmbusResult writeWordData(int address, int command, int word) = 0;

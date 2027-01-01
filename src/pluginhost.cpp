@@ -2,10 +2,12 @@
 #include "parameters.h"
 #include "smbustransport.h"
 
+#include <QDebug>
 #include <QFileInfo>
 #include <QJSEngine>
 #include <QRect>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QSet>
 #include <QThread>
@@ -73,7 +75,7 @@ PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
 {
     m_watchdog = std::make_unique<Watchdog>(m_engine);
     QJSValue result;
-    guarded([&] {
+    guarded(QStringLiteral("Setup"), [&] {
         // Capture intrinsics before module evaluation; plugin globals never construct host wrappers.
         m_helpers = m_engine->evaluate(QStringLiteral(R"JS(
         (function() {
@@ -135,6 +137,17 @@ PluginHost::PluginHost(Transport *transport, int budgetMs, QObject *parent)
                             : new ErrorType('Uncaught exception: ' + error);
                     }
                 },
+                error(message, code) {
+                    const err = new ErrorType(message);
+                    if (code) {
+                        // Null-prototype descriptor avoids inherited Object.prototype getters.
+                        const descriptor = create(null);
+                        descriptor.value = code;
+                        descriptor.enumerable = true;
+                        defineProperty(err, 'code', descriptor);
+                    }
+                    return err;
+                },
                 isBytes(value) { return isArray(value) || value instanceof Bytes; }
             };
         })()
@@ -155,10 +168,40 @@ bool PluginHost::fail(const QString &message)
     return false;
 }
 
-bool PluginHost::guarded(const std::function<QJSValue()> &operation, QJSValue *result)
+QString PluginHost::deviceLabel() const
+{
+    if (!m_deviceId.isEmpty() && !m_name.isEmpty()) {
+        return QStringLiteral("%1 (%2)").arg(m_deviceId, m_name);
+    }
+    if (!m_deviceId.isEmpty()) {
+        return m_deviceId;
+    }
+    return m_name.isEmpty() ? m_path : m_name;
+}
+
+void PluginHost::recordBusOperation(const QString &kind,
+                                    std::chrono::steady_clock::time_point started)
+{
+    const qint64 elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    if (elapsedNs > m_telemetry.slowestNs) {
+        m_telemetry.slowestNs = elapsedNs;
+        m_telemetry.slowestKind = kind;
+    }
+}
+
+bool PluginHost::guarded(const QString &callName, const std::function<QJSValue()> &operation,
+                         QJSValue *result)
 {
     if (m_guardActive) {
+        const QString previousCall = m_activeCall;
+        if (!callName.isEmpty()) {
+            m_activeCall = callName;
+        }
         *result = operation();
+        if (!m_engine->isInterrupted() && !result->isError() && !m_engine->hasError()) {
+            m_activeCall = previousCall;
+        }
         if (result->isError()) {
             return fail(tr("%1:%2: %3").arg(m_path)
                         .arg(result->property("lineNumber").toInt()).arg(result->toString()));
@@ -166,13 +209,16 @@ bool PluginHost::guarded(const std::function<QJSValue()> &operation, QJSValue *r
         return true;
     }
     m_guardActive = true;
+    m_budgetExpired = false;
+    m_activeCall = callName;
+    m_telemetry = {};
+    m_telemetry.started = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(m_watchdog->mutex);
         m_watchdog->expired = false;
         m_watchdog->armed = true;
         ++m_watchdog->generation;
-        m_watchdog->deadline = std::chrono::steady_clock::now()
-            + std::chrono::milliseconds(m_budgetMs);
+        m_watchdog->deadline = m_telemetry.started + std::chrono::milliseconds(m_budgetMs);
     }
     m_watchdog->changed.notify_one();
     *result = operation();
@@ -191,11 +237,31 @@ bool PluginHost::guarded(const std::function<QJSValue()> &operation, QJSValue *r
     {
         std::lock_guard<std::mutex> lock(m_watchdog->mutex);
         m_watchdog->armed = false;
-        expired = m_watchdog->expired;
+        // Native I/O can return after the deadline yet win the race to this mutex.
+        expired = m_watchdog->expired || std::chrono::steady_clock::now() >= m_watchdog->deadline;
+        if (expired && !m_watchdog->expired) {
+            m_engine->setInterrupted(true);
+        }
     }
     m_watchdog->changed.notify_one();
     m_guardActive = false;
     if (expired) {
+        m_budgetExpired = true;
+        const qint64 elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - m_telemetry.started).count();
+        const qint64 elapsedMs = (elapsedNs + 500000) / 1000000;
+        const QString slowest = m_telemetry.slowestNs >= 0
+            ? tr("%1 (%2 ms)").arg(m_telemetry.slowestKind)
+                  .arg((m_telemetry.slowestNs + 500000) / 1000000)
+            : tr("none");
+        // Log timing and operation kind only: never register addresses, values or payloads.
+        qWarning().noquote()
+            << tr("%1: %2 exceeded %3 ms budget (elapsed %4 ms, bus operations %5, slowest %6)")
+                   .arg(deviceLabel(), m_activeCall)
+                   .arg(m_budgetMs)
+                   .arg(elapsedMs)
+                   .arg(m_telemetry.busOperations)
+                   .arg(slowest);
         return fail(tr("%1: plugin exceeded %2 ms execution budget").arg(m_path).arg(m_budgetMs));
     }
     if (!exception.isEmpty()) {
@@ -210,7 +276,7 @@ bool PluginHost::call(const QString &exportName, QJSValue *result, const QJSValu
     if (!function.isCallable()) {
         return fail(tr("%1: missing or non-function export %2").arg(m_path, exportName));
     }
-    return guarded([&] {
+    return guarded(exportName, [&] {
         // QJSValue::call returns a primitive thrown value as an ordinary value.
         // Normalize non-Error throws inside JavaScript so they cannot look like success.
         QJSValue invoke = m_helpers.property("invoke");
@@ -358,7 +424,8 @@ bool PluginHost::parseZones(QJSValue value, const PluginMetadata &layoutMeta, QL
 bool PluginHost::load(const QString &path)
 {
     QJSValue result;
-    return guarded([&] { return QJSValue(loadMetadata(path)); }, &result) && result.toBool();
+    return guarded(QStringLiteral("Load"), [&] { return QJSValue(loadMetadata(path)); }, &result)
+        && result.toBool();
 }
 
 bool PluginHost::loadMetadata(const QString &path)
@@ -367,7 +434,7 @@ bool PluginHost::loadMetadata(const QString &path)
         return false;
     }
     m_path = QFileInfo(path).absoluteFilePath();
-    if (!guarded([&] { return m_engine->importModule(m_path); }, &m_module)) {
+    if (!guarded(QStringLiteral("Load"), [&] { return m_engine->importModule(m_path); }, &m_module)) {
         return false;
     }
     QJSValue value;
@@ -488,7 +555,7 @@ bool PluginHost::loadMetadata(const QString &path)
         m_values.insert(key, spec.value("default"));
         QJSValue define = m_helpers.property("define");
         QJSValue result;
-        if (!guarded([&] {
+        if (!guarded(QStringLiteral("Load"), [&] {
             return define.call({m_engine->globalObject(), m_engine->newQObject(this), QJSValue(key)});
         }, &result)) {
             return false;
@@ -523,7 +590,7 @@ bool PluginHost::matchAdapter(const QVariantMap &adapter, bool *accepted)
         return false;
     }
     QJSValue value;
-    if (!guarded([&] {
+    if (!guarded(QStringLiteral("MatchAdapter"), [&] {
         QJSValue result;
         return call("MatchAdapter", &result, {m_engine->toScriptValue(adapter)})
             ? result : QJSValue();
@@ -549,7 +616,7 @@ bool PluginHost::probeSmbus()
     m_probeError = false;
     m_probeActive = true;
     QJSValue value;
-    const bool ok = guarded([&] {
+    const bool ok = guarded(QStringLiteral("Probe"), [&] {
         auto factory = m_helpers.property("probe");
         const auto bus = factory.call({m_engine->newQObject(this)});
         if (bus.isError() || m_engine->isInterrupted()) {
@@ -577,7 +644,8 @@ QJSValue PluginHost::smbusOperation(int kind, QJSValue command, QJSValue value)
     auto *transport = dynamic_cast<SmbusTransport *>(m_transport);
     if (!transport || m_metadata.type != "smbus" || m_failed || m_engine->isInterrupted()
         || (m_probeActive ? kind != 0 : !transport->m_authorized)) {
-        return jsError(tr("SMBus operation unavailable before positive identification or after failure"));
+        return jsError(tr("SMBus operation unavailable before positive identification or after failure"),
+                       QStringLiteral("host_refused"));
     }
     if (!integer(command, 0, 255) || kind < 0 || kind > 3) {
         return jsError(tr("SMBus command must be an integer byte"));
@@ -604,6 +672,17 @@ QJSValue PluginHost::smbusOperation(int kind, QJSValue command, QJSValue value)
         m_probeError = true;
         return jsError(tr("SMBus probe exceeded 64 read transactions"));
     }
+    static const QString kinds[] = {
+        QStringLiteral("readByteData"),
+        QStringLiteral("writeByteData"),
+        QStringLiteral("writeWordData"),
+        QStringLiteral("writeBlockData")
+    };
+    const auto opStart = std::chrono::steady_clock::now();
+    ++m_telemetry.busOperations;
+    const auto recordOp = qScopeGuard([&] {
+        recordBusOperation(kinds[kind], opStart);
+    });
     const auto result = transport->operation(kind, command.toInt(),
                                               kind == 1 || kind == 2 ? value.toInt() : 0, bytes);
     if (!result.ok) {
@@ -623,7 +702,7 @@ bool PluginHost::validateEndpoint(const QVariantMap &endpoint, bool *accepted)
         return true;
     }
     QJSValue value;
-    if (!guarded([&] {
+    if (!guarded(QStringLiteral("Validate"), [&] {
         QJSValue result;
         auto properties = m_engine->toScriptValue(endpoint);
         const auto reports = endpoint.value("featureReports").toList();
@@ -656,14 +735,20 @@ bool PluginHost::initialize()
         return false;
     }
     if (m_metadata.type == "smbus" && !smbusAvailable()) {
-        return fail(tr("SMBus initialization requires positive identification"));
+        fail(tr("SMBus initialization requires positive identification"));
+        qWarning().noquote() << tr("%1: Initialize failed: %2").arg(deviceLabel(), m_error);
+        return false;
     }
     QJSValue result;
     m_initializeAttempted = true;
+    m_budgetExpired = false;
     m_initialized = call("Initialize", &result) && !m_failed;
     if (m_initialized && m_zonesDirty) {
         m_initialized = false;
-        return fail(tr("Zones must be updated with device.setZones() after device.setLeds() or device.setSize()"));
+        fail(tr("Zones must be updated with device.setZones() after device.setLeds() or device.setSize()"));
+    }
+    if (!m_initialized && !m_budgetExpired) {
+        qWarning().noquote() << tr("%1: Initialize failed: %2").arg(deviceLabel(), m_error);
     }
     return m_initialized;
 }
@@ -692,8 +777,11 @@ bool PluginHost::render(const QList<QList<int>> &colors)
     return renderFrame(packed);
 }
 
-bool PluginHost::renderFrame(const QList<QRgb> &colors)
+bool PluginHost::renderFrame(const QList<QRgb> &colors, bool *pendingWrites)
 {
+    if (pendingWrites) {
+        *pendingWrites = false;
+    }
     if (!m_initialized || m_failed || m_stopped) {
         return false;
     }
@@ -703,9 +791,16 @@ bool PluginHost::renderFrame(const QList<QRgb> &colors)
     }
     m_colors = colors;
     QJSValue result;
-    const bool ok = call("Render", &result) && !m_failed;
+    m_budgetExpired = false;
+    bool ok = call("Render", &result) && !m_failed;
     if (ok && m_zonesDirty) {
-        return fail(tr("Zones must be updated with device.setZones() after device.setLeds() or device.setSize()"));
+        ok = fail(tr("Zones must be updated with device.setZones() after device.setLeds() or device.setSize()"));
+    }
+    if (!ok && m_failed && !m_budgetExpired) {
+        qWarning().noquote() << tr("%1: Render failed: %2").arg(deviceLabel(), m_error);
+    }
+    if (ok && pendingWrites) {
+        *pendingWrites = result.isBool() && result.toBool();
     }
     return ok;
 }
@@ -724,7 +819,11 @@ bool PluginHost::shutdown(bool suspending)
         m_engine->setInterrupted(false);
     }
     QJSValue result;
+    m_budgetExpired = false;
     const bool ok = call("Shutdown", &result, {QJSValue(suspending)});
+    if (!ok && !wasFailed && !m_budgetExpired) {
+        qWarning().noquote() << tr("%1: Shutdown failed: %2").arg(deviceLabel(), m_error);
+    }
     if (wasFailed) {
         m_error = previous;
     }
@@ -776,8 +875,28 @@ void PluginHost::setName(const QString &name)
     m_name = name;
 }
 
-QJSValue PluginHost::jsError(const QString &message)
+QString PluginHost::deviceId() const
 {
+    return m_deviceId;
+}
+
+void PluginHost::setDeviceId(const QString &id)
+{
+    m_deviceId = id;
+}
+
+QJSValue PluginHost::jsError(const QString &message, const QString &code)
+{
+    if (!code.isEmpty() && !m_engine->isInterrupted()) {
+        auto makeError = m_helpers.property("error");
+        if (makeError.isCallable()) {
+            const QJSValue err = makeError.call({QJSValue(message), QJSValue(code)});
+            if (!m_engine->isInterrupted() && err.isError()) {
+                m_engine->throwError(err);
+                return {};
+            }
+        }
+    }
     m_engine->throwError(message);
     return {};
 }
@@ -814,6 +933,12 @@ QJSValue PluginHost::transfer(QJSValue bytes, QJSValue length, bool feature)
     if (!m_transport) {
         return jsError(tr("No transport available"));
     }
+    const QString kind = feature ? QStringLiteral("sendFeatureReport") : QStringLiteral("write");
+    const auto opStart = std::chrono::steady_clock::now();
+    ++m_telemetry.busOperations;
+    const auto recordOp = qScopeGuard([&] {
+        recordBusOperation(kind, opStart);
+    });
     QString error;
     qint64 written = feature ? m_transport->sendFeatureReport(packet, &error)
                              : m_transport->write(packet, &error);
@@ -844,6 +969,11 @@ QJSValue PluginHost::read(QJSValue length, QJSValue timeoutMs)
     if (!m_transport) {
         return jsError(tr("No transport available"));
     }
+    const auto opStart = std::chrono::steady_clock::now();
+    ++m_telemetry.busOperations;
+    const auto recordOp = qScopeGuard([&] {
+        recordBusOperation(QStringLiteral("read"), opStart);
+    });
     QString error;
     QByteArray bytes = m_transport->read(length.toInt(), timeoutMs.toInt(), &error);
     return error.isEmpty() ? byteArray(bytes.left(length.toInt())) : jsError(error);
@@ -860,6 +990,11 @@ QJSValue PluginHost::getFeatureReport(QJSValue reportId, QJSValue length)
     if (!m_transport) {
         return jsError(tr("No transport available"));
     }
+    const auto opStart = std::chrono::steady_clock::now();
+    ++m_telemetry.busOperations;
+    const auto recordOp = qScopeGuard([&] {
+        recordBusOperation(QStringLiteral("getFeatureReport"), opStart);
+    });
     QString error;
     QByteArray bytes = m_transport->getFeatureReport(reportId.toInt(), length.toInt(), &error);
     return error.isEmpty() ? byteArray(bytes.left(length.toInt())) : jsError(error);

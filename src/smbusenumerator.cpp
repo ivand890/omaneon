@@ -13,6 +13,12 @@ QString contents(const QString &path)
     QFile file(path);
     return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.read(4096)).trimmed() : QString();
 }
+
+bool busy(const std::shared_ptr<SmbusAdapter> &adapter)
+{
+    std::unique_lock<std::timed_mutex> lock(adapter->mutex, std::try_to_lock);
+    return !lock || (adapter->bus && adapter->bus->state() == SmbusBus::State::Retiring);
+}
 }
 
 SmbusEnumerator::SmbusEnumerator(const QString &sysRoot, const QString &devRoot,
@@ -113,7 +119,7 @@ void SmbusEnumerator::rescan()
             auto adapter = m_adapters.value(ep.path);
             if (adapter && (before.value(ep.path) != ep.properties()
                 || adapter->node != nodes.value(ep.path))) {
-                adapter->present = false;
+                retire(ep.path, adapter);
                 adapter.reset();
                 different = true;
             }
@@ -130,7 +136,7 @@ void SmbusEnumerator::rescan()
         }
         for (auto it = m_adapters.cbegin(); it != m_adapters.cend(); ++it) {
             if (!adapters.contains(it.key())) {
-                it.value()->present = false;
+                retire(it.key(), it.value());
             }
         }
         different = different || before != after;
@@ -156,6 +162,13 @@ std::unique_ptr<Transport> SmbusEnumerator::open(const DeviceEndpoint &endpoint,
         *error = tr("SMBus adapter went away or address is invalid.");
         return {};
     }
+    if (auto previous = m_retiring.value(endpoint.path)) {
+        if (busy(previous)) {
+            *error = tr("Previous SMBus transfer is still in progress.");
+            return {};
+        }
+        m_retiring.remove(endpoint.path);
+    }
     error->clear();
     return std::make_unique<SmbusTransport>(adapter, endpoint.address);
 }
@@ -174,12 +187,22 @@ quint64 SmbusEnumerator::connectionGeneration(const QString &path) const
     return adapter ? adapter->generation : 0;
 }
 
+void SmbusEnumerator::retire(const QString &path, const std::shared_ptr<SmbusAdapter> &adapter)
+{
+    adapter->present = false;
+    // A suspend or route change must not discard the only record of a detached ioctl.
+    if (busy(adapter)) {
+        m_retiring.insert(path, adapter);
+    }
+}
+
 void SmbusEnumerator::invalidateBackends()
 {
     QMutexLocker lock(&m_mutex);
-    for (auto &adapter : m_adapters) {
+    for (auto it = m_adapters.begin(); it != m_adapters.end(); ++it) {
+        auto &adapter = it.value();
         // Retire the entire connection so no retained transport can use an old descriptor.
-        adapter->present = false;
+        retire(it.key(), adapter);
         auto fresh = std::make_shared<SmbusAdapter>();
         fresh->node = adapter->node;
         fresh->factory = m_factory;
@@ -188,12 +211,18 @@ void SmbusEnumerator::invalidateBackends()
     }
 }
 
-void SmbusEnumerator::resetUnusedBackends(const QSet<QString> &paths)
+bool SmbusEnumerator::prepareRecovery(const QString &path, bool unused)
 {
     QMutexLocker lock(&m_mutex);
-    for (const auto &path : paths) {
-        if (auto adapter = m_adapters.value(path)) {
-            adapter->bus.reset();
-        }
+    const auto adapter = m_adapters.value(path);
+    if (!adapter) {
+        return true;
     }
+    std::unique_lock<std::timed_mutex> guard(adapter->mutex, std::try_to_lock);
+    if (!guard || (adapter->bus && adapter->bus->state() == SmbusBus::State::Retiring)) {
+        return false;
+    }
+    // An unused backend may also cache a failed open. Leave teardown to the next worker.
+    adapter->reopen = unused;
+    return true;
 }

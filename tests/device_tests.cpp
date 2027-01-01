@@ -247,6 +247,60 @@ export function Validate(e) {
         QCOMPARE(packets[3].bytes, QByteArray::fromHex("fe0708"));
     }
 
+    void onlyTrueDefersMailboxCompletion()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writePlugin(dir.path(), plugin(R"JS(
+            const index = device.colors()[0];
+            device.write([index], 1);
+            return [true, 1, 'true', {}, false, undefined][index];
+        )JS")));
+        VirtualEnumerator enumerator(1);
+        DeviceManager manager(&enumerator, {dir.path()});
+        manager.start();
+        QTRY_COMPARE(device(manager).value("state").toString(), QString("running"));
+        for (int index = 0; index < 6; ++index) {
+            manager.setFrame("virtual:0", {qRgb(index, 0, 0)});
+            QTRY_COMPARE(writes(enumerator).size(), index + 1);
+            QTRY_COMPARE(manager.renderedFrames("virtual:0"), quint64(index));
+        }
+    }
+
+    void daemonFinishesSplitKeepalive_data()
+    {
+        QTest::addColumn<int>("start");
+        QTest::newRow("before-settle") << 5;
+        QTest::newRow("queued-at-settle") << 7;
+    }
+
+    void daemonFinishesSplitKeepalive()
+    {
+        QFETCH(int, start);
+        QTemporaryDir dir;
+        // A slow sixth call lets the seventh enter the mailbox before settling.
+        QVERIFY(writePlugin(dir.path(), "let call = 0;\n" + plugin(QString(R"JS(
+            ++call;
+            if (call === 6 || call === 7) device.pause(100);
+            device.write([call], 1);
+            return call >= %1 && call < 17;
+        )JS").arg(start))));
+        VirtualEnumerator enumerator(1);
+        Daemon daemon(dir.filePath("daemon.sock"), &enumerator, {dir.path()});
+        daemon.setIdlePolicy(5, 60000);
+        QString error;
+        QVERIFY2(daemon.start(&error), qPrintable(error));
+        QLocalSocket socket;
+        socket.connectToServer(dir.filePath("daemon.sock"));
+        QTRY_COMPARE(socket.state(), QLocalSocket::ConnectedState);
+        QTRY_VERIFY(!writes(enumerator).isEmpty());
+        QTRY_VERIFY(request(socket, "status")["result"].toObject()["idle"].toBool());
+        const auto packets = writes(enumerator);
+        QVERIFY(packets.size() >= 17);
+        QCOMPARE(packets.at(16), QByteArray(1, char(17)));
+        QTest::qWait(150);
+        QCOMPARE(writes(enumerator), packets);
+    }
+
     void refreshLastDeliveredFrame()
     {
         QTemporaryDir dir;

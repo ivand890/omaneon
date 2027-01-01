@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -43,6 +44,7 @@ struct I2cDevBus::Helper
     bool stop = false;
     bool pending = false;
     bool complete = false;
+    std::atomic<bool> retired{false};
     int address = 0;
     int command = 0;
     int size = 0;
@@ -154,6 +156,7 @@ I2cDevBus::I2cDevBus(const QString &node, SystemCalls calls, int timeoutMs)
         if (fd >= 0) {
             state->calls.close(fd);
         }
+        state->retired = true;
     });
 }
 
@@ -167,6 +170,14 @@ I2cDevBus::~I2cDevBus()
         m_helper->changed.notify_one();
         m_thread.join();
     }
+}
+
+SmbusBus::State I2cDevBus::state() const
+{
+    if (!m_failed) {
+        return State::Ready;
+    }
+    return m_helper->retired ? State::Failed : State::Retiring;
 }
 
 SmbusResult I2cDevBus::operation(int address, int command, int size, bool read,

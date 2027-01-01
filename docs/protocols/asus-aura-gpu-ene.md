@@ -520,7 +520,20 @@ time in the kernel: a full update of 19 LEDs (38 transactions) took about
 limited to N color passes per second, the daemon used 25% of one core at
 N = 2, 40% at 5, 54% at 10 and 77% at 30 (where the bus saturates at roughly
 11 passes per second), against 13% with SMBus disabled. The plugin therefore
-defaults to 2 passes per second and writes only LEDs that changed. Whether
-the pointer auto-increments after a block write, which would halve the
-traffic, was not tested.
+defaults to 2 passes per second and normally writes only LEDs that changed.
+On a fast bus one `Render` call writes the whole pass. A slow pass yields
+after about 250 ms, always completing the current pointer/data pair before
+continuing on the next call. This leaves room for two transfers of up to
+250 ms each and the 1 ms pause within the host's 1000 ms call budget.
+Whether the pointer auto-increments after a block write, which would halve
+the traffic, was not tested.
+
+### Recovery limit after a failed session
+
+When a session fails at runtime, the host refuses further bus I/O during
+`Shutdown`, so the plugin cannot write back `0x8020` and the card can remain in
+direct mode (`0x8020 = 1`). When bounded runtime recovery starts a fresh
+session, `Initialize` reads the live register value (`0x8020 = 1`) as its
+original value and restores that observed value on clean shutdown rather than
+guessing `0x00`.
 

@@ -4,11 +4,13 @@
 #include <QFile>
 #include <QJSEngine>
 #include <QRandomGenerator>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <array>
 #include <chrono>
+#include <mutex>
 
 namespace {
 QString pluginPath()
@@ -63,6 +65,7 @@ public:
     int pointer = 0;
     int operations = 0;
     int failAt = -1;
+    int transferDelayMs = 0;
 
     EneBus(const QByteArray &firmware = "AUMA0-E6K5-0107", int count = 2, int direct = 0)
     {
@@ -76,6 +79,9 @@ public:
 
     SmbusResult transact(Transaction entry)
     {
+        if (transferDelayMs > 0) {
+            QThread::msleep(transferDelayMs);
+        }
         entry.nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         log.append(entry);
@@ -1022,6 +1028,286 @@ private slots:
         }
         qInfo() << "ASUS fake-bus" << count << "LED Render:" << elapsed / 1000000.0 << "ms";
         QVERIFY(session.host.shutdown(false));
+    }
+
+    void slowBusRender()
+    {
+        // Each transfer stays well within the 250 ms per-operation limit, but 38 transfers
+        // in one Render call (19 LEDs * 2 * 40 ms) exceeds the 1000 ms budget without splitting.
+        Session session("AUMA0-E6K5-0107", 19);
+        QVERIFY2(session.start(), qPrintable(session.host.error()));
+        session.bus->log.clear();
+        session.bus->transferDelayMs = 40;
+        const QList<QRgb> first(19, qRgb(0x10, 0x20, 0x30));
+        bool pending = false;
+        int calls = 0;
+        do {
+            const auto before = session.bus->log.size();
+            QVERIFY2(session.host.renderFrame(first, &pending), qPrintable(session.host.error()));
+            const auto written = session.bus->log.size() - before;
+            QVERIFY(written > 0 && written <= 8 && written % 2 == 0);
+            QCOMPARE(pending, session.bus->log.size() < 38);
+            QVERIFY(++calls <= 19);
+        } while (pending);
+        QVERIFY(calls >= 5);
+        QCOMPARE(session.bus->log, frameLog(first));
+        QCOMPARE(session.bus->registers.mid(0x8100, 19 * 3),
+                 QByteArray::fromHex("103020").repeated(19));
+
+        // Once the bus is fast again, later colors keep updating normally.
+        session.bus->transferDelayMs = 0;
+        session.bus->log.clear();
+        const QList<QRgb> second(19, qRgb(0xaa, 0xbb, 0xcc));
+        for (int call = 0; call < 20; ++call) {
+            QVERIFY2(session.host.renderFrame(second), qPrintable(session.host.error()));
+        }
+        QCOMPARE(session.bus->registers.mid(0x8100, 19 * 3),
+                 QByteArray::fromHex("aaccbb").repeated(19));
+        QVERIFY2(session.host.shutdown(false), qPrintable(session.host.error()));
+    }
+
+    void fullFrameCadence_data()
+    {
+        QTest::addColumn<int>("rate");
+        QTest::newRow("ten") << 10;
+        QTest::newRow("thirty") << 30;
+    }
+
+    void fullFrameCadence()
+    {
+        QFETCH(int, rate);
+        Session session("AUMA0-E6K5-0107", 19);
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", rate));
+        int passes = 0;
+        for (int frame = 0; frame < 30; ++frame) {
+            session.bus->log.clear();
+            const QList<QRgb> colors(19, qRgb(frame * 7, 40, 90));
+            bool pending = true;
+            QVERIFY(session.host.renderFrame(colors, &pending));
+            QVERIFY(!pending);
+            if (!session.bus->log.isEmpty()) {
+                ++passes;
+                QCOMPARE(session.bus->log, frameLog(colors));
+            }
+        }
+        QCOMPARE(passes, rate);
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void clockStepsBetweenLeds()
+    {
+        Session session("AUMA0-E6K5-0107", 5);
+        QVERIFY(session.start());
+        auto *engine = session.host.findChild<QJSEngine *>();
+        // The third reading goes backwards but is still ahead of the start.
+        QVERIFY(!engine->evaluate("var times = [100, 200, 150, 150, 10000, 10000, 10100, 10250];"
+                                  "Date.now = () => times.shift();").isError());
+        session.bus->log.clear();
+        const QList<QRgb> colors(5, qRgb(10, 20, 30));
+        for (int written : {2, 3, 5}) {
+            bool pending = false;
+            QVERIFY(session.host.renderFrame(colors, &pending));
+            QCOMPARE(pending, written < 5);
+            QCOMPARE(session.bus->log, frameLog(colors).first(2 * written));
+        }
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void splitFrameNoStarvationAndCadence()
+    {
+        Session session("AUMA0-E6K5-0107", 19);
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", 30));
+        session.bus->log.clear();
+
+        // Four 70 ms LED writes cross the 250 ms chunk limit.
+        auto *engine = session.host.findChild<QJSEngine *>();
+        QVERIFY(!engine->evaluate("var now = 0; Date.now = () => (now += 70);").isError());
+        // Changing every LED on every Render call must sweep LEDs 0..18 in order without starving later LEDs.
+        QSet<int> touched;
+        for (int call = 0; call < 5; ++call) {
+            session.bus->log.clear();
+            QList<QRgb> frame(19);
+            for (int led = 0; led < 19; ++led) {
+                frame[led] = qRgb((call * 25 + led * 7 + 10) % 256, 40, 80);
+            }
+            bool pending = false;
+            QVERIFY2(session.host.renderFrame(frame, &pending), qPrintable(session.host.error()));
+            QCOMPARE(pending, call < 4);
+            QVERIFY(session.bus->log.size() > 0 && session.bus->log.size() <= 8);
+            QCOMPARE(session.bus->log.size() % 2, 0);
+            for (int i = 0; i < session.bus->log.size(); i += 2) {
+                QCOMPARE(session.bus->log[i].kind, Word);
+                QCOMPARE(session.bus->log[i + 1].kind, Block);
+                const int address = ((session.bus->log[i].value & 255) << 8)
+                    | (session.bus->log[i].value >> 8);
+                touched.insert((address - 0x8100) / 3);
+            }
+        }
+        QCOMPARE(touched.size(), 19);
+
+        // At 2 updates/s, a 19-LED frame keeps a ~2-second keepalive rewriting every LED.
+        QVERIFY(session.host.setProperty("updatesPerSecond", 2));
+        const QList<QRgb> steady(19, qRgb(0x40, 0x50, 0x60));
+        for (int call = 0; call < 25; ++call) {
+            QVERIFY(session.host.renderFrame(steady));
+        }
+        // Wipe direct bank to verify the 60-call keepalive rewrites every LED.
+        session.bus->registers.replace(0x8100, 19 * 3, QByteArray(19 * 3, '\0'));
+        session.bus->log.clear();
+        for (int call = 0; call < 65; ++call) {
+            const auto before = session.bus->log.size();
+            QVERIFY(session.host.renderFrame(steady));
+            QVERIFY(session.bus->log.size() - before <= 8);
+        }
+        QCOMPARE(session.bus->registers.mid(0x8100, 19 * 3),
+                 QByteArray::fromHex("406050").repeated(19));
+
+        // Sub-perceptible delta is suppressed until stable, then written completely across split calls.
+        const QList<QRgb> subtle(19, qRgb(0x41, 0x50, 0x60));
+        session.bus->log.clear();
+        for (int call = 1; call <= 14; ++call) {
+            QVERIFY(session.host.renderFrame(subtle));
+        }
+        // Still waiting for stability (15 identical calls).
+        QCOMPARE(session.bus->registers.mid(0x8100, 19 * 3),
+                 QByteArray::fromHex("406050").repeated(19));
+        for (int call = 15; call <= 35; ++call) {
+            QVERIFY(session.host.renderFrame(subtle));
+        }
+        QCOMPARE(session.bus->registers.mid(0x8100, 19 * 3),
+                 QByteArray::fromHex("416050").repeated(19));
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void idleSettlingAtEveryRate_data()
+    {
+        QTest::addColumn<int>("rate");
+        for (int rate = 1; rate <= 30; ++rate) {
+            QTest::newRow(qPrintable(QString("32-leds-rate-%1").arg(rate))) << rate;
+        }
+    }
+
+    void idleSettlingAtEveryRate()
+    {
+        QFETCH(int, rate);
+        // Simulate a slow but responsive bus at the largest supported layout.
+        Session session("AUMA0-E6K5-0107", 32);
+        QVERIFY(session.start());
+        QVERIFY(session.host.setProperty("updatesPerSecond", rate));
+        const QList<QRgb> initial(32, qRgb(0x20, 0x30, 0x40));
+        // Complete the initial full pass, then advance near the worst-case cadence/keepalive phase.
+        for (int call = 0; call < 60; ++call) {
+            QVERIFY(session.host.renderFrame(initial));
+        }
+        auto *engine = session.host.findChild<QJSEngine *>();
+        QVERIFY(!engine->evaluate("var now = 0; Date.now = () => (now += 251);").isError());
+        // Begin a keepalive, then change the color before the pass completes.
+        QList<QRgb> mid(32, qRgb(0x20, 0x30, 0x40));
+        for (int led = 0; led < 32; ++led) {
+            mid[led] = qRgb(0x60, 0x70, 0x80);
+        }
+        bool pending = false;
+        QVERIFY(session.host.renderFrame(mid, &pending));
+        QVERIFY(pending);
+        const QList<QRgb> finalColor(32, qRgb(0x61, 0x70, 0x80));
+        const QByteArray expectedBytes = QByteArray::fromHex("618070").repeated(32);
+
+        int completed = 0;
+        for (int call = 0; completed < 100 && call < 300; ++call) {
+            const auto before = session.bus->log.size();
+            QVERIFY2(session.host.renderFrame(finalColor, &pending), qPrintable(session.host.error()));
+            QVERIFY(session.bus->log.size() - before <= 2);
+            completed += !pending;
+            if (call == 99) {
+                QCOMPARE(session.bus->registers.mid(0x8100, 32 * 3), expectedBytes);
+                QVERIFY(completed < 100);
+            }
+        }
+        QCOMPARE(completed, 100);
+        QVERIFY(!pending);
+        QCOMPARE(session.bus->registers.mid(0x8100, 32 * 3), expectedBytes);
+        QVERIFY(session.host.shutdown(false));
+    }
+
+    void budgetExpiryLoggingAndHostRefusedCleanup()
+    {
+        static std::mutex logMutex;
+        static QStringList capturedWarnings;
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            capturedWarnings.clear();
+        }
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &ctx,
+                                             const QString &msg) {
+            if (type == QtWarningMsg) {
+                std::lock_guard<std::mutex> lock(logMutex);
+                capturedWarnings.append(msg);
+            }
+            if (previous) {
+                previous(type, ctx, msg);
+            }
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+
+        Session session("AUMA0-E6K5-0107", 19);
+        const QString deviceId = "smbus:0000:01:00.0:0123456789abcdef:0x67";
+        session.host.setDeviceId(deviceId);
+        QVERIFY2(session.start(), qPrintable(session.host.error()));
+        QSignalSpy messages(&session.host, &PluginHost::messageLogged);
+        session.bus->log.clear();
+
+        // Simulate an under-reporting wall clock. The independent steady watchdog
+        // must still stop this pass, even though each transfer takes only 160 ms.
+        auto *engine = session.host.findChild<QJSEngine *>();
+        QVERIFY(!engine->evaluate("var now = 0; Date.now = () => ++now;").isError());
+        session.bus->transferDelayMs = 160;
+        const QList<QRgb> colors(19, qRgb(0xde, 0xad, 0xbe));
+        QVERIFY(!session.host.renderFrame(colors));
+        QVERIFY(session.host.failed());
+        QVERIFY(session.host.error().contains("1000 ms execution budget"));
+
+        QStringList warnings;
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            warnings = capturedWarnings;
+        }
+        QCOMPARE(warnings.size(), 1);
+        const QString line = warnings.first();
+        QVERIFY2(line.contains(deviceId), qPrintable(line));
+        QVERIFY2(line.contains("Render"), qPrintable(line));
+        QVERIFY2(line.contains("1000 ms budget"), qPrintable(line));
+        QVERIFY2(line.contains("elapsed"), qPrintable(line));
+        QVERIFY2(line.contains("bus operations"), qPrintable(line));
+        // Operation in progress at expiry must be counted: >= 6 operations at 160 ms each.
+        const QRegularExpression opRe(R"(bus operations (\d+), slowest (writeWordData|writeBlockData) \((\d+) ms\))");
+        const auto match = opRe.match(line);
+        QVERIFY2(match.hasMatch(), qPrintable(line));
+        QVERIFY2(match.captured(1).toInt() >= 6, qPrintable(line));
+        QVERIFY2(match.captured(1).toInt() == session.bus->log.size(), qPrintable(line));
+        QVERIFY2(match.captured(3).toInt() >= 140, qPrintable(line));
+        // Register addresses, commands and color payloads must never appear in the log.
+        for (const char *secret : {"8100", "8103", "8020", "80a0", "dead", "debe", "adbe"}) {
+            QVERIFY2(!line.toLower().contains(secret), qPrintable(line));
+        }
+
+        const auto opsBeforeShutdown = session.bus->log.size();
+        session.bus->transferDelayMs = 0;
+        QVERIFY(!session.host.shutdown(false));
+        QCOMPARE(session.bus->log.size(), opsBeforeShutdown);
+        QVERIFY(session.host.error().contains("1000 ms execution budget"));
+        QVERIFY(!messages.isEmpty());
+        const QString cleanup = messages.last()[0].toString();
+        QVERIFY2(cleanup.contains("restoration not written"), qPrintable(cleanup));
+        QVERIFY2(cleanup.contains("refused by host"), qPrintable(cleanup));
+        QVERIFY2(!cleanup.contains("bus error"), qPrintable(cleanup));
+        // Cleanup refusal after an already-logged failure must not emit a second runtime warning.
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            QCOMPARE(capturedWarnings.size(), 1);
+        }
     }
 };
 

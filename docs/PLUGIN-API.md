@@ -26,7 +26,7 @@ parameter globals before initialization.
 | `RefreshInterval()` | Optional integer milliseconds, 100–60000 inclusive, for running refreshes and absent polls. Read once at load time, including probes. A wrong type, out-of-range value or exception fails loading. |
 | `Validate(endpoint)` | Optional, hid only: boolean indicating whether to open this endpoint. |
 | `Initialize()` | Required; called once before rendering. |
-| `Render()` | Required. Called once per delivered frame, plus worker refreshes and absent polls. |
+| `Render()` | Required. Called once per delivered frame, plus worker refreshes and absent polls. Return exactly `true` for pending writes. |
 | `Shutdown(systemSuspending)` | Required; called once after successful initialization, with a boolean (SMBus cleanup exception below). |
 
 Repeated LED positions and names are allowed. `device.color` returns the first
@@ -166,18 +166,23 @@ accepted pointer is supplied, it also runs Validate. It never initializes the
 plugin or opens a device. Probe code attempting transport I/O gets an Error.
 Each probe and device host has an independent module instance.
 
-Render cadence: while the daemon's frame loop runs, Render is called once per
-frame at the configured rate (30 per second by default), also when the colors
-did not change, so a plugin may count calls to pace itself. On a static effect
-the daemon stops the loop only after the plugin has completed at least 100
-Render calls with the same colors, and calls Render again in runs of at least
-100 completed calls: whenever something changes, and every 60 seconds
-otherwise. Completed mailbox calls are counted per device, so a plugin slower than the
-frame rate, whose mailbox drops frames, still gets its full run. A plugin
-must therefore have written everything it holds back (rate-limited or
-sub-perceptible changes, a periodic full rewrite) within 100 calls. A device
-that needs Render calls between those runs may export the pure metadata function
-`RefreshInterval()`. After its first delivered frame, its worker waits up to that
+While the daemon's frame loop runs, it delivers frames at the configured rate
+(30 per second by default), even when the colors stay the same. Plugins may
+count `Render` calls to pace themselves. On a static effect the daemon waits
+for each plugin to complete at least 100 mailbox calls with the same colors.
+The count is per device so a plugin that drops frames still gets its full run.
+A change wakes the daemon for a new run. Otherwise it wakes every 60 seconds.
+
+Return the boolean `true` from `Render()` if a pass needs another call to
+finish writing. The worker excludes that call from the settle count and the
+daemon keeps delivering frames. Each continuation receives the latest colors
+and must make progress even if they keep changing. Any other successful return
+value, including `undefined`, `false`, or `1`, counts as a completion. Finish
+deferred changes and periodic rewrites within 100 counted calls. Returning
+`true` indefinitely prevents idle. The usual 1000 ms budget applies to each call.
+
+A device that needs Render calls between those runs may export the pure metadata
+function `RefreshInterval()`. After its first delivered frame, its worker waits up to that
 many milliseconds after each successful Render completion before calling Render
 again with the last delivered colors. A pending mailbox frame takes precedence;
 normal completions reset the deadline, so a sufficiently fast frame loop adds no
@@ -232,15 +237,22 @@ return false with a diagnostic without executing the plugin or failing it.
 The error accessor holds the most recent diagnostic; successful calls do not
 clear previous diagnostics. Callers must inspect the boolean result.
 
-Every lifecycle call has a wall-clock budget of 1000 ms by default (constructor
+Every lifecycle call has a monotonic elapsed-time budget of 1000 ms by default (constructor
 configurable, clamped to 1–60000 ms). Module evaluation plus metadata loading,
 and each Validate call, are also guarded. A persistent native watchdog thread per host calls
 QJSEngine::setInterrupted directly, independently of the engine event loop.
+The host also checks the deadline when the call returns, covering native I/O
+that finishes before the watchdog thread gets a chance to run.
 The watchdog sleeps between calls; hidraw output and feature operations use
 one lazily started persistent helper per transport to bound synchronous kernel
 requests. A timed-out transport permanently fails and safely abandons its helper;
 healthy helpers are stopped and joined when the transport is destroyed.
-Budget expiration permanently fails the instance with a clear diagnostic.
+Budget expiration permanently fails the instance with a clear diagnostic and
+logs one journal warning containing the device, lifecycle call name, elapsed
+time, bus operation count (including an operation interrupted or still in
+progress at expiry), and slowest operation kind and duration, without register
+addresses, values, or payload contents. Ordinary runtime failures during
+Initialize, Render, and healthy Shutdown are also logged to the journal.
 Pause counts in full and checks interruption at most every 5 ms. Scheduling and
 engine unwinding add small overhead, so the budget is not a real-time deadline.
 
@@ -338,10 +350,11 @@ integer bytes (0–255). A probe permits at most 64 read transactions and has th
 normal 1000 ms watchdog budget. A bus error (including NACK or timeout), thrown
 exception, nonboolean result or exceeded limit rejects the candidate. Catching
 a bus error or read-limit exception and returning true still rejects it.
-Absence is normal: these failures create no failed device, have no automatic
-retry, and do not run Initialize or Shutdown. After a false probe the same
-(plugin, adapter, address) is tried again only after the adapter set changes or
-the daemon restarts. Unrelated HID hotplug does not re-probe unchanged adapters.
+During initial discovery, these failures mean absence. They create no failed
+device, trigger no automatic retry and run neither Initialize nor Shutdown.
+An adapter change, resume or daemon restart can trigger a fresh probe. Previously
+identified devices also get bounded retries on resume and after runtime failure.
+Unrelated HID hotplug does not re-probe unchanged adapters.
 All plugins' probes on a single adapter are serialized. Waiting workers check
 for stop requests; waiting for this lock is outside the JS execution budget.
 
@@ -377,9 +390,28 @@ An SMBus Initialize exception publishes a failed device and prevents Render
 and further bus I/O. Shutdown is still invoked exactly once, including after
 failed Initialize. Plugins are responsible for writing nothing if they never
 took over; the host also refuses all SMBus I/O during failed-host cleanup.
+When the host refuses an SMBus operation (before positive identification, after
+host failure, or when interrupted), the thrown JavaScript `Error` carries
+`code === "host_refused"`, whereas transport and bus errors omit that code so
+cleanup can distinguish a host refusal from a real bus error.
 Normal healthy Shutdown can use the full bound interface. Watchdog interruption
 is cleared only to allow this single cleanup callback; cleanup has its own
-budget. The failed device remains visible until adapter removal/change.
+budget. Devices that never completed Initialize remain failed without automatic
+retry until adapter removal/change or suspend/resume. Devices that completed
+Initialize and later failed at runtime receive bounded automatic recovery
+retries (1, 2, 4, 8, and 16 seconds by default). After the old worker exits,
+each new session starts with MatchAdapter, Probe, and Initialize in a fresh
+worker and module instance. A busy adapter or a timed-out kernel request still
+in flight consumes a retry without starting a new probe. Once the request
+retires, a worker can replace the failed backend under the adapter lock while
+other devices retain their sessions. Catching the timeout in JavaScript does
+not grant the old session access to this replacement. A failed Probe during
+recovery keeps the device listed as failed with its reason. The retry allowance refills
+only after a sustained healthy period (60 seconds by default), and suspend,
+shutdown, adapter removal, or adapter change cancels or supersedes pending
+retries. Because cleanup on a failed host cannot write to the bus, a device may
+remain in direct mode across recovery; the new session reads whatever hardware
+state is present as its original value rather than guessing.
 
 Endpoint IDs are `smbus:<PCI address>:<adapter-name hash>:0x<slave>`. The hash
 is the first 16 hex digits of SHA-256 over the UTF-8 adapter name. Kernel adapter

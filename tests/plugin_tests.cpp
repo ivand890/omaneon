@@ -2,8 +2,12 @@
 #include "virtualtransport.h"
 #include <QElapsedTimer>
 #include <QFile>
+#include <QRegularExpression>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtTest>
+#include <mutex>
 
 class PluginTests : public QObject
 {
@@ -866,6 +870,112 @@ export function Initialize() {
 }
 )JS")));
         QVERIFY2(host.initialize(), qPrintable(host.error()));
+    }
+
+    void budgetExpiryAndRuntimeFailureLogging()
+    {
+        static std::mutex logMutex;
+        static QStringList warnings;
+        auto clearWarnings = [&] {
+            std::lock_guard<std::mutex> lock(logMutex);
+            warnings.clear();
+        };
+        auto takeWarnings = [&] {
+            std::lock_guard<std::mutex> lock(logMutex);
+            auto copy = warnings;
+            warnings.clear();
+            return copy;
+        };
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &ctx,
+                                             const QString &msg) {
+            if (type == QtWarningMsg) {
+                std::lock_guard<std::mutex> lock(logMutex);
+                warnings.append(msg);
+            }
+            if (previous) {
+                previous(type, ctx, msg);
+            }
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+
+        // Ordinary runtime failures in Initialize, Render and healthy Shutdown are logged.
+        clearWarnings();
+        PluginHost initFail;
+        initFail.setDeviceId("virtual:init");
+        QVERIFY(initFail.load(plugin({}, "export function Initialize() { }",
+                                     "export function Initialize() { throw new Error('init boom'); }")));
+        QVERIFY(!initFail.initialize());
+        auto logged = takeWarnings();
+        QCOMPARE(logged.size(), 1);
+        QVERIFY2(logged.first().contains("virtual:init") && logged.first().contains("Initialize failed")
+                 && logged.first().contains("init boom"), qPrintable(logged.first()));
+
+        PluginHost renderFail;
+        renderFail.setDeviceId("virtual:render");
+        QVERIFY(renderFail.load(plugin({}, "export function Render() { }",
+                                       "export function Render() { throw new Error('render boom'); }")));
+        QVERIFY(renderFail.initialize());
+        QVERIFY(!renderFail.render({{0, 0, 0}, {0, 0, 0}}));
+        logged = takeWarnings();
+        QCOMPARE(logged.size(), 1);
+        QVERIFY2(logged.first().contains("virtual:render") && logged.first().contains("Render failed")
+                 && logged.first().contains("render boom"), qPrintable(logged.first()));
+
+        PluginHost shutdownFail;
+        shutdownFail.setDeviceId("virtual:shutdown");
+        QVERIFY(shutdownFail.load(plugin({}, "export function Shutdown(suspending) { }",
+                                         "export function Shutdown() { throw new Error('shutdown boom'); }")));
+        QVERIFY(shutdownFail.initialize());
+        QVERIFY(!shutdownFail.shutdown(false));
+        logged = takeWarnings();
+        QCOMPARE(logged.size(), 1);
+        QVERIFY2(logged.first().contains("virtual:shutdown") && logged.first().contains("Shutdown failed")
+                 && logged.first().contains("shutdown boom"), qPrintable(logged.first()));
+
+        // Budget expiry with zero bus operations reports 0 operations and slowest none.
+        PluginHost spinHost(nullptr, 30);
+        spinHost.setDeviceId("virtual:spin");
+        QVERIFY(spinHost.load(plugin({}, "export function Render() { }",
+                                     "export function Render() { while (true) {} }")));
+        QVERIFY(spinHost.initialize());
+        QVERIFY(!spinHost.render({{0, 0, 0}, {0, 0, 0}}));
+        logged = takeWarnings();
+        QCOMPARE(logged.size(), 1);
+        QVERIFY2(logged.first().contains("virtual:spin") && logged.first().contains("Render exceeded 30 ms budget")
+                 && logged.first().contains("bus operations 0") && logged.first().contains("slowest none"),
+                 qPrintable(logged.first()));
+
+        // Budget expiry while a bus write is still in progress counts that operation without payload bytes.
+        class SlowWriteTransport final : public Transport
+        {
+        public:
+            qint64 write(const QByteArray &bytes, QString *) override
+            {
+                QThread::msleep(80);
+                return bytes.size();
+            }
+            QByteArray read(int, int, QString *) override { return {}; }
+            qint64 sendFeatureReport(const QByteArray &bytes, QString *) override { return bytes.size(); }
+            QByteArray getFeatureReport(int, int, QString *) override { return {}; }
+        } slowTransport;
+        PluginHost slowHost(&slowTransport, 30);
+        slowHost.setDeviceId("virtual:slow");
+        QVERIFY(slowHost.load(plugin({}, "export function Render() { }",
+                                     "export function Render() { device.write([0xde, 0xad, 0xbe, 0xef], 4); }")));
+        QVERIFY(slowHost.initialize());
+        QVERIFY(!slowHost.render({{0, 0, 0}, {0, 0, 0}}));
+        logged = takeWarnings();
+        QCOMPARE(logged.size(), 1);
+        const QString slowLine = logged.first();
+        QVERIFY2(slowLine.contains("virtual:slow") && slowLine.contains("Render exceeded 30 ms budget")
+                 && slowLine.contains("bus operations 1"), qPrintable(slowLine));
+        const QRegularExpression slowRe(R"(elapsed (\d+) ms, bus operations 1, slowest write \((\d+) ms\))");
+        const auto match = slowRe.match(slowLine);
+        QVERIFY2(match.hasMatch(), qPrintable(slowLine));
+        QVERIFY2(match.captured(1).toInt() >= 70 && match.captured(2).toInt() >= 70, qPrintable(slowLine));
+        QVERIFY2(!slowLine.toLower().contains("dead"), qPrintable(slowLine));
+        QVERIFY2(!slowLine.toLower().contains("beef"), qPrintable(slowLine));
     }
 };
 

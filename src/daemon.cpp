@@ -694,6 +694,11 @@ void Daemon::setResumePolicy(int settleMs, const QList<int> &retryMs)
     m_devices->setResumePolicy(settleMs, retryMs);
 }
 
+void Daemon::setRecoveryPolicy(const QList<int> &retryMs, int healthyMs)
+{
+    m_devices->setRecoveryPolicy(retryMs, healthyMs);
+}
+
 void Daemon::wake()
 {
     m_quietFrames = 0;
@@ -746,7 +751,6 @@ void Daemon::renderFrame()
                 m_corrections[id].configure(values);
             }
             m_corrections[id].apply(colors);
-            m_devices->setFrame(id, colors);
             frames.insert(id, std::move(colors));
         }
     }
@@ -757,18 +761,30 @@ void Daemon::renderFrame()
     bool settled = true;
     QHash<QString, quint64> baselines;
     for (auto it = frames.cbegin(); it != frames.cend(); ++it) {
+        if (!m_quietFrames) {
+            // Replace queued old colors before taking the baseline.
+            m_devices->setFrame(it.key(), it.value());
+        }
         const auto rendered = m_devices->renderedFrames(it.key());
         const auto baseline = m_quietFrames == 0 ? rendered
             : m_settleBaselines.value(it.key(), rendered);
         baselines.insert(it.key(), baseline);
-        // setFrame has replaced any pending old colors, but one old Render may
-        // still be in progress. Exclude that completion from the settle run.
+        // One old Render may still be in progress when the new colors arrive.
+        // Exclude that completion from the settle run.
         settled &= rendered - baseline >= quint64(m_settleFrames) + 1;
     }
     // Only running devices retain baselines; wake() also resets unchanged colors.
     m_settleBaselines = std::move(baselines);
+    const bool settling = !m_frameSource && !m_renderer.animated()
+        && m_quietFrames >= m_settleFrames && settled;
+    bool drained = true;
+    if (m_quietFrames) {
+        for (auto it = frames.cbegin(); it != frames.cend(); ++it) {
+            drained &= m_devices->setFrame(it.key(), it.value(), settling);
+        }
+    }
     m_lastFrames = std::move(frames);
-    if (!m_frameSource && !m_renderer.animated() && m_quietFrames >= m_settleFrames && settled) {
+    if (settling && drained) {
         m_idle = true;
         m_refresh.start(m_refreshMs);
         return;
@@ -2369,12 +2385,15 @@ void Daemon::effectLoaded(bool editingActiveEffect)
 
 void Daemon::restoreDevices()
 {
-    QSet<QString> present;
+    QSet<QString> active;
     for (const auto &value : m_devices->devices()) {
         const auto device = value.toObject();
         const auto id = device.value("id").toString();
-        present.insert(id);
-        if (device.value("state") != "running" || m_restoredDevices.contains(id)) {
+        const auto state = device.value("state").toString();
+        if (state == "running" || state == "absent") {
+            active.insert(id);
+        }
+        if (state != "running" || m_restoredDevices.contains(id)) {
             continue;
         }
         m_restoredDevices.insert(id);
@@ -2393,7 +2412,8 @@ void Daemon::restoreDevices()
                 });
         }
     }
-    m_restoredDevices.intersect(present);
+    // Failed devices stay listed during recovery; drop them here so recovery restores parameters.
+    m_restoredDevices.intersect(active);
 }
 
 void Daemon::setSleepNotifier(SleepNotifier *notifier)

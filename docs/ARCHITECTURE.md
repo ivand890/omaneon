@@ -50,8 +50,12 @@ no `time` property, audio inputs, or `screen` property is static. Once every
 running device has been handed the same colors for 100 consecutive frames,
 and its plugin has completed 100 Render calls with them (a worker slower
 than the frame rate drops mailbox frames, so
-submissions alone do not count), the daemon stops rendering, sampling and
-feeding devices, and `status.idle` becomes true. Anything that can change the
+submissions alone do not count), the daemon drains outstanding mailbox work.
+A `Render` result of exactly `true` signals pending writes. The worker excludes
+that call from `renderedFrames` and the daemon supplies another frame even if a
+queued call started a keepalive just as the settle count was reached. When all
+passes finish, the daemon stops rendering, sampling and feeding devices, and
+`status.idle` becomes true. Anything that can change the
 output wakes it: an effect, color, theme, layout, output or device-parameter
 change, a device appearing, returning from `absent` or restarting, and resume
 from sleep. While idle it also wakes by itself every 60 seconds and runs another
@@ -518,7 +522,8 @@ DeviceManager lives on the daemon thread and publishes snapshots. Each matched
 endpoint has one worker QThread. That worker creates, uses and destroys its
 PluginHost, QJSEngine and transport. States are `starting`, `running`, `absent`
 and `failed`. An absent device stays listed with an empty error. Failed
-snapshots retain an error until unplug. IDs are `virtual:<index>` or
+snapshots retain an error until removal or successful SMBus recovery. Virtual
+and HID IDs are `virtual:<index>` and
 `hid:<four-digit-hex-vid>:<four-digit-hex-pid>:<USB-interface-topology>`.
 A device's display name, grid, LEDs and parameter values are published after
 initialization and whenever a lifecycle call or property update changes them.
@@ -536,10 +541,17 @@ error. Replug starts a separate worker; late snapshots cannot modify it.
 
 On shutdown all workers are stopped together, discard pending frames and call
 Shutdown on their own threads if initialized and healthy, including absent
-devices. SMBus also attempts one cleanup after a failed Initialize, with I/O
+devices. SMBus also attempts one cleanup after a failed Initialize or Render, with I/O
 blocked. Workers are joined before the enumerator or manager is destroyed. Each
 host has a persistent native watchdog independent of its event loop. Each JS
-call has a 1000 ms budget. Stops are checked between startup stages, so shutdown waits at most an active JS call
+call has a 1000 ms budget. The host checks the same steady-clock deadline when
+disarming the watchdog, so late native returns also fail if the watchdog thread
+has yet to wake. On budget expiry, the host logs one journal warning
+with the device, lifecycle call name, elapsed time, bus operation count
+(including any operation interrupted or in progress at expiry), and slowest
+operation kind and duration, without register addresses or payloads; ordinary
+runtime failures in Initialize, Render, and healthy Shutdown are also logged.
+Stops are checked between startup stages, so shutdown waits at most an active JS call
 plus Shutdown, normally within two seconds. A three-second join bound detects a
 violation of the native transport contract as a fatal internal error. The watchdog
 cannot preempt blocked C++; future transports must bound every native operation.
@@ -614,10 +626,11 @@ module/metadata loading, adapter argument construction and MatchAdapter are also
 guarded. Device/SMBus wrapper construction, parameter accessor definition,
 invocation/exception normalization and packet-type helpers use the same captured
 intrinsics and execute under a guard.
-Bus errors, exceptions and false results are ordinary absence; no device failure
-or retry loop results. Probes run off the main thread, serialized per adapter,
-at startup and after adapter-set changes. Unrelated HID changes do not repeat
-them. Unchanged live sessions survive adapter additions and removals untouched.
+During initial discovery, a probe error, exception or false result means the
+device is absent and triggers no retry. Probes run off the main thread,
+serialized per adapter, at startup, after adapter-set changes and during the
+bounded recovery described below. Unrelated HID changes do not repeat them.
+Unchanged live sessions survive adapter additions and removals untouched.
 One ownership registry reserves each stable (adapter, address) before a worker
 starts, covering both probing and the entire session. The worker's completion
 handler releases the reservation only after Shutdown, local destruction and a
@@ -641,9 +654,20 @@ Entry and shutdown each write the direct flag at 0x8020, then one transient appl
 (0x80A0 = 0x01); frames need no apply. A one-shot permission armed by the flag write
 allows only that immediately following apply. The persistent-save value 0xAA is
 never sent. One plugin gate enforces stage-specific operations, register ranges
-and values, including cleanup; a bus error ends write authority. If restoring the
+and values, including cleanup; a bus error ends write authority. On a fast bus,
+`Render` completes a pass in one call at the configured `updatesPerSecond`.
+After each successful pointer/data pair it records that LED in `lastFrame` and
+checks `Date.now()`. It stops after about 250 ms or if the clock moved backwards
+since the preceding reading. Checking after the pair guarantees progress even
+if the clock jumps. The next call continues from the saved LED index with the
+latest colors, independent of the rate limit for starting new passes. The
+60-call keepalive and perceptible-delta suppression still use frame counts.
+On host-refused cleanup (`error.code === "host_refused"`),
+`Shutdown` logs the refusal separately from a real bus error. If restoring the
 flag succeeds but the exit apply fails, the log warns that the card may stay on
-its last colors until the next power cycle.
+its last colors until the next power cycle. After a failed session the card can
+remain in direct mode, so a recovered session reads `0x8020 = 1` as its original
+value and restores that observed value on shutdown without guessing `0`.
 
 SmbusTransport exposes four bound operations through device.smbus. Every device
 on an adapter shares one backend and mutex, covering slave selection and one
@@ -671,6 +695,30 @@ more read-only identification probes, with delays of 1, 2, 4, 8, and 16 seconds
 between rounds. A retry can reopen the backend on a route with no active worker
 to recover from a failed open or a timeout. A new suspend cancels both timers and
 preserves missing device IDs for the next resume.
+
+An SMBus device that completed `Initialize` and later fails at runtime gets
+up to five retries after delays of 1, 2, 4, 8 and 16 seconds by default.
+The manager waits for the previous worker to exit completely and release
+its ownership reservation (`m_smbusOwners`, respecting `m_smbusBlocked`).
+It tries the adapter lock without waiting. A busy lock or detached helper
+still in flight consumes one attempt. Otherwise a fresh worker runs
+`MatchAdapter`, `Probe`, then `Initialize`.
+
+The enumerator tracks retiring adapters across suspend and route changes.
+Before probing, a worker rechecks the helper under the adapter lock and can
+reopen an unused backend. Once a timed-out helper retires, the next operation
+from a fresh probe or an already identified sibling replaces the failed
+backend under the same lock. Healthy shared backends stay open. The session
+that timed out cannot use a replacement, even if its plugin caught the error.
+
+The device stays listed as `failed` with its failure reason through retries,
+including a failed recovery `Probe`. To prevent unbounded retry loops on
+flapping hardware, the retry allowance refills only after 60 seconds of
+sustained healthy operation. Devices that never completed `Initialize` are not
+retried. Suspend, shutdown, adapter removal, and adapter changes cancel or
+supersede pending retries. When recovery succeeds, the daemon restores saved
+device parameters and wakes from idle so current colors return even on a static
+effect.
 
 SMBus defaults to enabled. `OMANEON_SMBUS=0` or `{"smbus":false}` in
 `<config dir>/config.json` disables construction of the SMBus enumerator, so no

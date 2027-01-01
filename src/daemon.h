@@ -45,6 +45,7 @@ public:
     void setScreenSource(std::unique_ptr<ScreenSource> source);
     void setIdlePolicy(int settleFrames, int refreshMs);
     void setResumePolicy(int settleMs, const QList<int> &retryMs);
+    void setRecoveryPolicy(const QList<int> &retryMs, int healthyMs);
     void setConflictProcRoot(const QString &root) { m_conflicts.setProcRoot(root); }
     void setSleepNotifier(SleepNotifier *notifier);
 
