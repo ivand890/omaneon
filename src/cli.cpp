@@ -66,6 +66,83 @@ Cli::Options Cli::parse(const QStringList &arguments)
         }
         return result;
     }
+    if (result.command == Command::Effects) {
+        QStringList words;
+        bool positional = false;
+        bool usedSeparator = false;
+        bool hasAs = false;
+        for (int i = 1; i < arguments.size(); ++i) {
+            const auto &argument = arguments[i];
+            if (positional || !argument.startsWith('-')) {
+                words.append(argument);
+            } else if (argument == "--") {
+                positional = true;
+                usedSeparator = true;
+            } else if (argument == "--json" && !result.json) {
+                result.json = true;
+            } else if (argument == "--replace" && !result.replace) {
+                result.replace = true;
+            } else if (argument == "--trust" && !result.trust) {
+                result.trust = true;
+            } else if (argument == "--as" && !hasAs && i + 1 < arguments.size()) {
+                hasAs = true;
+                result.effectAs = arguments[++i];
+            } else {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Unexpected argument: %1").arg(argument);
+                return result;
+            }
+        }
+        if (words.isEmpty()) {
+            if (result.replace || result.trust || hasAs || usedSeparator) {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Invalid effects command. See omaneon --help.");
+                return result;
+            }
+            result.effectsAction = EffectsAction::List;
+            return result;
+        }
+        const QString action = words.takeFirst();
+        if (action == "import") {
+            if (words.size() != 1) {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Invalid effects command. See omaneon --help.");
+                return result;
+            }
+            if (hasAs && result.effectAs.isEmpty()) {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Expected effect id after --as.");
+                return result;
+            }
+            result.effectsAction = EffectsAction::Import;
+            result.effectFile = words.first();
+            return result;
+        }
+        if (action == "export") {
+            if (words.size() != 2 || result.trust || hasAs) {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Invalid effects command. See omaneon --help.");
+                return result;
+            }
+            result.effectsAction = EffectsAction::Export;
+            result.effect = words.first();
+            result.effectFile = words.last();
+            return result;
+        }
+        if (action == "delete") {
+            if (words.size() != 1 || result.replace || result.trust || hasAs) {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Invalid effects command. See omaneon --help.");
+                return result;
+            }
+            result.effectsAction = EffectsAction::Delete;
+            result.effect = words.first();
+            return result;
+        }
+        result.command = Command::Error;
+        result.error = QCoreApplication::translate("Cli", "Unexpected argument: %1").arg(action);
+        return result;
+    }
     for (int i = 1; i < arguments.size(); ++i) {
         const auto &argument = arguments[i];
         const bool jsonCommand = result.command == Command::Doctor || result.command == Command::Status
