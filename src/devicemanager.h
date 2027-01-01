@@ -32,9 +32,11 @@ public:
     void suspend();
     void resume();
     void setResumePolicy(int settleMs, const QList<int> &retryMs);
+    void setRecoveryPolicy(const QList<int> &retryMs, int healthyMs);
     QJsonArray devices() const;
     QJsonArray plugins() const;
-    void setFrame(const QString &id, const QList<QRgb> &colors);
+    // While settling, finish outstanding mailbox work and report when the device can idle.
+    bool setFrame(const QString &id, const QList<QRgb> &colors, bool settling = false);
     // Only completed mailbox frames advance static settling.
     quint64 renderedFrames(const QString &id) const;
     void setProperty(const QString &id, const QString &name, const QVariant &value, PropertyReply reply);
@@ -47,8 +49,25 @@ private:
     struct Device {
         DeviceWorker *worker = nullptr;
         QJsonObject snapshot;
+        bool everInitialized = false;
+    };
+    struct SmbusRecovery {
+        QJsonObject failedSnapshot;
+        qsizetype attemptsUsed = 0;
+        bool pending = false;
+        bool activeAttempt = false;
+        QTimer *retryTimer = nullptr;
+        QTimer *healthyTimer = nullptr;
     };
     void discover(const QSet<QString> *retryIds = nullptr);
+    void startWorker(const DeviceEndpoint &endpoint, const QList<DevicePlugin> &matching,
+                     bool recovery = false);
+    void onWorkerUpdated(const QString &id, DeviceWorker *worker, const QJsonObject &value);
+    SmbusRecovery &ensureSmbusRecovery(const QString &id);
+    void scheduleSmbusRecovery(const QString &id);
+    void retrySmbusRecovery(const QString &id);
+    void cancelSmbusRecovery(const QString &id);
+    void clearSmbusRecovery();
     void finishResume();
     void scheduleSmbusRetry();
     void retrySmbus();
@@ -72,6 +91,9 @@ private:
     QList<int> m_smbusRetryMs{1000, 2000, 4000, 8000, 16000};
     qsizetype m_nextSmbusRetry = 0;
     QSet<QString> m_resumeMissing;
+    QMap<QString, SmbusRecovery> m_smbusRecovery;
+    QList<int> m_smbusRecoveryRetryMs{1000, 2000, 4000, 8000, 16000};
+    int m_smbusRecoveryHealthyMs = 60000;
     struct PendingProperty {
         DeviceWorker *worker = nullptr;
         PropertyReply callback;

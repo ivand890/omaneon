@@ -17,6 +17,9 @@ export function Addresses() {
     return [0x67];
 }
 
+// Leave room in the 1000 ms budget for a final pointer/data pair of up to 250 ms each.
+const CHUNK_MS = 250;
+
 let adapterName = "";
 let stage = "probe";
 let failed = false;
@@ -27,6 +30,9 @@ let count = 1;
 let countValidated = false;
 let originalDirect = null;
 let lastFrame = null;
+let passActive = false;
+let passCursor = 0;
+let passFull = false;
 let callsSinceFull = 0;
 let cadenceCredit = 1;
 let stableCalls = 0;
@@ -153,6 +159,9 @@ function busOperation(operation, value, probeBus) {
         applyPending = false;
         pointer = null;
         lastFrame = null;
+        passActive = false;
+        passCursor = 0;
+        passFull = false;
         throw error;
     }
 }
@@ -247,6 +256,58 @@ export function Initialize() {
     }
 }
 
+function startPass(full) {
+    passActive = true;
+    passCursor = 0;
+    passFull = full;
+    if (full) {
+        callsSinceFull = 0;
+    }
+}
+
+function writePassChunk() {
+    const started = Date.now();
+    let previous = started;
+    while (passCursor < count) {
+        const led = passCursor++;
+        const base = 3 * led;
+        const unwritten = lastFrame[base] === undefined;
+        let different = unwritten;
+        let perceptible = unwritten;
+        if (!unwritten) {
+            for (let channel = 0; channel < 3; ++channel) {
+                const delta = Math.abs(candidate[base + channel] - lastFrame[base + channel]);
+                different = different || delta !== 0;
+                perceptible = perceptible || delta > 2;
+            }
+        }
+        if (passFull || perceptible || (different && stableCalls >= 15)) {
+            block[0] = candidate[base];
+            block[1] = candidate[base + 2];
+            block[2] = candidate[base + 1];
+            busOperation("pointer", 0x8100 + base);
+            busOperation("block", block);
+            // Suppressed deltas must accumulate against the last successful LED write.
+            for (let channel = 0; channel < 3; ++channel) {
+                lastFrame[base + channel] = candidate[base + channel];
+            }
+            // Check only after a whole LED so even a clock step cannot stop progress.
+            // A backwards step can still leave the clock ahead of the starting time.
+            const now = Date.now();
+            if (now < previous || now - started >= CHUNK_MS) {
+                break;
+            }
+            previous = now;
+        }
+    }
+    if (passCursor >= count) {
+        passActive = false;
+        passCursor = 0;
+        passFull = false;
+    }
+    return passActive;
+}
+
 export function Render() {
     if (failed || stage !== "owned") {
         return;
@@ -262,45 +323,32 @@ export function Render() {
             candidate[channel] = colors[channel];
         }
         stableCalls = stable ? Math.min(stableCalls + 1, 15) : 1;
-        // The API supplies no clock: the daemon's 30 Render calls/s make 60 calls a 2-second keepalive.
-        // Parameter changes apply here immediately, including while a newer candidate is pending.
+        // Pace passes by Render calls so wall-clock adjustments cannot postpone a keepalive.
         ++callsSinceFull;
-        // Cap credit so idle content cannot bank a burst; tolerate floating point roundoff.
-        cadenceCredit = Math.min(1, cadenceCredit) + (lastFrame !== null ? updatesPerSecond / 30 : 0);
-        if (lastFrame !== null && cadenceCredit < 1 - 1e-9) {
-            return;
-        }
-        cadenceCredit = Math.max(0, cadenceCredit - 1);
-        const full = lastFrame === null || callsSinceFull >= 60;
         if (lastFrame === null) {
             lastFrame = new Array(colors.length);
+            cadenceCredit = 0;
+            startPass(true);
+            return writePassChunk();
         }
-        for (let led = 0; led < count; ++led) {
-            const base = 3 * led;
-            let different = false;
-            let perceptible = false;
-            for (let channel = 0; channel < 3; ++channel) {
-                const delta = Math.abs(candidate[base + channel] - lastFrame[base + channel]);
-                different = different || delta !== 0;
-                perceptible = perceptible || delta > 2;
-            }
-            if (full || perceptible || (different && stableCalls >= 15)) {
-                block[0] = candidate[base];
-                block[1] = candidate[base + 2];
-                block[2] = candidate[base + 1];
-                busOperation("pointer", 0x8100 + base);
-                busOperation("block", block);
-                // Suppressed deltas must accumulate against the last successful LED write.
-                for (let channel = 0; channel < 3; ++channel) {
-                    lastFrame[base + channel] = candidate[base + channel];
-                }
-            }
+        // Accumulate at most one pass of credit while waiting or finishing a split pass.
+        if (cadenceCredit < 1 - 1e-9) {
+            cadenceCredit += updatesPerSecond / 30;
         }
-        if (full) {
-            callsSinceFull = 0;
+        if (passActive) {
+            cadenceCredit = Math.min(1, cadenceCredit);
+            return writePassChunk();
+        }
+        if (cadenceCredit >= 1 - 1e-9) {
+            cadenceCredit = Math.max(0, cadenceCredit - 1);
+            startPass(callsSinceFull >= 60);
+            return writePassChunk();
         }
     } catch (error) {
         lastFrame = null;
+        passActive = false;
+        passCursor = 0;
+        passFull = false;
         failed = true;
         throw error;
     }
@@ -324,15 +372,21 @@ export function Shutdown(systemSuspending) {
         }
     } catch (error) {
         failed = true;
+        const refused = error && error.code === "host_refused";
         device.log(restored
             ? "Aura GPU shutdown: exit apply failed; the card may stay on its last colors"
                 + " until the next power cycle"
-            : "Aura GPU shutdown: restoration not written (bus error)");
+            : refused
+                ? "Aura GPU shutdown: restoration not written (refused by host)"
+                : "Aura GPU shutdown: restoration not written (bus error)");
         throw error;
     } finally {
         stage = "released";
         applyPending = false;
         pointer = null;
         lastFrame = null;
+        passActive = false;
+        passCursor = 0;
+        passFull = false;
     }
 }

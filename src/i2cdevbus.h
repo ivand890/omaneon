@@ -16,6 +16,7 @@ public:
     explicit I2cDevBus(const QString &node);
     I2cDevBus(const QString &node, SystemCalls calls, int timeoutMs = 250);
     ~I2cDevBus() override;
+    State state() const override;
     SmbusResult readByteData(int address, int command) override;
     SmbusResult writeByteData(int address, int command, int value) override;
     SmbusResult writeWordData(int address, int command, int word) override;

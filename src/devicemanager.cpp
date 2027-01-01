@@ -104,13 +104,25 @@ public:
         m_ready.notify_one();
     }
 
-    void frame(const QList<QRgb> &colors)
+    bool frame(const QList<QRgb> &colors, bool settling)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (!m_stopping && !m_absent) {
-            m_frame = colors;
-            m_ready.notify_one();
+        if (m_stopping || m_absent) {
+            return true;
         }
+        if (settling) {
+            // A queued or in-flight call can start another keepalive just as the
+            // daemon reaches its target. Drain it before deciding to stop.
+            if (m_frame || m_rendering) {
+                return false;
+            }
+            if (!m_pendingWrites) {
+                return true;
+            }
+        }
+        m_frame = colors;
+        m_ready.notify_one();
+        return false;
     }
 
     quint64 renderedFrames() const
@@ -150,6 +162,7 @@ protected:
                 return;
             }
             host = std::make_unique<PluginHost>();
+            host->setDeviceId(m_endpoint.id());
             bool accepted = true;
             ok = host->load(plugin.path);
             if (m_endpoint.bus == "smbus") {
@@ -179,7 +192,7 @@ protected:
                     while (bus && !lock.owns_lock() && !stopping()) {
                         lock = bus->probeLock();
                     }
-                    if (lock.owns_lock() && !stopping()) {
+                    if (lock.owns_lock() && !stopping() && bus->prepareProbe()) {
                         host->attachTransport(transport.get());
                         identified = host->probeSmbus();
                     }
@@ -206,8 +219,9 @@ protected:
             qInfo().noquote() << m_endpoint.id() + ":" << message;
         });
         if (!ok) {
-            emit updated(snapshot(m_endpoint.id(), selected, nullptr, "failed",
-                                  error.isEmpty() ? device.error() : error));
+            const QString reason = error.isEmpty() ? device.error() : error;
+            qWarning().noquote() << tr("%1: failed to start device: %2").arg(m_endpoint.id(), reason);
+            emit updated(snapshot(m_endpoint.id(), selected, nullptr, "failed", reason));
             return;
         }
         if (stopping()) {
@@ -275,6 +289,7 @@ protected:
                     // Even at the deadline, deliver a waiting frame only once.
                     colors.swap(m_frame);
                     fromMailbox = true;
+                    m_rendering = true;
                 } else {
                     colors = lastColors;
                 }
@@ -295,15 +310,18 @@ protected:
                     colors->resize(ledCount, qRgb(0, 0, 0));
                 }
                 // A layout update can overtake a pending frame. Drop that stale frame.
+                bool pendingWrites = false;
                 if (colors->size() == ledCount) {
-                    ok = device.renderFrame(*colors) && !device.failed();
+                    ok = device.renderFrame(*colors, &pendingWrites) && !device.failed();
                     const auto completedAt = Clock::now();
                     if (ok) {
                         // Settle counts only mailbox completions: repeating old colors
                         // must not advance the daemon's run for a newly submitted frame.
                         if (fromMailbox) {
                             lastColors = *colors;
-                            m_renderedFrames.fetch_add(1, std::memory_order_relaxed);
+                            if (!pendingWrites) {
+                                m_renderedFrames.fetch_add(1, std::memory_order_relaxed);
+                            }
                         }
                         if (device.absent()) {
                             renderDeadline = completedAt + pollInterval;
@@ -317,6 +335,11 @@ protected:
                 } else if (lastColors.size() != ledCount) {
                     // A changed LED count needs a fresh sample, not an old-layout refresh.
                     renderDeadline.reset();
+                }
+                if (fromMailbox) {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_pendingWrites = pendingWrites;
+                    m_rendering = false;
                 }
                 // A poll wakes the daemon only if the device recovers or fails.
                 if (!polling || !ok || !device.absent()) {
@@ -352,6 +375,8 @@ private:
     std::optional<QList<QRgb>> m_frame;
     std::deque<Property> m_properties;
     std::atomic<quint64> m_renderedFrames{0};
+    bool m_rendering = false;
+    bool m_pendingWrites = false;
     bool m_absent = false;
     bool m_stopping = false;
     bool m_suspending = false;
@@ -500,48 +525,7 @@ void DeviceManager::discover(const QSet<QString> *retryIds)
             }
         }
         if (!matching.isEmpty()) {
-            const auto &plugin = matching.first();
-            if (endpoint.bus == "smbus") {
-                m_smbusSeen.insert(id);
-            }
-            auto *worker = new DeviceWorker(m_enumerator, endpoint, matching);
-            m_workers.insert(worker);
-            if (endpoint.bus == "smbus") {
-                Q_ASSERT(!m_smbusOwners.contains(id));
-                m_smbusOwners.insert(id, worker);
-                if (m_resumeMissing.contains(id)) {
-                    m_smbusRetry.stop();
-                }
-            }
-            m_devices.insert(id, {worker, snapshot(id, plugin, nullptr, "starting")});
-            connect(worker, &DeviceWorker::updated, this, [this, id, worker](const QJsonObject &value) {
-                if (!m_devices.contains(id) || m_devices[id].worker != worker) {
-                    return;
-                }
-                if (value.isEmpty()) {
-                    remove(id);
-                } else {
-                    m_devices[id].snapshot = value;
-                    if (m_resumeMissing.remove(id)) {
-                        if (m_nextSmbusRetry > 0) {
-                            qInfo().noquote() << tr("SMBus device found on resume retry: %1").arg(id);
-                        }
-                        scheduleSmbusRetry();
-                    }
-                }
-                emit changed();
-            });
-            connect(worker, &DeviceWorker::propertyDone, this,
-                    [this](quint64 ticket, const QString &code, const QString &message) {
-                auto reply = m_replies.take(ticket).callback;
-                if (reply) {
-                    reply(code, message);
-                }
-            });
-            connect(worker, &QThread::finished, this, [this, id, worker] {
-                finishWorker(id, worker);
-            });
-            worker->start();
+            startWorker(endpoint, matching);
         }
     }
     const auto ids = m_devices.keys();
@@ -552,6 +536,250 @@ void DeviceManager::discover(const QSet<QString> *retryIds)
     }
     scheduleSmbusRetry();
     emit changed();
+}
+
+void DeviceManager::startWorker(const DeviceEndpoint &endpoint,
+                                const QList<DevicePlugin> &matching, bool recovery)
+{
+    const QString id = endpoint.id();
+    const auto &plugin = matching.first();
+    if (endpoint.bus == "smbus" && !recovery) {
+        m_smbusSeen.insert(id);
+    }
+    auto *worker = new DeviceWorker(m_enumerator, endpoint, matching);
+    m_workers.insert(worker);
+    if (endpoint.bus == "smbus") {
+        Q_ASSERT(!m_smbusOwners.contains(id));
+        m_smbusOwners.insert(id, worker);
+        if (m_resumeMissing.contains(id)) {
+            m_smbusRetry.stop();
+        }
+    }
+    if (recovery) {
+        Q_ASSERT(m_devices.contains(id));
+        // Keep the failed snapshot visible until the fresh session succeeds.
+        m_devices[id].worker = worker;
+    } else {
+        m_devices.insert(id, {worker, snapshot(id, plugin, nullptr, "starting"), false});
+    }
+    connect(worker, &DeviceWorker::updated, this, [this, id, worker](const QJsonObject &value) {
+        onWorkerUpdated(id, worker, value);
+    });
+    connect(worker, &DeviceWorker::propertyDone, this,
+            [this](quint64 ticket, const QString &code, const QString &message) {
+        auto reply = m_replies.take(ticket).callback;
+        if (reply) {
+            reply(code, message);
+        }
+    });
+    connect(worker, &QThread::finished, this, [this, id, worker] {
+        finishWorker(id, worker);
+    });
+    worker->start();
+}
+
+void DeviceManager::onWorkerUpdated(const QString &id, DeviceWorker *worker,
+                                    const QJsonObject &value)
+{
+    if (!m_devices.contains(id) || m_devices[id].worker != worker) {
+        return;
+    }
+    auto recoveryIt = m_smbusRecovery.find(id);
+    const bool recovering = recoveryIt != m_smbusRecovery.end() && recoveryIt->activeAttempt;
+    if (value.isEmpty()) {
+        if (recovering) {
+            // A failed recovery probe keeps the failed device and its reason listed.
+            recoveryIt->activeAttempt = false;
+            m_devices[id].snapshot = recoveryIt->failedSnapshot;
+            if (recoveryIt->attemptsUsed < m_smbusRecoveryRetryMs.size()) {
+                recoveryIt->pending = true;
+            } else {
+                qWarning().noquote() << tr("SMBus recovery retries exhausted: %1").arg(id);
+                cancelSmbusRecovery(id);
+            }
+            return;
+        }
+        remove(id);
+        emit changed();
+        return;
+    }
+    const QString state = value.value("state").toString();
+    m_devices[id].snapshot = value;
+    // Any reported state means Probe matched, even if Initialize then failed.
+    if (m_resumeMissing.remove(id)) {
+        if (m_nextSmbusRetry > 0) {
+            qInfo().noquote() << tr("SMBus device found on resume retry: %1").arg(id);
+        }
+        scheduleSmbusRetry();
+    }
+    if (state == "running" || state == "absent") {
+        m_devices[id].everInitialized = true;
+        if (recovering) {
+            recoveryIt->activeAttempt = false;
+            recoveryIt->pending = false;
+            recoveryIt->failedSnapshot = {};
+            recoveryIt->healthyTimer->start(m_smbusRecoveryHealthyMs);
+            qInfo().noquote() << tr("SMBus device recovered: %1").arg(id);
+        }
+    } else if (state == "failed") {
+        // Retry only SMBus devices that completed Initialize before failing.
+        if (id.startsWith("smbus:") && !m_suspended && !m_stopping && !m_smbusBlocked.contains(id)
+            && (m_devices[id].everInitialized || recovering)) {
+            auto &recovery = ensureSmbusRecovery(id);
+            recovery.healthyTimer->stop();
+            recovery.retryTimer->stop();
+            recovery.activeAttempt = false;
+            recovery.failedSnapshot = value;
+            if (recovery.attemptsUsed < m_smbusRecoveryRetryMs.size()) {
+                recovery.pending = true;
+            } else {
+                if (!m_smbusRecoveryRetryMs.isEmpty()) {
+                    qWarning().noquote() << tr("SMBus recovery retries exhausted: %1").arg(id);
+                }
+                cancelSmbusRecovery(id);
+            }
+        }
+    }
+    emit changed();
+}
+
+DeviceManager::SmbusRecovery &DeviceManager::ensureSmbusRecovery(const QString &id)
+{
+    auto it = m_smbusRecovery.find(id);
+    if (it != m_smbusRecovery.end()) {
+        return *it;
+    }
+    auto &recovery = m_smbusRecovery[id];
+    recovery.retryTimer = new QTimer(this);
+    recovery.retryTimer->setSingleShot(true);
+    recovery.retryTimer->setTimerType(Qt::PreciseTimer);
+    connect(recovery.retryTimer, &QTimer::timeout, this, [this, id] {
+        retrySmbusRecovery(id);
+    });
+    recovery.healthyTimer = new QTimer(this);
+    recovery.healthyTimer->setSingleShot(true);
+    recovery.healthyTimer->setTimerType(Qt::PreciseTimer);
+    connect(recovery.healthyTimer, &QTimer::timeout, this, [this, id] {
+        const auto dev = m_devices.constFind(id);
+        if (dev != m_devices.cend()) {
+            const auto state = dev->snapshot.value("state").toString();
+            if (state == "running" || state == "absent") {
+                cancelSmbusRecovery(id);
+            }
+        }
+    });
+    return recovery;
+}
+
+void DeviceManager::scheduleSmbusRecovery(const QString &id)
+{
+    if (m_suspended || m_stopping || m_smbusBlocked.contains(id) || m_smbusOwners.contains(id)) {
+        return;
+    }
+    auto it = m_smbusRecovery.find(id);
+    if (it == m_smbusRecovery.end() || !it->pending || it->activeAttempt
+        || it->retryTimer->isActive()) {
+        return;
+    }
+    if (it->attemptsUsed >= m_smbusRecoveryRetryMs.size()) {
+        qWarning().noquote() << tr("SMBus recovery retries exhausted: %1").arg(id);
+        cancelSmbusRecovery(id);
+        return;
+    }
+    it->retryTimer->start(qMax(0, m_smbusRecoveryRetryMs[it->attemptsUsed]));
+}
+
+void DeviceManager::retrySmbusRecovery(const QString &id)
+{
+    if (!m_started || m_stopping || m_suspended || m_smbusBlocked.contains(id)
+        || m_smbusOwners.contains(id)) {
+        return;
+    }
+    auto it = m_smbusRecovery.find(id);
+    if (it == m_smbusRecovery.end() || !it->pending || it->activeAttempt) {
+        return;
+    }
+    if (!m_devices.contains(id) || it->attemptsUsed >= m_smbusRecoveryRetryMs.size()) {
+        cancelSmbusRecovery(id);
+        return;
+    }
+    std::optional<DeviceEndpoint> target;
+    QList<DevicePlugin> matching;
+    for (const auto &endpoint : m_enumerator->endpoints()) {
+        if (endpoint.bus != "smbus") {
+            continue;
+        }
+        QSet<int> addresses;
+        for (const auto &plugin : m_plugins) {
+            if (plugin.metadata.type == "smbus") {
+                for (int address : plugin.metadata.addresses) {
+                    addresses.insert(address);
+                }
+            }
+        }
+        for (int address : addresses) {
+            auto bound = endpoint;
+            bound.address = address;
+            if (bound.id() != id) {
+                continue;
+            }
+            target = bound;
+            for (const auto &plugin : m_plugins) {
+                if (plugin.metadata.type == "smbus" && plugin.metadata.addresses.contains(address)) {
+                    matching.append(plugin);
+                }
+            }
+            break;
+        }
+        if (target) {
+            break;
+        }
+    }
+    if (!target || matching.isEmpty()) {
+        cancelSmbusRecovery(id);
+        return;
+    }
+    ++it->attemptsUsed;
+    const QString prefix = "smbus:" + target->path + ":0x";
+    const auto onAdapter = [&prefix](const QString &ownerId) { return ownerId.startsWith(prefix); };
+    const bool unused = std::none_of(m_smbusOwners.keyBegin(), m_smbusOwners.keyEnd(), onAdapter);
+    for (auto *bus : smbusEnumerators(m_enumerator)) {
+        if (!bus->prepareRecovery(target->path, unused)) {
+            qInfo().noquote() << tr("Skipping SMBus recovery attempt (%1/%2), adapter busy: %3")
+                .arg(it->attemptsUsed).arg(m_smbusRecoveryRetryMs.size()).arg(id);
+            scheduleSmbusRecovery(id);
+            return;
+        }
+    }
+    it->pending = false;
+    it->activeAttempt = true;
+    qInfo().noquote() << tr("Retrying SMBus device (%1/%2): %3")
+        .arg(it->attemptsUsed).arg(m_smbusRecoveryRetryMs.size()).arg(id);
+    startWorker(*target, matching, true);
+}
+
+void DeviceManager::cancelSmbusRecovery(const QString &id)
+{
+    auto it = m_smbusRecovery.find(id);
+    if (it == m_smbusRecovery.end()) {
+        return;
+    }
+    for (auto *timer : {it->retryTimer, it->healthyTimer}) {
+        if (timer) {
+            timer->stop();
+            timer->disconnect(this);
+            timer->deleteLater();
+        }
+    }
+    m_smbusRecovery.erase(it);
+}
+
+void DeviceManager::clearSmbusRecovery()
+{
+    const auto ids = m_smbusRecovery.keys();
+    for (const auto &id : ids) {
+        cancelSmbusRecovery(id);
+    }
 }
 
 void DeviceManager::finishWorker(const QString &id, DeviceWorker *worker)
@@ -601,6 +829,7 @@ void DeviceManager::finishWorker(const QString &id, DeviceWorker *worker)
             discover();
         }
         scheduleSmbusRetry();
+        scheduleSmbusRecovery(id);
     }
 }
 
@@ -623,6 +852,7 @@ void DeviceManager::stopWorker(DeviceWorker *worker, bool suspending)
 
 void DeviceManager::remove(const QString &id)
 {
+    cancelSmbusRecovery(id);
     const auto device = m_devices.take(id);
     if (m_workers.contains(device.worker)) {
         stopWorker(device.worker);
@@ -637,6 +867,7 @@ void DeviceManager::shutdown()
     m_stopping = true;
     m_resumeSettle.stop();
     m_smbusRetry.stop();
+    clearSmbusRecovery();
     for (auto *worker : m_workers) {
         worker->stop();
     }
@@ -674,13 +905,14 @@ QJsonArray DeviceManager::plugins() const
     return m_pluginList;
 }
 
-void DeviceManager::setFrame(const QString &id, const QList<QRgb> &colors)
+bool DeviceManager::setFrame(const QString &id, const QList<QRgb> &colors, bool settling)
 {
     const auto it = m_devices.constFind(id);
     if (it != m_devices.cend() && m_workers.contains(it->worker)
         && it->snapshot.value("state") == "running") {
-        it->worker->frame(colors);
+        return it->worker->frame(colors, settling);
     }
+    return true;
 }
 
 quint64 DeviceManager::renderedFrames(const QString &id) const
@@ -724,6 +956,7 @@ void DeviceManager::suspend()
 {
     m_resumeSettle.stop();
     m_smbusRetry.stop();
+    clearSmbusRecovery();
     m_resumePending = false;
     m_suspended = true;
     // Keep missing IDs from a resume interrupted by another sleep.
@@ -753,6 +986,12 @@ void DeviceManager::setResumePolicy(int settleMs, const QList<int> &retryMs)
 {
     m_resumeSettle.setInterval(qMax(0, settleMs));
     m_smbusRetryMs = retryMs;
+}
+
+void DeviceManager::setRecoveryPolicy(const QList<int> &retryMs, int healthyMs)
+{
+    m_smbusRecoveryRetryMs = retryMs;
+    m_smbusRecoveryHealthyMs = qMax(0, healthyMs);
 }
 
 void DeviceManager::finishResume()
@@ -819,7 +1058,9 @@ void DeviceManager::retrySmbus()
         // A rescan can synchronously announce a route change before this round is issued.
         const QScopedValueRollback rescanning(m_rescanningSmbus, true);
         for (auto *bus : smbusEnumerators(m_enumerator)) {
-            bus->resetUnusedBackends(paths);
+            for (const auto &path : paths) {
+                bus->prepareRecovery(path, true);
+            }
             bus->rescan();
         }
     }

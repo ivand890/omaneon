@@ -22,10 +22,11 @@ public:
     quint64 connectionGeneration(const QString &path) const;
     // Call only after all pre-suspend workers have ended.
     void invalidateBackends();
-    // The manager has joined all workers on these routes.
-    void resetUnusedBackends(const QSet<QString> &paths);
+    // The daemon must never wait for an adapter or a timed-out helper.
+    bool prepareRecovery(const QString &path, bool unused);
 
 private:
+    void retire(const QString &path, const std::shared_ptr<SmbusAdapter> &adapter);
     quint64 m_generation = 0;
     QString m_sysRoot;
     QString m_devRoot;
@@ -35,4 +36,5 @@ private:
     mutable QMutex m_mutex;
     QList<DeviceEndpoint> m_endpoints;
     QMap<QString, std::shared_ptr<SmbusAdapter>> m_adapters;
+    QMap<QString, std::shared_ptr<SmbusAdapter>> m_retiring;
 };

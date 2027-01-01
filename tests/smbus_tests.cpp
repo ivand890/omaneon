@@ -12,8 +12,10 @@
 #include <QJsonArray>
 #include <QSignalSpy>
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -195,6 +197,32 @@ struct SessionExit {
     {
         QThread::msleep(40);
         *ended = true;
+    }
+};
+
+// A short retry can finish between two QTRY polls. Record the actual transition
+// on the manager thread so the tests can also measure the backoff from that point.
+struct FailureLog : QObject {
+    QList<std::chrono::steady_clock::time_point> times;
+    QString error;
+    bool failed = false;
+
+    FailureLog(DeviceManager &manager, const QString &id)
+    {
+        connect(&manager, &DeviceManager::changed, this, [this, &manager, id] {
+            for (const auto &entry : manager.devices()) {
+                const auto device = entry.toObject();
+                if (device.value("id") == id) {
+                    const bool nowFailed = device.value("state") == "failed";
+                    if (nowFailed && !failed) {
+                        times.append(std::chrono::steady_clock::now());
+                        error = device.value("error").toString();
+                    }
+                    failed = nowFailed;
+                    return;
+                }
+            }
+        });
     }
 };
 
@@ -1152,6 +1180,33 @@ private slots:
         }
     }
 
+    void resumeInitializeFailureEndsRetries()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1, 1);")).isEmpty());
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        manager.setResumePolicy(20, {15, 30});
+        QSignalSpy suspended(&manager, &DeviceManager::suspended);
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+        manager.suspend();
+        QTRY_COMPARE(suspended.size(), 1);
+
+        // Probe matches after resume, so the device is no longer missing when Initialize fails.
+        tree.bus->replies.assign({{true, 0x42, {}}, {false, 0, "NACK"}});
+        QTest::failOnWarning(QRegularExpression("SMBus resume retries exhausted"));
+        manager.resume();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("failed"));
+        QTest::qWait(120);
+        QCOMPARE(tree.bus->transactions().size(), 4);
+        manager.shutdown();
+    }
+
     void newSuspendCancelsSmbusRetries()
     {
         Tree tree;
@@ -1573,6 +1628,876 @@ private slots:
         state->changed.notify_one();
         QTRY_COMPARE(state->closed.load(), 1);
         QCOMPARE(state->transfers.load(), 1);
+    }
+
+    void runtimeRecoveryWaitsForDetachedIoctl_data()
+    {
+        QTest::addColumn<bool>("sibling");
+        QTest::addColumn<bool>("exhaust");
+        QTest::addColumn<bool>("resume");
+        QTest::addColumn<bool>("siblingFirst");
+        QTest::newRow("retired") << false << false << false << false;
+        QTest::newRow("shared-adapter") << true << false << false << false;
+        QTest::newRow("sibling-first") << true << false << false << true;
+        QTest::newRow("still-blocked") << false << true << false << false;
+        QTest::newRow("suspend") << false << false << true << false;
+    }
+
+    void runtimeRecoveryWaitsForDetachedIoctl()
+    {
+        QFETCH(bool, sibling);
+        QFETCH(bool, exhaust);
+        QFETCH(bool, resume);
+        QFETCH(bool, siblingFirst);
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1, 1);",
+            "device.smbus.writeByteData(2, device.colors()[0]);", {},
+            "return true;", sibling ? "[0x67, 0x68]" : "[0x67]")).isEmpty());
+
+        struct State {
+            QSemaphore release;
+            std::atomic<bool> inFlight{false};
+            std::atomic<bool> overlap{false};
+            std::atomic<int> probes{0};
+            std::atomic<int> siblingProbes{0};
+            std::atomic<int> siblingStarts{0};
+            std::atomic<int> siblingColor{0};
+            std::atomic<int> closed{0};
+        };
+        auto state = std::make_shared<State>();
+        SmbusEnumerator enumerator(tree.sys, tree.dev, [&](const QString &node) {
+            const int generation = ++tree.opens;
+            I2cDevBus::SystemCalls calls{
+                [](const QString &) { return 123; },
+                [state, generation, address = 0](int, unsigned long request, unsigned long arg) mutable {
+                    if (request == I2C_FUNCS) {
+                        *reinterpret_cast<unsigned long *>(arg) = functions;
+                    } else if (request == I2C_SLAVE) {
+                        address = int(arg);
+                    } else if (request == I2C_SMBUS) {
+                        auto *data = reinterpret_cast<i2c_smbus_ioctl_data *>(arg);
+                        if (state->inFlight) {
+                            state->overlap = true;
+                        }
+                        if (data->read_write == I2C_SMBUS_READ) {
+                            ++(address == 0x67 ? state->probes : state->siblingProbes);
+                            data->data->byte = 0x42;
+                        } else if (address == 0x68) {
+                            if (data->command == 1) {
+                                ++state->siblingStarts;
+                            } else {
+                                state->siblingColor = data->data->byte;
+                            }
+                        } else if (generation == 1 && data->command == 2) {
+                            state->inFlight = true;
+                            state->release.acquire();
+                            state->inFlight = false;
+                        }
+                    }
+                    return 0;
+                },
+                [state](int) { ++state->closed; }
+            };
+            return std::make_shared<I2cDevBus>(node, calls, 50);
+        });
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        const auto unblock = qScopeGuard([&] { state->release.release(); });
+        manager.setRecoveryPolicy({20, exhaust ? 40 : 300}, 5000);
+        manager.setResumePolicy(5, {300});
+        auto endpoint = enumerator.endpoints().first();
+        endpoint.address = 0x67;
+        const auto id = endpoint.id();
+        endpoint.address = 0x68;
+        const auto neighbor = endpoint.id();
+        const auto status = [&](const QString &target) {
+            for (const auto &value : manager.devices()) {
+                auto entry = value.toObject();
+                if (entry.value("id") == target) {
+                    return entry.value("state").toString();
+                }
+            }
+            return QString();
+        };
+        manager.start();
+        QTRY_COMPARE(status(id), QString("running"));
+        if (sibling) {
+            QTRY_COMPARE(status(neighbor), QString("running"));
+        }
+        FailureLog failures(manager, id);
+        QTest::ignoreMessage(QtInfoMsg, qPrintable("Skipping SMBus recovery attempt (1/2), adapter busy: " + id));
+        if (exhaust) {
+            QTest::ignoreMessage(QtWarningMsg, qPrintable("SMBus recovery retries exhausted: " + id));
+        }
+        manager.setFrame(id, {qRgb(42, 0, 0)});
+        QTRY_COMPARE(failures.times.size(), 1);
+        QVERIFY(failures.error.contains("timed out"));
+        QTest::qWait(110);
+        QCOMPARE(status(id), QString("failed"));
+        QVERIFY(state->inFlight);
+        QCOMPARE(state->probes.load(), 1);
+        QCOMPARE(tree.opens.load(), 1);
+        if (resume) {
+            QSignalSpy suspended(&manager, &DeviceManager::suspended);
+            manager.suspend();
+            QTRY_COMPARE(suspended.size(), 1);
+            manager.resume();
+            QTest::qWait(80);
+            QCOMPARE(tree.opens.load(), 1);
+        }
+        state->release.release();
+        QTRY_COMPARE(state->closed.load(), 1);
+        if (siblingFirst) {
+            // The healthy address can reach the retired backend before the next retry.
+            QCOMPARE(status(id), QString("failed"));
+            manager.setFrame(neighbor, {qRgb(71, 0, 0)});
+            QTRY_COMPARE_WITH_TIMEOUT(state->siblingColor.load(), 71, 500);
+            QCOMPARE(state->siblingProbes.load(), 1);
+        }
+        if (exhaust) {
+            QTest::qWait(120);
+            QCOMPARE(status(id), QString("failed"));
+            QCOMPARE(tree.opens.load(), 1);
+        } else {
+            QTRY_COMPARE(status(id), QString("running"));
+            QCOMPARE(tree.opens.load(), 2);
+            QCOMPARE(state->probes.load(), 2);
+        }
+        QVERIFY(!state->overlap);
+        if (sibling) {
+            QCOMPARE(status(neighbor), QString("running"));
+            manager.setFrame(neighbor, {qRgb(77, 0, 0)});
+            QTRY_COMPARE(state->siblingColor.load(), 77);
+            QCOMPARE(state->siblingProbes.load(), 1);
+            QCOMPARE(state->siblingStarts.load(), 1);
+        }
+        manager.shutdown();
+    }
+
+    void caughtTimeoutCannotReuseBackend()
+    {
+        Tree tree;
+        const auto path = plugin(tree, source("return bus.readByteData(0) === 0x42;", {}, R"JS(
+            try { device.smbus.writeByteData(2, 3); }
+            catch (error) { device.log("caught"); }
+        )JS"));
+        auto calls = std::make_shared<Ioctls>();
+        auto sys = calls->calls();
+        sys.ioctl = [calls, invoke = sys.ioctl](int fd, unsigned long request, unsigned long arg) {
+            if (request == I2C_SMBUS && reinterpret_cast<i2c_smbus_ioctl_data *>(arg)->command == 2) {
+                QThread::msleep(100);
+            }
+            return invoke(fd, request, arg);
+        };
+        auto shared = std::make_shared<SmbusAdapter>();
+        shared->factory = tree.factory();
+        shared->node = tree.dev + "/i2c-4";
+        shared->bus = std::make_shared<I2cDevBus>(shared->node, sys, 40);
+        SmbusTransport transport(shared, 0x67);
+        PluginHost host;
+        QSignalSpy logs(&host, &PluginHost::messageLogged);
+        QVERIFY(host.load(path));
+        host.attachTransport(&transport);
+        QVERIFY(host.probeSmbus());
+        QVERIFY(host.initialize());
+        QVERIFY(host.renderFrame({qRgb(1, 2, 3)}));
+        QCOMPARE(logs.size(), 1);
+        QTRY_VERIFY(shared->bus->state() == SmbusBus::State::Failed);
+        // A sibling's fresh probe can replace the dead backend. The original
+        // session must still fail closed even if its plugin caught the error.
+        SmbusTransport sibling(shared, 0x68);
+        PluginHost peer;
+        QVERIFY(peer.load(plugin(tree, source("return bus.readByteData(0) === 0x42;",
+            {}, {}, {}, "return true;", "[0x68]"), "peer.js")));
+        peer.attachTransport(&sibling);
+        QVERIFY(peer.probeSmbus());
+        QVERIFY(peer.initialize());
+        QVERIFY(host.renderFrame({qRgb(4, 5, 6)}));
+        QCOMPARE(logs.size(), 2);
+        QCOMPARE(tree.bus->transactions().size(), 1);
+        QCOMPARE(tree.bus->transactions().first().address, 0x68);
+        QVERIFY(host.shutdown(false));
+        QVERIFY(peer.shutdown(false));
+    }
+
+    void nativeReturnAtDeadline()
+    {
+        Tree tree;
+        const auto path = plugin(tree, source("return bus.readByteData(0) === 0x42;", {},
+            "device.smbus.writeByteData(2, 3);",
+            "try { device.smbus.writeByteData(4, 5); } catch (e) { device.log(e.code); }"));
+        constexpr int budgetMs = 30;
+        tree.bus->onTransaction = [=](const Transaction &transaction) {
+            if (transaction.command == 2) {
+                // Return right at the deadline, without yielding to the watchdog.
+                const auto until = transaction.time + std::chrono::milliseconds(budgetMs);
+                while (std::chrono::steady_clock::now() < until) {}
+            }
+        };
+        SmbusTransport transport(adapter(tree.bus), 0x67);
+        PluginHost host(nullptr, budgetMs);
+        host.setDeviceId("deadline-test");
+        QSignalSpy logs(&host, &PluginHost::messageLogged);
+        QVERIFY(host.load(path));
+        host.attachTransport(&transport);
+        QVERIFY(host.probeSmbus());
+        QVERIFY(host.initialize());
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression(
+            "deadline-test.*Render exceeded 30 ms budget .*bus operations 1, slowest writeByteData"));
+        QVERIFY(!host.renderFrame({qRgb(1, 2, 3)}));
+        QVERIFY(host.error().contains("budget"));
+        QVERIFY(host.shutdown(false));
+        QVERIFY(!host.shutdown(false));
+        QCOMPARE(logs.size(), 1);
+        QCOMPARE(logs.first().first().toString(), QString("host_refused"));
+        QCOMPARE(tree.bus->transactions().size(), 2);
+    }
+
+    void runtimeRecoveryAfterSlowSpellWithAsusPlugin()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        const auto previous = qgetenv("OMANEON_CONFIG_DIR");
+        const auto restoreConfig = qScopeGuard([&] {
+            if (previous.isNull()) {
+                qunsetenv("OMANEON_CONFIG_DIR");
+            } else {
+                qputenv("OMANEON_CONFIG_DIR", previous);
+            }
+        });
+        qputenv("OMANEON_CONFIG_DIR", tree.temp.filePath("config").toUtf8());
+        QFile pluginSource(QFINDTESTDATA("../plugins/asus-aura-gpu.js"));
+        QVERIFY(pluginSource.open(QIODevice::ReadOnly));
+        // Only the blue test frame simulates a clock that under-reports elapsed time.
+        // Keep the real clock for the slow-spell and settling checks.
+        auto asus = QString::fromUtf8(pluginSource.readAll());
+        asus += R"JS(
+            const realNow = Date.now;
+            let ticks = 0;
+            Date.now = () => device.colors()[2] === 255 ? ++ticks : realNow();
+        )JS";
+        QVERIFY(!plugin(tree, asus, "asus-aura-gpu.js").isEmpty());
+
+        struct FakeEneBus final : public SmbusBus {
+            mutable std::mutex mutex;
+            QByteArray registers = QByteArray(65536, char(0x5a));
+            std::array<int, 16> signature{};
+            int pointer = 0;
+            std::atomic<int> delayMs{0};
+            std::atomic<int> failNextProbes{0};
+            std::atomic<int> probeStarts{0};
+            std::atomic<bool> overlappingOwners{false};
+            std::atomic<bool> writeBeforeProbe{false};
+            std::shared_ptr<std::atomic<bool>> lastExit;
+            bool probeComplete = false;
+            QList<int> observedOriginals;
+
+            FakeEneBus()
+            {
+                for (int byte = 0; byte < 16; ++byte) {
+                    signature[byte] = byte;
+                }
+                registers.replace(0x1000, 16, QByteArray("AUMA0-E6K5-0107").leftJustified(16, '\0', true));
+                registers[0x1c03] = char(19);
+                registers[0x8020] = char(0);
+            }
+
+            QByteArray directBank() const
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                return registers.mid(0x8100, 19 * 3);
+            }
+
+            int directFlag() const
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                return uchar(registers[0x8020]);
+            }
+
+            QList<int> originals() const
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                return observedOriginals;
+            }
+
+            SmbusResult readByteData(int address, int command) override
+            {
+                const int delay = delayMs.load();
+                if (delay > 0) {
+                    QThread::msleep(delay);
+                }
+                std::lock_guard<std::mutex> lock(mutex);
+                if (address != 0x67) {
+                    return {false, 0, "Unexpected address"};
+                }
+                if (command >= 0xa0 && command <= 0xaf) {
+                    if (command == 0xa0) {
+                        if (lastExit && !lastExit->load()) {
+                            overlappingOwners = true;
+                        }
+                        lastExit = std::make_shared<std::atomic<bool>>(false);
+                        thread_local std::unique_ptr<SessionExit> exit;
+                        exit = std::make_unique<SessionExit>();
+                        exit->ended = lastExit;
+                        ++probeStarts;
+                        probeComplete = false;
+                        if (failNextProbes.load() > 0) {
+                            --failNextProbes;
+                            return {false, 0, "Simulated probe NACK"};
+                        }
+                    }
+                    if (command == 0xaf) {
+                        probeComplete = true;
+                    }
+                    return {true, signature[command - 0xa0], {}};
+                }
+                if (command == 0x81) {
+                    if (pointer == 0x8020) {
+                        observedOriginals.append(uchar(registers[pointer]));
+                    }
+                    return {true, uchar(registers[pointer]), {}};
+                }
+                return {false, 0, "Unexpected read"};
+            }
+
+            SmbusResult writeByteData(int address, int command, int value) override
+            {
+                const int delay = delayMs.load();
+                if (delay > 0) {
+                    QThread::msleep(delay);
+                }
+                std::lock_guard<std::mutex> lock(mutex);
+                if (address != 0x67 || !probeComplete) {
+                    writeBeforeProbe = true;
+                    return {false, 0, "Write before positive identification"};
+                }
+                if (command == 0x01) {
+                    registers[pointer] = char(value);
+                    return {true, 0, {}};
+                }
+                return {false, 0, "Unexpected byte write"};
+            }
+
+            SmbusResult writeWordData(int address, int command, int word) override
+            {
+                const int delay = delayMs.load();
+                if (delay > 0) {
+                    QThread::msleep(delay);
+                }
+                std::lock_guard<std::mutex> lock(mutex);
+                if (address != 0x67 || !probeComplete) {
+                    writeBeforeProbe = true;
+                    return {false, 0, "Write before positive identification"};
+                }
+                if (command == 0x00) {
+                    pointer = ((word & 255) << 8) | (word >> 8);
+                    return {true, 0, {}};
+                }
+                return {false, 0, "Unexpected word write"};
+            }
+
+            SmbusResult writeBlockData(int address, int command, const QByteArray &bytes) override
+            {
+                const int delay = delayMs.load();
+                if (delay > 0) {
+                    QThread::msleep(delay);
+                }
+                std::lock_guard<std::mutex> lock(mutex);
+                if (address != 0x67 || !probeComplete) {
+                    writeBeforeProbe = true;
+                    return {false, 0, "Write before positive identification"};
+                }
+                if (command == 0x03 && pointer + bytes.size() <= registers.size()) {
+                    registers.replace(pointer, bytes.size(), bytes);
+                    return {true, 0, {}};
+                }
+                return {false, 0, "Unexpected block write"};
+            }
+        };
+
+        auto ene = std::make_shared<FakeEneBus>();
+        SmbusEnumerator enumerator(tree.sys, tree.dev,
+            [&, ene](const QString &node) -> std::shared_ptr<SmbusBus> {
+                if (!node.startsWith(tree.dev + '/')) {
+                    qFatal("Test backend outside temporary dev root");
+                }
+                ++tree.opens;
+                return ene;
+            });
+        const auto socket = tree.temp.filePath("daemon.sock");
+        const auto resetDelay = qScopeGuard([&] { ene->delayMs = 0; });
+        {
+            Daemon daemon(socket, &enumerator, {tree.temp.filePath("plugins")});
+            daemon.setIdlePolicy(15, 60000);
+            daemon.setRecoveryPolicy({300, 600, 1200}, 5000);
+            QString error;
+            QVERIFY2(daemon.start(&error), qPrintable(error));
+            DaemonClient client(socket);
+            client.startMonitoring(20);
+            QTRY_VERIFY(client.connected());
+            const auto gpuDevice = [&]() -> QVariantMap {
+                for (const auto &entry : client.devices()) {
+                    const auto map = entry.toMap();
+                    if (map.value("type").toString() == "smbus") {
+                        return map;
+                    }
+                }
+                return {};
+            };
+            QTRY_COMPARE(gpuDevice().value("state").toString(), QString("running"));
+            const QString id = gpuDevice().value("id").toString();
+            bool vanishedAfterRunning = false;
+            connect(&client, &DaemonClient::changed, &client, [&] {
+                if (client.connected() && gpuDevice().isEmpty()) {
+                    vanishedAfterRunning = true;
+                }
+            });
+
+            // Save a non-default device parameter and let the static effect settle to idle.
+            client.setParameter(id, "updatesPerSecond", 10);
+            const auto parameterValue = [&]() -> int {
+                for (const auto &entry : gpuDevice().value("parameters").toList()) {
+                    const auto param = entry.toMap();
+                    if (param.value("property").toString() == "updatesPerSecond") {
+                        return param.value("value").toInt();
+                    }
+                }
+                return -1;
+            };
+            QTRY_COMPARE(parameterValue(), 10);
+            client.setFillColor("#00ff00");
+            QTRY_COMPARE(ene->directBank(), QByteArray::fromHex("0000ff").repeated(19));
+            QTRY_VERIFY(client.status().value("idle").toBool());
+
+            // Phase 1: moderate slow spell (40 ms/transfer, within 250 ms) finishes without failing.
+            ene->delayMs = 40;
+            client.setFillColor("#ff0000");
+            QTRY_COMPARE_WITH_TIMEOUT(ene->directBank(), QByteArray::fromHex("ff0000").repeated(19), 8000);
+            QCOMPARE(gpuDevice().value("state").toString(), QString("running"));
+            QCOMPARE(ene->probeStarts.load(), 1);
+            ene->delayMs = 0;
+            QTRY_VERIFY(client.status().value("idle").toBool());
+
+            // A 320 ms pointer/data pair must still make progress one LED at a time.
+            ene->delayMs = 160;
+            client.setFillColor("#ffff00");
+            QTRY_VERIFY(ene->directBank().startsWith(QByteArray::fromHex("ff00ff")));
+            ene->delayMs = 0;
+            QTRY_COMPARE(ene->directBank(), QByteArray::fromHex("ff00ff").repeated(19));
+            QTRY_VERIFY(client.status().value("idle").toBool());
+            QCOMPARE(ene->probeStarts.load(), 1);
+
+            // Phase 2: force a real watchdog expiry with the under-reporting blue frame clock.
+            // The first recovery probe also fails so the daemon reaches idle while failed and the
+            // device must stay listed as failed until the second retry recovers it.
+            ene->failNextProbes = 1;
+            ene->delayMs = 160;
+            client.setFillColor("#0000ff");
+            QTRY_COMPARE_WITH_TIMEOUT(gpuDevice().value("state").toString(), QString("failed"), 8000);
+            QVERIFY(gpuDevice().value("error").toString().contains("budget"));
+            ene->delayMs = 0;
+
+            // Wait for the failed recovery probe and confirm the daemon reaches idle while the
+            // failed device remains listed with its failure reason.
+            QTRY_VERIFY_WITH_TIMEOUT(ene->probeStarts.load() >= 2, 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(client.status().value("idle").toBool(), 5000);
+            QCOMPARE(gpuDevice().value("state").toString(), QString("failed"));
+            QVERIFY(gpuDevice().value("error").toString().contains("budget"));
+
+            // Once the bus is fast again, recovery re-identifies, restores parameters, wakes the
+            // daemon from idle and writes the current static color across all 19 LEDs.
+            QTRY_COMPARE_WITH_TIMEOUT(gpuDevice().value("state").toString(), QString("running"), 8000);
+            QVERIFY(!vanishedAfterRunning);
+            QCOMPARE(ene->probeStarts.load(), 3);
+            QVERIFY(!ene->overlappingOwners.load());
+            QVERIFY(!ene->writeBeforeProbe.load());
+            QTRY_COMPARE(parameterValue(), 10);
+            QTRY_COMPARE_WITH_TIMEOUT(ene->directBank(), QByteArray::fromHex("00ff00").repeated(19), 8000);
+            QTRY_VERIFY_WITH_TIMEOUT(client.status().value("idle").toBool(), 8000);
+            // Known limit: the failed session left 0x8020 = 1, so the recovered session observes 1.
+            QCOMPARE(ene->originals(), (QList<int>{0, 1}));
+        }
+        // Clean shutdown of the recovered session writes back its observed original value (1).
+        QCOMPARE(ene->directFlag(), 1);
+    }
+
+    void runtimeRecoveryBoundedAndHealthyRefill()
+    {
+        // Part 1: flapping device recovering and failing before healthyMs exhausts its bounded allowance.
+        {
+            Tree tree;
+            QVERIFY(tree.gpu());
+            QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+                "device.smbus.writeByteData(1, 1);",
+                "device.smbus.writeByteData(2, 2);")).isEmpty());
+            GenerationBuses generations;
+            auto *enumerator = new SmbusEnumerator(tree.sys, tree.dev, generations.factory(tree));
+            CompositeEnumerator combined({enumerator});
+            DeviceManager manager(&combined, {tree.temp.filePath("plugins")});
+            const QList<int> delays{30, 60, 120};
+            manager.setRecoveryPolicy(delays, 5000);
+            manager.start();
+            QTRY_COMPARE(manager.devices().size(), 1);
+            QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+            const QString id = manager.devices().first().toObject().value("id").toString();
+
+            FailureLog failures(manager, id);
+            auto failNextRender = [&](int expectedOpens) {
+                QTRY_COMPARE(generations.opens.load(), expectedOpens);
+                QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+                std::shared_ptr<FakeSmbusBus> current;
+                {
+                    std::lock_guard<std::mutex> lock(generations.mutex);
+                    current = generations.buses.last().lock();
+                }
+                QVERIFY(current);
+                {
+                    std::lock_guard<std::mutex> lock(current->mutex);
+                    current->replies.push_back({false, 0, "Scripted runtime NACK"});
+                }
+                manager.setFrame(id, {qRgb(1, 2, 3)});
+                QTRY_COMPARE(failures.times.size(), expectedOpens);
+            };
+
+            QTest::ignoreMessage(QtWarningMsg,
+                qPrintable("SMBus recovery retries exhausted: " + id));
+            // Initial session + 3 recoveries, each failing immediately before healthyMs elapses.
+            for (int session = 1; session <= 4; ++session) {
+                failNextRender(session);
+            }
+            QTest::qWait(delays.last() + 120);
+            // Must stop retrying once the 3 retries are spent.
+            QCOMPARE(generations.opens.load(), 4);
+            QCOMPARE(generations.trace->probes.load(), 4);
+            QCOMPARE(manager.devices().size(), 1);
+            QCOMPARE(manager.devices().first().toObject().value("state").toString(), QString("failed"));
+            QVERIFY(!generations.trace->overlappingOwners.load());
+            const auto &failureTimes = failures.times;
+            QCOMPARE(failureTimes.size(), 4);
+            // Confirm increasing delays between failures (including TLS exit + retry timer).
+            QVERIFY(failureTimes[1] - failureTimes[0] >= std::chrono::milliseconds(delays[0]));
+            QVERIFY(failureTimes[2] - failureTimes[1] >= std::chrono::milliseconds(delays[1]));
+            QVERIFY(failureTimes[3] - failureTimes[2] >= std::chrono::milliseconds(delays[2]));
+            const auto log = generations.trace->transactions();
+            for (int session = 1; session <= 4; ++session) {
+                const int idx = (session - 1) * 3;
+                QCOMPARE(log[idx], qMakePair(session, 0xa0));
+                QCOMPARE(log[idx + 1], qMakePair(session, 1));
+                QCOMPARE(log[idx + 2], qMakePair(session, 2));
+            }
+            manager.shutdown();
+        }
+
+        // Part 2: staying healthy past healthyMs refills the allowance so later spells still recover.
+        {
+            Tree tree;
+            QVERIFY(tree.gpu());
+            QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+                "device.smbus.writeByteData(1, 1);",
+                "device.smbus.writeByteData(2, 2);")).isEmpty());
+            SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+            DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+            manager.setRecoveryPolicy({25}, 120);
+            manager.start();
+            QTRY_COMPARE(manager.devices().size(), 1);
+            QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+            const QString id = manager.devices().first().toObject().value("id").toString();
+
+            FailureLog failures(manager, id);
+            for (int cycle = 0; cycle < 3; ++cycle) {
+                {
+                    std::lock_guard<std::mutex> lock(tree.bus->mutex);
+                    tree.bus->replies.push_back({false, 0, "Transient runtime NACK"});
+                }
+                manager.setFrame(id, {qRgb(10 + cycle, 20, 30)});
+                QTRY_COMPARE(failures.times.size(), cycle + 1);
+                QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+                // Wait past the sustained healthy period to refill the 1-retry allowance.
+                QTest::qWait(180);
+            }
+            QCOMPARE(tree.opens.load(), 4);
+            manager.shutdown();
+        }
+    }
+
+    void runtimeRecoveryFailedProbeKeepsDeviceVisible_data()
+    {
+        QTest::addColumn<bool>("recovers");
+        QTest::newRow("recovers-on-third-retry") << true;
+        QTest::newRow("exhausts-all-retries") << false;
+    }
+
+    void runtimeRecoveryFailedProbeKeepsDeviceVisible()
+    {
+        QFETCH(bool, recovers);
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1, 1);",
+            "device.smbus.writeByteData(2, 2);")).isEmpty());
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        const QList<int> delays{20, 40, 80};
+        manager.setRecoveryPolicy(delays, 5000);
+        bool vanished = false;
+        connect(&manager, &DeviceManager::changed, &manager, [&] {
+            if (manager.devices().isEmpty()) {
+                vanished = true;
+            }
+        });
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+        const QString id = manager.devices().first().toObject().value("id").toString();
+        vanished = false;
+
+        // Fail Render, then fail 2 (or all 3) recovery probes with NACK.
+        {
+            std::lock_guard<std::mutex> lock(tree.bus->mutex);
+            tree.bus->replies.push_back({false, 0, "Runtime bus NACK"});
+            for (int i = 0; i < (recovers ? 2 : 3); ++i) {
+                tree.bus->replies.push_back({false, 0, "Probe NACK during retry"});
+            }
+        }
+        if (!recovers) {
+            QTest::ignoreMessage(QtWarningMsg,
+                qPrintable("SMBus recovery retries exhausted: " + id));
+        }
+        FailureLog failures(manager, id);
+        manager.setFrame(id, {qRgb(1, 2, 3)});
+        QTRY_COMPARE(failures.times.size(), 1);
+        const QString originalError = failures.error;
+        QVERIFY(originalError.contains("Runtime bus NACK"));
+
+        if (recovers) {
+            QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+            QCOMPARE(tree.opens.load(), 4);
+        } else {
+            QTRY_COMPARE(tree.opens.load(), 4);
+            QTest::qWait(delays.last() + 80);
+            QCOMPARE(tree.opens.load(), 4);
+            QCOMPARE(manager.devices().size(), 1);
+            QCOMPARE(manager.devices().first().toObject().value("state").toString(), QString("failed"));
+            QCOMPARE(manager.devices().first().toObject().value("error").toString(), originalError);
+        }
+        QVERIFY(!vanished);
+        // Verify increasing gaps between the failed probe attempts.
+        const auto log = tree.bus->transactions();
+        QList<std::chrono::steady_clock::time_point> probes;
+        for (const auto &entry : log) {
+            if (entry.kind == 0 && entry.command == 0xa0) {
+                probes.append(entry.time);
+            }
+        }
+        QCOMPARE(probes.size(), 4);
+        // Gap between retry 1 -> retry 2 (>= 40 ms) and retry 2 -> retry 3 (>= 80 ms).
+        QVERIFY(probes[2] - probes[1] >= std::chrono::milliseconds(delays[1] - 5));
+        QVERIFY(probes[3] - probes[2] >= std::chrono::milliseconds(delays[2] - 5));
+        manager.shutdown();
+    }
+
+    void initializeFailureIsNotRetried()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "throw Error('unsupported firmware');",
+            "device.smbus.writeByteData(1, 1);")).isEmpty());
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        manager.setRecoveryPolicy({15, 30, 60}, 100);
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("failed"));
+        QTest::qWait(180);
+        QCOMPARE(tree.opens.load(), 1);
+        QCOMPARE(tree.bus->transactions().size(), 1);
+        QCOMPARE(manager.devices().first().toObject().value("state").toString(), QString("failed"));
+        manager.shutdown();
+    }
+
+    void runtimeRecoveryCancelledByEvents_data()
+    {
+        QTest::addColumn<QString>("event");
+        QTest::newRow("suspend") << QString("suspend");
+        QTest::newRow("adapter-removed") << QString("adapter-removed");
+        QTest::newRow("adapter-changed") << QString("adapter-changed");
+        QTest::newRow("shutdown") << QString("shutdown");
+    }
+
+    void runtimeRecoveryCancelledByEvents()
+    {
+        QFETCH(QString, event);
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1, 1);",
+            "device.smbus.writeByteData(2, 2);")).isEmpty());
+        SmbusEnumerator enumerator(tree.sys, tree.dev, tree.factory());
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        manager.setResumePolicy(20, {50});
+        manager.setRecoveryPolicy({200, 400}, 5000);
+        manager.start();
+        QTRY_COMPARE(manager.devices().size(), 1);
+        QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+        const QString id = manager.devices().first().toObject().value("id").toString();
+
+        {
+            std::lock_guard<std::mutex> lock(tree.bus->mutex);
+            tree.bus->replies.push_back({false, 0, "Runtime failure"});
+        }
+        FailureLog failures(manager, id);
+        manager.setFrame(id, {qRgb(1, 2, 3)});
+        QTRY_COMPARE(failures.times.size(), 1);
+        // Allow the failed worker to exit and arm the 200 ms recovery timer.
+        QTest::qWait(40);
+        QCOMPARE(tree.opens.load(), 1);
+
+        if (event == "suspend") {
+            QSignalSpy suspended(&manager, &DeviceManager::suspended);
+            manager.suspend();
+            QTRY_COMPARE(suspended.size(), 1);
+            QTest::qWait(260);
+            QCOMPARE(tree.opens.load(), 1);
+            manager.resume();
+            QTRY_COMPARE(manager.devices().size(), 1);
+            QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+            QCOMPARE(tree.opens.load(), 2);
+        } else if (event == "adapter-removed") {
+            QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
+            enumerator.rescan();
+            QVERIFY(manager.devices().isEmpty());
+            QTest::qWait(260);
+            QCOMPARE(tree.opens.load(), 1);
+            QVERIFY(manager.devices().isEmpty());
+        } else if (event == "adapter-changed") {
+            QVERIFY(QFile::remove(tree.sys + "/bus/i2c/devices/i2c-4"));
+            QVERIFY(tree.adapter("0000:01:00.0", 9, "NVIDIA i2c adapter 0 at 1:00.0"));
+            enumerator.rescan();
+            QTRY_COMPARE(manager.devices().size(), 1);
+            QTRY_COMPARE(manager.devices().first().toObject().value("state").toString(), QString("running"));
+            QCOMPARE(tree.opens.load(), 2);
+            // Old pending recovery timer was superseded; waiting past 200 ms does not restart again.
+            QTest::qWait(260);
+            QCOMPARE(tree.opens.load(), 2);
+        } else {
+            manager.shutdown();
+            QTest::qWait(260);
+            QCOMPARE(tree.opens.load(), 1);
+        }
+        manager.shutdown();
+    }
+
+    void runtimeRecoveryPreservesSiblingOnSameAdapter()
+    {
+        Tree tree;
+        QVERIFY(tree.gpu());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1, 1);",
+            "device.smbus.writeByteData(2, device.colors()[0]);",
+            "device.smbus.writeByteData(3, 3);",
+            "return adapter.pciVendor === 0x10de;", "[0x67]"), "a.js").isEmpty());
+        QVERIFY(!plugin(tree, source("return bus.readByteData(0xa0) === 0x42;",
+            "device.smbus.writeByteData(1, 1);",
+            "device.smbus.writeByteData(2, device.colors()[0]);",
+            "device.smbus.writeByteData(3, 3);",
+            "return adapter.pciVendor === 0x10de;", "[0x68]"), "b.js").isEmpty());
+
+        struct AddressBus final : public SmbusBus {
+            mutable std::mutex mutex;
+            QList<Transaction> log;
+            std::atomic<int> fail67Count{0};
+
+            SmbusResult transact(int kind, int address, int command, int value = 0)
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                log.append({kind, address, command, value, {}, QThread::currentThreadId()});
+                if (address == 0x67 && fail67Count.load() > 0) {
+                    --fail67Count;
+                    return {false, 0, "Simulated 0x67 error"};
+                }
+                return {true, 0x42, {}};
+            }
+
+            SmbusResult readByteData(int address, int command) override { return transact(0, address, command); }
+            SmbusResult writeByteData(int address, int command, int value) override { return transact(1, address, command, value); }
+            SmbusResult writeWordData(int address, int command, int word) override { return transact(2, address, command, word); }
+            SmbusResult writeBlockData(int address, int command, const QByteArray &) override { return transact(3, address, command); }
+        };
+
+        auto bus = std::make_shared<AddressBus>();
+        SmbusEnumerator enumerator(tree.sys, tree.dev, [&, bus](const QString &) {
+            ++tree.opens;
+            return bus;
+        });
+        DeviceManager manager(&enumerator, {tree.temp.filePath("plugins")});
+        manager.setRecoveryPolicy({30, 60}, 5000);
+        manager.start();
+
+        const auto stateOf = [&](const QString &suffix) {
+            for (const auto &entry : manager.devices()) {
+                const auto obj = entry.toObject();
+                if (obj.value("id").toString().endsWith(suffix)) {
+                    return obj;
+                }
+            }
+            return QJsonObject{};
+        };
+        QTRY_COMPARE(stateOf(":0x67").value("state").toString(), QString("running"));
+        QTRY_COMPARE(stateOf(":0x68").value("state").toString(), QString("running"));
+        const QString id67 = stateOf(":0x67").value("id").toString();
+        const QString id68 = stateOf(":0x68").value("id").toString();
+
+        // Fail 0x67's Render and its first recovery Probe, while keeping 0x68 active.
+        FailureLog failures(manager, id67);
+        bus->fail67Count = 2;
+        manager.setFrame(id67, {qRgb(0x11, 0, 0)});
+        manager.setFrame(id68, {qRgb(0x22, 0, 0)});
+        QTRY_COMPARE(failures.times.size(), 1);
+        QCOMPARE(stateOf(":0x68").value("state").toString(), QString("running"));
+        manager.setFrame(id68, {qRgb(0x33, 0, 0)});
+
+        QTRY_COMPARE(stateOf(":0x67").value("state").toString(), QString("running"));
+        QCOMPARE(stateOf(":0x68").value("state").toString(), QString("running"));
+        manager.setFrame(id67, {qRgb(0x44, 0, 0)});
+        manager.setFrame(id68, {qRgb(0x55, 0, 0)});
+        QTRY_VERIFY([&] {
+            std::lock_guard<std::mutex> lock(bus->mutex);
+            bool saw67 = false;
+            bool saw68 = false;
+            for (const auto &entry : bus->log) {
+                saw67 |= entry.address == 0x67 && entry.command == 2 && entry.value == 0x44;
+                saw68 |= entry.address == 0x68 && entry.command == 2 && entry.value == 0x55;
+            }
+            return saw67 && saw68;
+        }());
+
+        // Backend was never reopened while 0x68 kept its live session on the same adapter.
+        QCOMPARE(tree.opens.load(), 1);
+        QList<Transaction> log68;
+        int probes68 = 0;
+        int shutdowns68 = 0;
+        {
+            std::lock_guard<std::mutex> lock(bus->mutex);
+            for (const auto &entry : bus->log) {
+                if (entry.address == 0x68) {
+                    log68.append(entry);
+                    if (entry.command == 0xa0) {
+                        ++probes68;
+                    }
+                    if (entry.command == 3) {
+                        ++shutdowns68;
+                    }
+                }
+            }
+        }
+        QCOMPARE(probes68, 1);
+        QCOMPARE(shutdowns68, 0);
+        for (const auto &entry : log68) {
+            QCOMPARE(entry.thread, log68.first().thread);
+        }
+        manager.shutdown();
     }
 };
 

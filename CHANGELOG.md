@@ -3,6 +3,26 @@
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor
 version may change the plugin API, the effect API or the CLI.
 
+## Unreleased
+
+### Fixed
+
+- Keep full ASUS Aura GPU frames in one `Render` call on a fast bus. On a slow
+  bus, finish the current LED after about 250 ms and continue on the next call.
+  The daemon waits for pending writes before going idle.
+- Recover SMBus devices that completed initialization and later failed at
+  runtime through bounded retries at increasing delays (re-identifying with
+  `MatchAdapter`, `Probe`, and `Initialize`, keeping the device visible as
+  `failed` during failed retries, and restoring saved parameters and current
+  colors once recovered, including from idle). A timed-out transfer must retire
+  before a new probe can use its adapter. Other devices keep their sessions
+  when the failed backend is replaced.
+- Log plugin budget expirations to the journal with device, lifecycle call,
+  elapsed time, bus operation count, and slowest operation kind and duration
+  (without register contents), log ordinary runtime plugin failures, and
+  distinguish host-refused SMBus cleanup (`error.code === "host_refused"`) from
+  real bus errors.
+
 ## 0.1.0 (2026-12-31)
 
 First public release.
