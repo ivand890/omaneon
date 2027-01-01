@@ -121,6 +121,7 @@ private:
     QJsonObject profileStatus() const;
     QJsonObject snapshot(const QString &name) const;
     Result profileCommand(const QString &action, const QJsonObject &params);
+    Result effectFileCommand(const QString &action, const QJsonObject &params);
     Result applyProfile(const QString &id);
     void effectLoaded(bool editingActiveEffect);
     void saveState();

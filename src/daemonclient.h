@@ -65,6 +65,7 @@ public:
     const Layout::Hidden &hidden() const { return m_hidden; }
     void renameZone(const Layout::Target &target, const QString &name);
     void setShape(const Layout::Target &target, const Shape &shape);
+    void setItemsAndShapes(const Layout::Items &items, const QMap<Layout::Target, Shape> &shapes = {});
     void setGroups(const Layout::Groups &groups);
     void setOrder(const Layout::Order &order);
     void setHidden(const Layout::Hidden &hidden);
@@ -109,6 +110,7 @@ private:
     friend class HiddenTests;
     friend class GroupTests;
     friend class IdentifyTests;
+    friend class CopySizeTests;
     struct Pending {
         ValueReply reply;
         QTimer *timer;
@@ -136,8 +138,7 @@ private:
         std::optional<Layout::Hidden> hidden;
         Layout::Target renamed = {};
         QString name = {};
-        Layout::Target shaped = {};
-        Shape shape = {};
+        QMap<Layout::Target, Shape> shapes = {};
         // Automatic devices retain effective geometry for preview. Automatic zones have an empty map.
         QMap<Layout::Target, QVariantMap> placements = {};
         QMap<QString, double> rotations = {};
@@ -155,7 +156,8 @@ private:
         QList<LayoutEdit> following;
     };
     QList<std::shared_ptr<PendingRestore>> m_pendingRestores;
-    static void applyShape(QVariantMap &layout, const LayoutState &state);
+    static Shape shapeForLayout(const QVariantMap &layout, const Layout::Target &target);
+    static void applyShape(QVariantMap &layout, const Layout::Target &target, const Shape &shape);
     void submitRestore(const LayoutEdit &edit, HistoryAction action, const LayoutState &state);
     void finishRestores();
     void rejectRestore(PendingRestore &step);

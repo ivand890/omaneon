@@ -4,9 +4,9 @@ Research date: **2026-11-18**. Target: **Aula F75, wired, USB `258a:010c`**.
 
 These are protocol facts written in prose and byte tables for an implementer
 who has not seen the sources. **No source code was copied, translated or
-adapted into this document.** Nothing was sent to the keyboard for this
-research, and **nothing here has been tested on hardware**. No serial number
-is recorded.
+adapted into this document.** Nothing was sent to the keyboard for the
+original research; the checks of section 8 ran on the owner's keyboard on
+2026-11-24 and 2026-11-30. No serial number is recorded.
 
 Scope set by the owner for the plugin that follows (issue #14): direct per-key
 color only, nothing written to the keyboard's flash, and the lighting lasts
@@ -195,7 +195,7 @@ the F75 does not use (6, 23, 29, 41, 47, 65, 71, 75, 76, 84).
   and 90–125), with the keys dark, lit nothing on the owner's F75, so the
   knob and the case have no LED reachable through this frame.
 
-## 8. Hardware checks owed, in order
+## 8. Hardware checks, in order
 
 Each step is manual, needs the owner's approval before it runs and the
 owner's eyes on the keyboard, as for the three MVP devices. SignalRGB, OpenRGB

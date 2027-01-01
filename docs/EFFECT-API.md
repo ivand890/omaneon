@@ -234,7 +234,11 @@ Item {
 ```
 
 Discovery uses `OMANEON_EFFECT_PATH` (colon-separated, including an empty override)
-when set; otherwise `~/.config/omaneon/effects`, then `/usr/share/omaneon/effects`.
+when set; otherwise `effects` under the host configuration directory
+(`OMANEON_CONFIG_DIR`, `$XDG_CONFIG_HOME/omaneon`, or `~/.config/omaneon`), then
+`/usr/share/omaneon/effects`. When `OMANEON_EFFECT_PATH` is set, its first
+directory is the user's effects directory; if it is set and empty there is no
+user directory, and import and delete fail with an error.
 The first healthy file with an ID wins. Rejected overrides do not shadow bundled effects. Discovery reports broken files
 with their errors; they cannot be activated. The daemon also includes an embedded
 solid fallback so source builds can start without installing system effects. Startup
@@ -270,15 +274,71 @@ Minimum control socket methods:
   color. `status` includes `effect`, `renderBackend`, `audio` and `screen` (see above).
 
 `effects.list` returns all discovered effects, including rejected entries with their
-error, name, description and validated parameter specs. `canvas.get` returns an
+error, name, description, validated parameter specs and a boolean `user` flag
+indicating whether the entry belongs to the user's effects directory. `canvas.get` returns an
 on-demand PNG snapshot; `layout.get` returns effective device placements.
 Effect selection and parameter values persist in state.json (see ARCHITECTURE.md).
-The CLI supports `effects [--json]`, `effect [--json]`, and
+The CLI supports `effects [--json]`, `effects import <file> [--as <id>] [--replace] [--trust] [--json]`,
+`effects export <id> <file> [--replace] [--json]`, `effects delete <id> [--json]`,
+`effect [--json]`, and
 `effect [id] [name=value ...] [--json]`. Values follow each parameter's declared
 type; booleans use `true` or `false`, colors use `#rrggbb` or a theme key.
 `omaneon theme [--json]` prints the current theme colors and mode.
 The window previews the daemon canvas and edits effects and device parameters.
 The canvas editor edits persistent placements through layout.set and layout.reset.
+
+## Sharing effect files
+
+Effects are shared as single self-contained `.qml` files, transferred verbatim
+as base64-encoded UTF-8 bytes over the control socket (`effects.import`,
+`effects.export`, `effects.delete`) so only the daemon writes to the user's
+effects directory and the client reads and writes the user's chosen paths
+(compatible with `ProtectHome=read-only` and `PrivateTmp=yes`). Current parameter
+values are not included in exported files; original source bytes (including
+comments, line endings, UTF-8 BOM and final newline presence) round trip
+identically.
+
+- **Size and encoding**: sources larger than 256 KiB or not valid UTF-8 are
+  rejected by both the client and the daemon.
+- **Trust warning**: because an effect is a QML program that runs with the
+  user's permissions and has no sandbox, nothing from a file is executed or
+  stored until the user accepts the warning ("Warning: An effect is a program
+  that runs with your user permissions. Only import effects from an author you
+  trust."). The CLI prompts interactively on a terminal; `--trust` accepts in
+  advance and is required without an interactive terminal or with `--json`.
+  `effects.import` requires `"trust": true`. With `--json`, stdout contains only
+  JSON and never the warning or prompt.
+- **IDs and collisions**: import IDs come from the file name (stripping `.qml`)
+  or `--as <id>` and allow only ASCII letters, digits, `-` and `_`, starting
+  with a letter or digit (never a path), up to 251 characters so `<id>.qml`
+  fits within the 255-byte file name limit. Imports never shadow bundled effects
+  (in `/usr/share/omaneon/effects` or embedded `:/effects`, even if the bundled
+  copy is broken) and suggest `--as`. Replacing an existing user effect requires
+  `--replace` (`"replace": true`).
+- **Atomicity and live reload**: after acceptance, `effects.import` validates
+  the candidate fully (with the same checks as discovery, plus validation with
+  any still-valid remembered parameter values for both active reloads and
+  inactive replacements) before staging to a hidden temporary file inside the
+  pinned user effects directory, syncing it, publishing atomically (using
+  `RENAME_NOREPLACE` unless `replace` is true), updating the catalogue and
+  flushing `state.json` when saved parameters change. A failed validation, write
+  or reload leaves no new, changed or staging file and preserves the catalogue
+  and active effect. Replacing the active effect reloads it, keeping remembered
+  parameter values that remain valid and using defaults for the rest. Importing
+  a different effect leaves the active effect, its clock, audio capture and
+  screen capture untouched.
+- **Export and delete**: `effects.export` returns the source of any listed
+  bundled or user effect (including a broken one when no healthy entry exists,
+  with a healthy entry winning when both exist, subject to the same size and
+  UTF-8 checks); the CLI writes the destination file atomically and never
+  overwrites an existing file without `--replace` (closing the existence race
+  with `RENAME_NOREPLACE`). `effects.delete` removes only regular `.qml` files
+  directly inside the user's effects directory (including hand-placed broken
+  files whose names are not legal import IDs, without permitting path traversal
+  or deleting/writing through symlinks). Bundled effects and the currently
+  active user effect are refused; deleting a hand-placed user shadow reveals the
+  bundled effect again. Profiles referencing a deleted effect keep returning
+  `invalid_profile`.
 
 ## Performance
 

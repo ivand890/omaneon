@@ -10,10 +10,11 @@
 QString HostConfig::directory()
 {
     if (qEnvironmentVariableIsSet("OMANEON_CONFIG_DIR")) {
-        return qEnvironmentVariable("OMANEON_CONFIG_DIR");
+        const QString dir = qEnvironmentVariable("OMANEON_CONFIG_DIR");
+        return dir.isEmpty() ? dir : QDir::cleanPath(dir);
     }
     const QString base = qEnvironmentVariable("XDG_CONFIG_HOME");
-    return (base.isEmpty() ? QDir::homePath() + "/.config" : base) + "/omaneon";
+    return QDir::cleanPath((base.isEmpty() ? QDir::homePath() + "/.config" : base) + "/omaneon");
 }
 
 bool HostConfig::smbusEnabled(const QString &directory)

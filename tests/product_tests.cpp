@@ -5561,6 +5561,10 @@ export function Shutdown() {}
             return nullptr;
         };
         const auto clickItem = [&](const QString &name) {
+            // Until the next frame, items just shown by a selection change may overlap the target.
+            QSignalSpy rendered(window, &QQuickWindow::frameSwapped);
+            window->update();
+            QTRY_VERIFY(!rendered.isEmpty());
             auto *target = findItem(window->contentItem(), name);
             QVERIFY2(target, qPrintable("Missing item: " + name));
             QTRY_VERIFY2(target->isVisible(), qPrintable("Hidden item: " + name));
@@ -6011,6 +6015,10 @@ export function Shutdown() {}
             return nullptr;
         };
         const auto clickItem = [&](const QString &name) {
+            // Until the next frame, items just shown by a selection change may overlap the target.
+            QSignalSpy rendered(window, &QQuickWindow::frameSwapped);
+            window->update();
+            QTRY_VERIFY(!rendered.isEmpty());
             auto *target = findItem(window->contentItem(), name);
             QVERIFY2(target, qPrintable("Missing item: " + name));
             QTRY_VERIFY2(target->isVisible(), qPrintable("Hidden item: " + name));

@@ -124,6 +124,27 @@ ApplicationWindow {
         onActivated: editor.identifySelection()
     }
     Shortcut {
+        sequences: ["Meta+C", "Ctrl+C"]
+        autoRepeat: false
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+                 && daemonClient.connected && win.page === "lights" && editor.canCopySize
+        onActivated: editor.copySize()
+    }
+    Shortcut {
+        sequences: ["Meta+V", "Ctrl+V"]
+        autoRepeat: false
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+                 && daemonClient.connected && win.page === "lights" && editor.canPasteSize
+        onActivated: editor.pasteSize(false)
+    }
+    Shortcut {
+        sequences: ["Meta+Shift+V", "Ctrl+Shift+V"]
+        autoRepeat: false
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+                 && daemonClient.connected && win.page === "lights" && editor.canPasteShape
+        onActivated: editor.pasteSize(true)
+    }
+    Shortcut {
         sequence: "Ctrl+Z"
         enabled: !win.editing && !profiles.menuVisible && !win.helpVisible
         onActivated: daemonClient.undoLayout()

@@ -34,6 +34,10 @@ class LayoutEditor : public QQuickPaintedItem
     Q_PROPERTY(bool canArrange READ canArrange NOTIFY changed)
     Q_PROPERTY(bool canIdentify READ canIdentify NOTIFY changed)
     Q_PROPERTY(bool selectionIdentifying READ selectionIdentifying NOTIFY changed)
+    Q_PROPERTY(bool hasCopiedSize READ hasCopiedSize NOTIFY changed)
+    Q_PROPERTY(bool canCopySize READ canCopySize NOTIFY changed)
+    Q_PROPERTY(bool canPasteSize READ canPasteSize NOTIFY changed)
+    Q_PROPERTY(bool canPasteShape READ canPasteShape NOTIFY changed)
     Q_PROPERTY(bool split READ split NOTIFY changed)
     Q_PROPERTY(bool canSplit READ canSplit NOTIFY changed)
     Q_PROPERTY(bool canShape READ canShape NOTIFY changed)
@@ -101,6 +105,12 @@ public:
     Q_INVOKABLE void identify(const QString &id, const QString &zone);
     Q_INVOKABLE void identifyMember(const QString &id, const QString &zone);
     Q_INVOKABLE void identifyGroup(const QString &groupId);
+    bool hasCopiedSize() const { return m_copied.has_value(); }
+    bool canCopySize() const;
+    bool canPasteSize() const;
+    bool canPasteShape() const;
+    Q_INVOKABLE void copySize();
+    Q_INVOKABLE void pasteSize(bool withShape = false);
     Q_INVOKABLE void renameGroup(const QString &name);
     Q_INVOKABLE void isolate();
     Q_INVOKABLE void extend(bool skip);
@@ -154,6 +164,7 @@ private:
     friend class ShapeTests;
     friend class GroupTests;
     friend class IdentifyTests;
+    friend class CopySizeTests;
     using Target = Layout::Target;
     class RowModel;
     static QString deviceFoldKey(const QString &id);
@@ -180,6 +191,7 @@ private:
     enum class Rotation { Drag, Step, Absolute };
     void rotateSelection(const Layout::Items &items, const Placement &box, double degrees, bool snap, Rotation mode);
     Shape shapeFor(const Target &target) const;
+    bool canShapeTarget(const Target &target) const;
     bool isRing(const Target &target) const;
     bool isSingleRing() const;
     int defaultMatrixColumns(const Target &target) const;
@@ -210,6 +222,20 @@ private:
     bool isIdentifyingTargets(const QList<Target> &raw) const;
     void identifyTargets(const QList<Target> &raw);
     void identifyAt(QPointF point);
+    struct CopiedStyle {
+        double width = 0;
+        double height = 0;
+        double rotation = 0;
+        std::optional<Shape> shape;
+    };
+    struct PastePlan {
+        bool valid = false;
+        bool hasShapeTarget = false;
+        Layout::Items placements;
+        QMap<Target, Shape> shapes;
+    };
+    PastePlan buildPastePlan(bool withShape) const;
+    std::optional<CopiedStyle> m_copied;
     void clientChanged();
     QPointer<Translator> m_translator;
     DaemonClient *m_client = nullptr;

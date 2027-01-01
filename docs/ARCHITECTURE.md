@@ -288,13 +288,14 @@ during a drag, while edits are queued/in flight, or after a newer local edit.
 The next successful poll reflects changes from other clients. Transform history
 keeps the before and after placements of changed targets. Split, rejoin and
 device reset history includes hidden zone placements on rejoined controllers.
-Automatic placements stay automatic across reset, undo and redo. A shape
-edit records only its target's shape and any placement adjustment made for
-`ring`. On undo or redo, `DaemonClient` sends that adjustment with the shape
-patch in one `layout.restore` request. The client
-updates the history stacks only after the daemon accepts a shape change,
-including undo and redo. Later edits keep their original order while replies
-are pending. Geometry undo steps preserve current shapes.
+Automatic placements stay automatic across reset, undo and redo. `LayoutState`
+holds a map of target shapes alongside target placements, so both single-target
+shape edits (including `ring` rounding) and multi-target pastes send all shape
+and placement patches (merging zones of the same controller into one
+`zoneShapes` object) in a single `layout.restore` request with one undo step.
+The client updates the history stacks only after the daemon accepts the request,
+including undo and redo, and rolls back the optimistic preview while repairing
+any later pending edits on rejection. Geometry undo steps preserve current shapes.
 
 Groups are named sets of whole devices and split zones. Each target keeps its
 own placement, including automatic placement, and belongs to at most one group.
@@ -480,6 +481,24 @@ stacking order, groups, names, split state, shapes, selection and the view.
 The button is disabled when there are no changes to make. The editor reuses
 the computed changes for the action until the selection changes or it rebuilds
 visible placements after a layout, group, shape or visibility update.
+
+`LayoutEditor` keeps a window-local copied style (`width`, `height`, `rotation`
+and optional `Shape`, omitted when copied from a target that cannot have a
+shape) independent of the system clipboard. `copySize()` snapshots the single
+selected item's effective geometry (including automatic placements);
+`pasteSize(withShape)` computes exact center-preserving placements for every
+selected target (including members of selected groups without altering group
+rotations, nudging edge centers by at most one ulp so reconstructed centers stay
+within wire limits), validates every target against `Layout::placementFromJson`
+so out-of-range sizes (such as a sub-`0.02` zone copied onto a whole device)
+disable pasting rather than partially applying or clamping, and sends all
+changed placements and shapeable targets' shapes through
+`DaemonClient::setItemsAndShapes` in one acknowledged `layout.restore` without
+ring rounding or no-op undo steps. Window shortcuts bind `Meta+C`/`Ctrl+C`,
+`Meta+V`/`Ctrl+V` and `Meta+Shift+V`/`Ctrl+Shift+V` with `autoRepeat: false`,
+disabled while `win.typing` is true, during a canvas drag, when disconnected,
+with overlays open, or outside the Lights page; the inspector exposes matching
+**Copy size**, **Paste size** and **Paste size and shape** buttons.
 The list shows membership and highlights all selected rows. The inspector
 offers a name field for a group, stacking order actions
 (Bring to front, Bring forward, Send backward and Send to back, also bound to
@@ -772,7 +791,10 @@ Missing IDs and unparseable requests use a null response ID.
 | `devices.get` | One device snapshot with LEDs; requires `id` |
 | `devices.setProperty` | Params: `{"id":"virtual:0","property":"ledCount","value":2}`; result `{}` after the worker validates and applies the value |
 | `plugins.list` | Array of `{"name":"…","path":"…","type":"hid/smbus/virtual","state":"loaded" or "rejected","error":"…"}` |
-| `effects.list` | Array of `{id, name, description, parameters: [spec], error}` including rejected effects |
+| `effects.list` | Array of `{id, name, description, parameters: [spec], error, path, user}` including rejected effects; `user` is true for entries in the user's effects directory |
+| `effects.import` | Params: `{id, data, trust, replace?}` where `data` is base64-encoded UTF-8 `.qml` source (at most 256 KiB) and `trust` must be `true`; validates before writing atomically to the user's effects directory, updates the catalogue live (reloading with valid remembered values if active), and returns the imported catalogue entry |
+| `effects.export` | Params: `{id}`; returns `{id, data}` with the exact base64-encoded UTF-8 source bytes of a listed bundled or user effect (preferring a healthy entry) |
+| `effects.delete` | Params: `{id}`; deletes a regular `.qml` file directly in the user's effects directory (including a broken one), refusing bundled, active or symlinked targets, reveals any shadowed bundled effect, and returns `{id}` |
 | `canvas.get` | Latest canvas as `{width, height, format: "png", data: "<base64>"}`; PNG is encoded only on request |
 | `canvas.subscribe` | Params: `{"enabled": true/false}`; result `{"subscribed": true/false}`. Subscribed connections receive pushed `{"event": "canvas.frame", "params": {width, height, format: "rgb888", data: "<base64>"}}` lines on subscribe and whenever the rendered canvas changes, skipping frames while the socket write buffer is non-empty and sending nothing while idle or unchanged |
 | `layout.get` | Object keyed by connected (and remembered) device ID containing effective `{x, y, width, height, rotation, automatic, name, connected}` and optional `shape` for devices without zones. Optional `includeZones: true` includes devices remembered only by zone and adds stored `zoneLayout`, `customZoneNames` and `zoneShapes` (and `zoneNames` for disconnected devices or when `includeHidden` is set) where present. Optional `includeGroups: true`, `includeOrder: true` and `includeHidden: true` wrap this result as `{devices, groups?, order?, hidden?}`. Groups and hidden items include unplugged automatic targets in `devices`. Order alone adds no device entries and retains unplugged targets in `order` |
@@ -848,6 +870,13 @@ Uptime is monotonic whole seconds since listening started.
 | `layout_io_error` | The daemon could not persist an atomic layout/shape update |
 | `device_not_found` | No device with the supplied ID |
 | `device_unavailable` | Device is starting, absent, failed, stopping, or its parameter queue is full |
+| `effect_not_found` | No effect with the supplied ID |
+| `effect_exists` | A user effect with that ID already exists and `replace` was not true |
+| `effect_bundled` | Attempted to shadow a bundled effect on import or delete a bundled effect |
+| `effect_active` | Attempted to delete the currently active user effect |
+| `effect_untrusted` | `effects.import` called without `trust: true` |
+| `invalid_effect` | Imported effect source failed QML/API validation (including with saved parameter values) |
+| `effect_io_error` | No user effects directory is configured, a symlink was refused, or filesystem I/O failed |
 
 Other request errors keep the connection open. The shared async client has
 per-request timeouts and supports array results; the window retries connections

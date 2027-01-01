@@ -15,7 +15,7 @@ the window and is restored after suspend.
 | MSI MPG Z690 CARBON WIFI (MS-7D30, `1462:7d30`) | Onboard LEDs and JRAINBOW, verified 2026-11-14 |
 | ASUS NVIDIA Aura GPU, ENE at `0x67` | RTX 3060, AUMA0-E6K5-0107, 19 LEDs, verified 2026-11-14 |
 | Logitech G502 HERO (`046d:c08b`), primary and logo zones | Protocol checked on the owner's mouse; colors, hand-back and reconnect confirmed |
-| Aula F75 (`258a:010c`, model `0xCD`, wired) | Virtual transport tests only; hardware verification pending |
+| Aula F75 (`258a:010c`, model `0xCD`, wired) | Every key checked on the owner's keyboard, 2026-11-30; it returns to its own effect when Omaneon stops |
 | Logitech G733 (`046d:0ab5` receiver, interface 3) | Protocol checked on the owner's headset; keeps the last color after Omaneon stops, until a power cycle |
 | Virtual strip | Hardware-free automated tests |
 
@@ -31,11 +31,13 @@ effects cost almost nothing on the GPU. Raise it if smooth GPU animation matters
 
 ## Install from source
 
-On Arch Linux / Omarchy, install the base development tools and Qt 6 base,
-declarative and Wayland packages (matching GUI private headers are required).
-From this checkout:
+Omaneon is at an early version and runs on Arch Linux and Omarchy. Each device
+above was checked on a single unit.
 
 ```sh
+sudo pacman -S --needed base-devel git qt6-base qt6-declarative qt6-wayland libpipewire
+git clone https://github.com/ivand890/omaneon.git
+cd omaneon
 bin/install
 systemctl --user enable --now omaneon
 omaneon doctor
@@ -78,6 +80,9 @@ service with `systemctl --user restart omaneon`.
 | `omaneon devices [--json]` | List connected devices and their state |
 | `omaneon device <id> [name=value ...] [--json]` | Inspect or update typed plugin parameters |
 | `omaneon effects [--json]` | List effects and rejected effects with errors |
+| `omaneon effects import <file> [--as <id>] [--replace] [--trust] [--json]` | Import a `.qml` effect into the user effects directory without restarting the daemon |
+| `omaneon effects export <id> <file> [--replace] [--json]` | Export a bundled or user effect's `.qml` source unchanged |
+| `omaneon effects delete <id> [--json]` | Delete a user effect (including a broken one; bundled and active effects are refused) |
 | `omaneon effect [id] [name=value ...] [--json]` | Read or select an effect and update its parameters |
 | `omaneon color [#rrggbb] [--json]` | Read or select the solid fill; quote hex colors in the shell |
 | `omaneon output [--device <id-prefix>] [gamma=value saturation=value brightness=value] [--json]` | Show or adjust LED correction; device values accept `inherit` |
@@ -224,6 +229,17 @@ same factor only when needed to fit. If the current order cannot fit, a later
 item can fill a gap in an earlier row. Press `Ctrl+Z` to undo the whole
 arrangement.
 
+Select a single device or zone (including a group member isolated with `I` or
+`Ctrl+Click`) and press `Super+C` (`Ctrl+C`) or click **Copy size** in the
+inspector to capture its width, height, rotation and shape as shown. Select one
+or more items or a group and press `Super+V` (`Ctrl+V`) or click **Paste size**
+to apply the copied size and rotation while keeping each item's center, or press
+`Super+Shift+V` (`Ctrl+Shift+V`) or click **Paste size and shape** to apply the
+shape and its options as well to items that can have one. The copy lives inside
+the window without touching the system clipboard, keeps exact dimensions (also
+for rings), applies atomically in one undo step, and leaves `Super+C`/`Super+V`
+and `Ctrl+C`/`Ctrl+V` working normally inside text fields.
+
 Open **Profiles** in the header to save the current setup, rename, duplicate
 or delete a profile. Use the arrow keys to select a profile and Enter to apply
 it. When the header shows **Unsaved**, choose **Update** to keep changes in
@@ -281,6 +297,9 @@ the active profile. Applying any profile discards those changes.
 | Arrange | S | Split into zones or rejoin |
 | Arrange | F2 | Rename selected zone |
 | Arrange | A | Arrange canvas or selection |
+| Arrange | Super+C / Ctrl+C | Copy size, rotation and shape |
+| Arrange | Super+V / Ctrl+V | Paste size and rotation |
+| Arrange | Super+Shift+V / Ctrl+Shift+V | Paste size, rotation and shape |
 | Arrange | 0 | Reset selected placements |
 | Arrange | Double-click | Reset selected placements |
 | Arrange | Ctrl+Z | Undo |
@@ -322,7 +341,23 @@ State and layout save atomically and survive restarts. Corrupt state files are
 preserved with a `.bad` suffix. Restart the daemon after changing `config.json`.
 User plugins live in `~/.config/omaneon/plugins`; bundled plugins are in
 `/usr/share/omaneon/plugins`. `OMANEON_PLUGIN_PATH` overrides these search paths.
-Effects have corresponding user and system directories; see the effect API.
+Effects use `effects/` under the configuration directory (default
+`~/.config/omaneon/effects`) and `/usr/share/omaneon/effects`; `OMANEON_EFFECT_PATH`
+overrides those search paths, with its first entry acting as the user effects
+directory.
+
+To share an effect, export it with `omaneon effects export <id> <file>` (pass
+`--replace` to overwrite an existing file) and import it with
+`omaneon effects import <file> [--as <id>] [--replace] [--trust]`. Effect files
+must be valid UTF-8 and at most 256 KiB; comments and formatting are preserved
+unchanged, and current parameter values are not included. An effect is a QML
+program that runs with your user permissions, so only import effects from an
+author you trust: interactive imports show a warning and ask for confirmation
+before any code runs, and non-interactive or `--json` imports require `--trust`.
+Imports never shadow bundled effects (use `--as` to pick another ID), and
+`omaneon effects delete <id>` removes only files in the user effects directory
+(the active effect cannot be deleted until you select another one). See the
+[effect API](docs/EFFECT-API.md) for ID and validation rules.
 
 ## Safety and troubleshooting
 
@@ -372,9 +407,12 @@ resolved by closing the other lighting application yourself.
 ## Writing plugins and effects
 
 Read [PLUGIN-API.md](docs/PLUGIN-API.md), [EFFECT-API.md](docs/EFFECT-API.md) and
-[CLEAN-ROOM.md](docs/CLEAN-ROOM.md) before contributing. The
+[CLEAN-ROOM.md](docs/CLEAN-ROOM.md) before contributing, and
+[CONTRIBUTING.md](CONTRIBUTING.md) for the workflow. The
 [architecture](docs/ARCHITECTURE.md), [decisions](docs/DECISIONS.md) and
 [roadmap](docs/ROADMAP.md) describe the implementation and remaining work.
+The [changelog](CHANGELOG.md) lists features and known issues for each version,
+and [RELEASING.md](docs/RELEASING.md) has the release steps.
 
 Plugin and effect authors must add every visible English name, description,
 parameter label, combo-box label and fixed thrown error to `src/i18n/en.json`.
