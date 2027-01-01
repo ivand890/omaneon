@@ -5666,6 +5666,10 @@ export function Shutdown() {}
         // 4. Splitting in the window unfolds; undo/redo, profile apply, and CLI split start folded.
         clickItem("lightsDevice-virtual:1");
         QCOMPARE(editor->selected(), QString("virtual:1"));
+        // The inspector keeps the geometry of the previous device until the next frame.
+        auto *splitButton = findItem(window->contentItem(), "splitButton");
+        QVERIFY(splitButton);
+        QTRY_VERIFY(splitButton->width() >= splitButton->implicitWidth());
         clickItem("splitButton");
         QTRY_VERIFY(editor->split());
         QCOMPARE(editor->rows().size(), 14);

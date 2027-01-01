@@ -130,6 +130,51 @@ output fields are ignored. Changes use the existing 500 ms atomic save debounce.
 types/ranges, unknown devices and empty updates return `invalid_params` atomically.
 The reply has the same shape as get; changes affect the next frame.
 
+## Hardware identification
+
+`Identify` overlays a transient locate blink on the daemon's frame output after
+`OutputCorrection` and before `DeviceManager::setFrame`, so targets stay visible
+even with global or device brightness at 0 while the preview canvas, layout,
+output settings, saved state and profiles remain untouched. Targeted LEDs
+alternate between half-intensity white (`#808080`, limiting power draw on long
+strips) and off (`#000000`) with a 500 ms half-period (1 Hz, well below 3 Hz)
+for 5000 ms, driven by a monotonic clock and a dedicated transition timer so
+every phase edge and the expiry render even at low configured fps or when the
+daemon was idle on a static effect. Rapid replacements preserve the phase clock
+and apply a per-target full-period cooldown to dropped targets; rapid stop/start
+waits until the next full cycle boundary, keeping the flash rate within 1 Hz.
+
+Zones can be targeted whether or not their device is split: `Identify::apply`
+maps zone LED indices from the current device snapshot while leaving other
+devices and other zones on the active effect. `m_lastFrames` and settle
+baselines observe the actual delivered colors, and static idle settling is
+suppressed while a blink is active so the daemon renders every phase and
+returns to idle after the effect's colors settle again. When a target device
+disconnects, fails, becomes `absent` or stops reporting its zone, that target
+is pruned immediately and does not resume blinking if it returns within the
+remaining duration; when no targets remain, the blink ends. Suspending cancels
+any active blink without resuming it after wake.
+
+In the window, right-clicking an item on the canvas or in the Devices/Groups
+list sends `identify.start` for what a plain left click there would select
+(whole group unless the clicked member is isolated on the canvas or clicked as
+a member row in Groups view) without changing selection, focus, click-cycling
+state or any active drag/pan/rectangle gesture. Right-clicking the same blinking
+item stops it with `identify.stop`, and right-clicking anything else replaces
+the blink. The `L` shortcut (guarded like `V`, without autorepeat) and the
+inspector's **Identify** button do the same for the current selection, including
+hidden items. Before sending, `LayoutEditor` deduplicates targets, drops zones
+covered by a whole-device target, and omits remembered unplugged devices or
+unreported zones when at least one known target remains (falling back to the
+normalized list otherwise so the daemon reports its error). `DaemonClient`
+tracks `status.identify` with a dedicated request floor so older status replies
+cannot clear or revive the highlight, polls `status` every 100 ms while a blink
+is active so expiry or CLI changes appear promptly, and clears the highlight on
+disconnect. `LayoutEditor::paint` draws a steady translucent wash and high-contrast
+outer halo over blinking targets (0 Hz, distinct from selection and hover), and
+list rows show an `Identifying` badge. Identify requests never modify layout
+history, drag state or profile unsaved status.
+
 ## Layout
 
 Layout is a value class with validated JSON serialization and independent layout.json persistence. Each device
@@ -771,6 +816,8 @@ Missing IDs and unparseable requests use a null response ID.
 | `effect.set` | Params: `{"id":"rainbow","parameters":{"speed":0.5}}`; either field may be omitted, but not both; updates merge into remembered values and return active state |
 | `color.get` | `{"color":"#rrggbb"}` |
 | `color.set` | Params: `{"color":"#rrggbb"}` (exactly six hex digits, case insensitive); returns the normalized lowercase color |
+| `identify.start` | Params: `{"targets": [{"id": "virtual:0"}, {"id": "virtual:1", "zone": "left"}]}` (1–1024 unique non-overlapping targets); rejects unknown devices (`device_not_found`) or unknown/undeclared zones (`invalid_params`) atomically, skips unavailable (`absent`, `failed`, `starting`) devices if at least one target is running (otherwise returns `device_unavailable`), replaces any active blink, and returns `{"active": true, "targets": [...], "skipped": [{"id": ..., "zone"?: ..., "state": ...}]}` |
+| `identify.stop` | Stops any active identify blink (succeeding quietly when none is active) and returns `{"active": false, "targets": []}` |
 
 A device snapshot is `{"id":"virtual:0","name":"Omaneon Virtual Strip",
 "plugin":"virtual.js","type":"virtual","state":"running","error":"",
@@ -804,7 +851,7 @@ whose type and bounds follow the plugin spec. Invalid updates never fail a
 healthy device. A successful reply confirms the parameter value; plugin-driven
 layout changes become visible after the next render. Replies can arrive out of
 request order; clients correlate them by ID. Effect selection, each effect’s parameter values and validated device parameter updates persist across restarts. `color.set` selects
-the solid effect. Status also reports `effect`, `renderBackend` and `theme` (theme.name, or empty).
+the solid effect. Status also reports `effect`, `renderBackend`, `theme` (theme.name, or empty) and `identify` (`{"active": true/false, "targets": [{"id", "zone"?}, ...]}`).
 
 Uptime is monotonic whole seconds since listening started.
 

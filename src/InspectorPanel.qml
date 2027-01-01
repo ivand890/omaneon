@@ -295,6 +295,44 @@ Rectangle {
                     }
                 }
 
+                PlacementButton {
+                    id: identifyButton
+                    objectName: "identifyButton"
+                    readonly property bool active: !!root.editor?.selectionIdentifying
+                    Layout.fillWidth: true
+                    visible: root.hasSelection
+                    enabled: !!root.editor?.canIdentify
+                    checkable: true
+                    checked: active
+                    text: active ? qsTr("Stop identifying") : qsTr("Identify")
+                    Accessible.name: active ? qsTr("Stop identifying") : qsTr("Identify selection")
+                    background: Rectangle {
+                        radius: Math.max(4, theme.radius)
+                        color: parent.checked ? theme.accent
+                            : (parent.enabled && (parent.visualFocus || parent.hovered)
+                               ? theme.selection : "transparent")
+                        border.width: parent.visualFocus ? 2 : 1
+                        border.color: parent.visualFocus
+                            ? (parent.checked ? theme.foreground : theme.accent)
+                            : (parent.checked ? theme.accent : theme.border)
+                    }
+                    contentItem: Label {
+                        text: parent.text
+                        color: parent.checked ? theme.accentForeground
+                            : (parent.enabled ? theme.foreground : theme.secondaryText)
+                        font.bold: parent.checked
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    onClicked: {
+                        identifyButton.checked = Qt.binding(() => identifyButton.active)
+                        root.editor.identifySelection()
+                        root.editor.forceActiveFocus()
+                    }
+                }
+
                 GridLayout {
                     visible: root.multiple
                     Layout.fillWidth: true
@@ -492,7 +530,9 @@ Rectangle {
 
                 GridLayout {
                     objectName: "copyPasteSizeGrid"
-                    visible: (!root.multiple && root.showPlacement)
+                    readonly property bool canReset: root.hasSelection && !root.multiple
+                        && (!root.zoneSelected || root.showPlacement)
+                    visible: canReset || (!root.multiple && root.showPlacement)
                         || (!!root.editor?.hasCopiedSize && (root.multiple || root.showPlacement))
                     Layout.fillWidth: true
                     columns: root.compact ? 3 : 2
@@ -503,7 +543,6 @@ Rectangle {
                         objectName: "copySizeButton"
                         Layout.fillWidth: !root.compact
                         Layout.preferredWidth: root.compact ? -1 : 1
-                        Layout.columnSpan: !root.compact && !root.editor?.hasCopiedSize ? 2 : 1
                         visible: !root.multiple && root.showPlacement
                         enabled: !!root.editor?.canCopySize
                         text: qsTr("Copy size")
@@ -547,20 +586,24 @@ Rectangle {
                             text: qsTr("Paste size, rotation and shape (Super+Shift+V / Ctrl+Shift+V)")
                         }
                     }
+                    // Shares the copy row so the whole panel still fits the default window height.
+                    PlacementButton {
+                        objectName: "resetPlacementButton"
+                        Layout.fillWidth: !root.compact
+                        Layout.preferredWidth: root.compact ? -1 : 1
+                        leftPadding: 8
+                        rightPadding: 8
+                        text: root.zoneSelected ? qsTr("Reset zone")
+                            : root.editor && root.editor.split ? qsTr("Reset device") : qsTr("Reset placement")
+                        visible: parent.canReset
+                        onClicked: root.editor.resetSelection()
+                    }
                 }
 
                 ColumnLayout {
                     visible: root.hasSelection && !root.multiple
                     Layout.fillWidth: true
                     spacing: 12
-                    PlacementButton {
-                        objectName: "resetPlacementButton"
-                        text: root.zoneSelected ? qsTr("Reset zone")
-                            : root.editor && root.editor.split ? qsTr("Reset device") : qsTr("Reset placement")
-                        visible: !root.zoneSelected || root.showPlacement
-                        onClicked: root.editor.resetSelection()
-                    }
-
                     ColumnLayout {
                         objectName: "inspectorShapeSection"
                         visible: root.showShape

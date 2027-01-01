@@ -197,7 +197,7 @@ LayoutEditor::LayoutEditor(QQuickItem *parent) : QQuickPaintedItem(parent), m_ro
         updateHover(m_pointer);
         update();
     });
-    setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton);
+    setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton | Qt::RightButton);
     setAcceptHoverEvents(true);
     setAntialiasing(true);
     connect(this, &LayoutEditor::changed, this, [this] { update(); });
@@ -909,6 +909,179 @@ void LayoutEditor::arrange()
     }
 }
 
+static bool targetsOverlap(const Layout::Target &a, const Layout::Target &b)
+{
+    return a.device == b.device && (a.zone.isEmpty() || b.zone.isEmpty() || a.zone == b.zone);
+}
+
+QList<LayoutEditor::Target> LayoutEditor::normalizeIdentifyTargets(const QList<Target> &raw)
+{
+    QSet<QString> wholeDevices;
+    for (const auto &target : raw) {
+        if (!target.device.isEmpty() && target.zone.isEmpty()) {
+            wholeDevices.insert(target.device);
+        }
+    }
+    QList<Target> result;
+    result.reserve(raw.size());
+    std::set<Target> seen;
+    for (const auto &target : raw) {
+        if (target.device.isEmpty()) {
+            continue;
+        }
+        if (!target.zone.isEmpty() && wholeDevices.contains(target.device)) {
+            continue;
+        }
+        if (seen.insert(target).second) {
+            result.append(target);
+            if (result.size() >= Layout::MaxMembers) {
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+QList<LayoutEditor::Target> LayoutEditor::knownIdentifyTargets(const QList<Target> &targets,
+                                                               bool runningOnly) const
+{
+    QHash<QString, QVariantMap> byId;
+    for (const auto &value : m_devices) {
+        const auto device = value.toMap();
+        byId.insert(device.value("id").toString(), device);
+    }
+    QList<Target> result;
+    result.reserve(targets.size());
+    for (const auto &target : targets) {
+        const auto it = byId.constFind(target.device);
+        if (it == byId.cend()) {
+            continue;
+        }
+        if (runningOnly && it->value("state").toString() != QStringLiteral("running")) {
+            continue;
+        }
+        if (!target.zone.isEmpty()) {
+            const auto zones = it->value("zones").toList();
+            const bool found = std::any_of(zones.cbegin(), zones.cend(),
+                [&target](const QVariant &z) { return z.toMap().value("id").toString() == target.zone; });
+            if (!found) {
+                continue;
+            }
+        }
+        result.append(target);
+    }
+    return result;
+}
+
+bool LayoutEditor::isTargetIdentifying(const Target &target) const
+{
+    return std::any_of(m_identifyTargets.cbegin(), m_identifyTargets.cend(),
+        [&target](const Target &active) { return targetsOverlap(target, active); });
+}
+
+bool LayoutEditor::isIdentifyingTargets(const QList<Target> &raw) const
+{
+    if (!m_client || m_identifyTargets.isEmpty()) {
+        return false;
+    }
+    const auto normalized = normalizeIdentifyTargets(raw);
+    if (normalized.isEmpty()) {
+        return false;
+    }
+    const std::set<Target> activeSet(m_identifyTargets.cbegin(), m_identifyTargets.cend());
+    const auto blinkable = knownIdentifyTargets(normalized, true);
+    if (!blinkable.isEmpty()) {
+        const std::set<Target> blinkableSet(blinkable.cbegin(), blinkable.cend());
+        if (activeSet == blinkableSet) {
+            return true;
+        }
+    }
+    // Also match when the daemon pruned a member from our own active request before devices refresh.
+    const auto &lastReq = m_client->lastIdentifyRequest();
+    if (!lastReq.isEmpty()) {
+        const std::set<Target> normalizedSet(normalized.cbegin(), normalized.cend());
+        const std::set<Target> lastReqSet(lastReq.cbegin(), lastReq.cend());
+        if (normalizedSet == lastReqSet
+            && std::all_of(activeSet.cbegin(), activeSet.cend(),
+                           [&normalizedSet](const Target &t) { return normalizedSet.count(t) > 0; })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LayoutEditor::canIdentify() const
+{
+    return m_connected && m_client && !normalizeIdentifyTargets(m_selection).isEmpty();
+}
+
+bool LayoutEditor::selectionIdentifying() const
+{
+    return isIdentifyingTargets(m_selection);
+}
+
+void LayoutEditor::identifyTargets(const QList<Target> &raw)
+{
+    if (!m_client || !m_client->connected()) {
+        return;
+    }
+    const auto normalized = normalizeIdentifyTargets(raw);
+    if (normalized.isEmpty()) {
+        return;
+    }
+    if (isIdentifyingTargets(normalized)) {
+        m_client->stopIdentify();
+        return;
+    }
+    // Drop remembered/unplugged devices and unreported zones when at least one known target exists,
+    // so an unplugged group member does not fail the whole request; send normalized otherwise so
+    // the daemon reports its clear error.
+    const auto known = knownIdentifyTargets(normalized, false);
+    m_client->startIdentify(known.isEmpty() ? normalized : known, normalized);
+}
+
+void LayoutEditor::identifyAt(QPointF point)
+{
+    const auto hitList = hits(point);
+    if (hitList.isEmpty()) {
+        return;
+    }
+    const auto target = hitList.contains(m_selected) ? m_selected : hitList.first();
+    const auto group = m_membership.value(target);
+    const bool isolated = !group.isEmpty() && m_selection.contains(target)
+        && !isWholeGroupSelected(group, m_selection);
+    identifyTargets(isolated ? QList<Target>{target} : members(target));
+}
+
+void LayoutEditor::identifySelection()
+{
+    identifyTargets(m_selection);
+}
+
+void LayoutEditor::identify(const QString &id, const QString &zone)
+{
+    const Target target{id, zone};
+    if (zone.isEmpty() || m_placements.contains(target) || m_membership.contains(target) || isHidden(target)) {
+        identifyTargets(members(target));
+    }
+}
+
+void LayoutEditor::identifyMember(const QString &id, const QString &zone)
+{
+    const Target target{id, zone};
+    if (zone.isEmpty() || m_placements.contains(target) || m_membership.contains(target) || isHidden(target)) {
+        identifyTargets({target});
+    }
+}
+
+void LayoutEditor::identifyGroup(const QString &groupId)
+{
+    const auto group = m_groups.value(groupId);
+    if (!group.members.isEmpty()) {
+        identifyTargets(group.members);
+    }
+}
+
 bool LayoutEditor::canCopySize() const
 {
     return m_gesture != Gesture::Drag && selectionCount() == 1 && m_placements.contains(m_selected);
@@ -1230,6 +1403,21 @@ void LayoutEditor::updateRows()
         row.insert("canHide", !targets.isEmpty() && (selectable || hiddenCount > 0));
         row.insert("hidden", hiddenCount > 0 && hiddenCount == targets.size());
         row.insert("hiddenChildCount", hiddenCount);
+        bool identifying = false;
+        if (kind == QStringLiteral("group")) {
+            const auto &groupMembers = m_groups.value(row.value("groupId").toString()).members;
+            const bool any = std::any_of(groupMembers.cbegin(), groupMembers.cend(),
+                [this](const Target &member) { return isTargetIdentifying(member); });
+            identifying = any && (!m_expanded.contains(foldKey) || isIdentifyingTargets(groupMembers));
+        } else if (kind != QStringLiteral("section")) {
+            const Target target{row.value("id").toString(), row.value("zone").toString()};
+            if (foldable && m_expanded.contains(foldKey)) {
+                identifying = m_identifyTargets.contains(target);
+            } else {
+                identifying = isTargetIdentifying(target);
+            }
+        }
+        row.insert("identifying", identifying);
         rows.append(row);
     }
     if (rows != m_rows) {
@@ -1282,12 +1470,21 @@ void LayoutEditor::clientChanged()
     const auto order = m_client ? m_client->order() : Layout::Order{};
     const Layout::Hidden empty;
     const auto &hidden = m_client ? m_client->hidden() : empty;
+    const QList<Target> emptyIdentify;
+    const auto &identifyTargets = m_client ? m_client->identifyTargets() : emptyIdentify;
+    const bool connected = m_client && m_client->connected();
+    const bool identifyChanged = identifyTargets != m_identifyTargets;
+    const bool connectedChanged = connected != m_connected;
     if (entries == m_entries && devices == m_devices && groups == m_groups
-        && order == m_order && hidden == m_hidden) {
+        && order == m_order && hidden == m_hidden && !identifyChanged && !connectedChanged) {
         if (endedDrag) {
             emit changed();
         }
         return;
+    }
+    m_connected = connected;
+    if (identifyChanged) {
+        m_identifyTargets = identifyTargets;
     }
     const auto previousHover = hoverName();
     if (m_order != order) {
@@ -1309,6 +1506,8 @@ void LayoutEditor::clientChanged()
     if (!rebuildRows && entries == m_entries && devices == m_devices && groups == m_groups) {
         if (hiddenChanged) {
             updateVisiblePlacements();
+        }
+        if (hiddenChanged || identifyChanged) {
             updateRows();
         }
         updateHover(m_pointer);
@@ -2098,6 +2297,7 @@ void LayoutEditor::paint(QPainter *painter)
         const auto group = m_membership.value(id);
         const bool grouped = !group.isEmpty() && !partial.contains(group);
         const bool hovered = id == m_hovered;
+        const bool identifying = isTargetIdentifying(id);
         const bool ring = isRing(id);
         const auto entry = m_entries.value(id.device).toMap();
         const bool absent = !entry.value("connected", true).toBool();
@@ -2111,7 +2311,7 @@ void LayoutEditor::paint(QPainter *painter)
             }
         }
         const auto box = ring ? ringRect : polygon.boundingRect();
-        if (!selected && !grouped && !box.intersects(boundingRect())) {
+        if (!selected && !grouped && !identifying && !box.intersects(boundingRect())) {
             continue;
         }
         // Dashes tell a disconnected device apart; fading it would cost the outline its contrast.
@@ -2122,6 +2322,32 @@ void LayoutEditor::paint(QPainter *painter)
                 pen.setDashPattern({10.0 / width, 6.0 / width});
             }
             return pen;
+        };
+        // Steady translucent wash and outer double-ring halo: visually distinct from
+        // selection (accent border only) and hover (white border only), and strictly 0 Hz
+        // to avoid rapid canvas flashing.
+        const auto strokeIdentifyHalo = [&](const QPolygonF &points, bool ellipse, bool active) {
+            painter->setBrush(Qt::NoBrush);
+            const auto ringStroke = [&](const QColor &color, double width) {
+                painter->setPen(QPen(color, width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                if (ellipse) {
+                    painter->drawEllipse(ringRect);
+                } else {
+                    painter->drawPolygon(points);
+                }
+            };
+            ringStroke(Qt::black, active ? 12.0 : 9.0);
+            ringStroke(Qt::white, active ? 10.0 : 7.0);
+        };
+        const auto fillIdentifyWash = [&](const QPolygonF &points, bool ellipse) {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(QColor(255, 255, 255, 76));
+            if (ellipse) {
+                painter->drawEllipse(ringRect);
+            } else {
+                painter->drawPolygon(points);
+            }
+            painter->setBrush(Qt::NoBrush);
         };
         painter->setBrush(Qt::NoBrush);
         if (ring && selected && selectionCount() == 1) {
@@ -2164,7 +2390,11 @@ void LayoutEditor::paint(QPainter *painter)
                 painter->setRenderHint(QPainter::Antialiasing);
             }
         };
-        if (!grouped || selected) {
+        if (identifying) {
+            fillIdentifyWash(polygon, ring);
+            strokeIdentifyHalo(polygon, ring, selected && !grouped);
+        }
+        if (!grouped || selected || identifying) {
             outline(polygon, ring, selected && !grouped, hovered && !grouped);
         }
         if (grouped && top.value(group) == id) {
@@ -2173,6 +2403,17 @@ void LayoutEditor::paint(QPainter *painter)
                 frame.append(pixel(point));
             }
             const auto bounds = frame.boundingRect();
+            const auto &groupMembers = m_groups.value(group).members;
+            const bool groupIdentifying = !groupMembers.isEmpty()
+                && std::all_of(groupMembers.cbegin(), groupMembers.cend(), [this](const Target &member) {
+                       return !isVisibleOnCanvas(member) || isTargetIdentifying(member);
+                   })
+                && std::any_of(groupMembers.cbegin(), groupMembers.cend(), [this](const Target &member) {
+                       return isVisibleOnCanvas(member) && isTargetIdentifying(member);
+                   });
+            if (groupIdentifying) {
+                strokeIdentifyHalo(frame, false, selected);
+            }
             outline(frame, false, selected, m_membership.value(m_hovered) == group);
             if (bounds.intersects(boundingRect())) {
                 auto labelBounds = bounds;
@@ -2319,6 +2560,13 @@ void LayoutEditor::drawHandles(QPainter *painter, const Placement &p) const
 void LayoutEditor::mousePressEvent(QMouseEvent *event)
 {
     event->accept();
+    if (event->button() == Qt::RightButton) {
+        // Identify on press without altering selection, click-cycling, focus or active gestures.
+        if (m_gesture == Gesture::Idle) {
+            identifyAt(event->position());
+        }
+        return;
+    }
     // The button that started a gesture owns it until its release.
     if (m_gesture != Gesture::Idle) {
         return;

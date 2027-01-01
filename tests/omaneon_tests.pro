@@ -80,3 +80,7 @@ CONFIG += link_pkgconfig
 PKGCONFIG += libpipewire-0.3
 HEADERS += ../src/portalscreenhelpers.h
 SOURCES += ../src/portalscreenhelpers.cpp
+
+HEADERS += ../src/identify.h
+SOURCES += ../src/identify.cpp
+SOURCES += identify_tests.cpp

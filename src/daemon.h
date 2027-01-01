@@ -5,6 +5,7 @@
 #include "devicemanager.h"
 #include "effectrenderer.h"
 #include "layout.h"
+#include "identify.h"
 #include "shape.h"
 #include "settings.h"
 #include "profiles.h"
@@ -44,6 +45,7 @@ public:
     void setAudioSource(std::unique_ptr<AudioSource> source);
     void setScreenSource(std::unique_ptr<ScreenSource> source);
     void setIdlePolicy(int settleFrames, int refreshMs);
+    void setIdentifyPolicy(int durationMs, int phaseMs);
     void setResumePolicy(int settleMs, const QList<int> &retryMs);
     void setConflictProcRoot(const QString &root) { m_conflicts.setProcRoot(root); }
     void setSleepNotifier(SleepNotifier *notifier);
@@ -56,6 +58,7 @@ private:
     friend class OrderTests;
     friend class HiddenTests;
     friend class GroupTests;
+    friend class IdentifyTests;
     struct Result {
         QJsonValue value = QJsonObject{};
         QString code;
@@ -97,6 +100,10 @@ private:
     // Keep a denial after suspend tears down the source, until a new selection.
     bool m_screenDenied = false;
     void wake();
+    qint64 monotonicMs() const { return m_uptime.isValid() ? m_uptime.elapsed() : 0; }
+    void scheduleIdentifyTimer();
+    void stopIdentify(bool wakeAfter);
+    void onIdentifyTimer();
     QJsonObject currentState(const QString &active) const;
     QJsonObject currentLayout() const;
     QJsonObject layoutState(const QJsonObject &names, const QJsonObject &zoneNames) const;
@@ -159,6 +166,8 @@ private:
     QHash<QString, Handler> m_methods;
     QTimer m_frames;
     QTimer m_refresh;
+    QTimer m_identifyTimer;
+    Identify m_identify;
     QHash<QString, QList<QRgb>> m_lastFrames;
     QHash<QString, quint64> m_settleBaselines;
     int m_quietFrames = 0;

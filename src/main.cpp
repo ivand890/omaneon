@@ -114,6 +114,77 @@ int profileCommand(QCoreApplication &app, const Cli::Options &options)
     });
 }
 
+int identifyCommand(QCoreApplication &app, const Cli::Options &options)
+{
+    if (options.stop) {
+        return sendOneRequest(app, "identify.stop", {}, options.json,
+                              [&](const QJsonValue &value, QTextStream &out) {
+            if (options.json) {
+                out << QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact) << Qt::endl;
+            } else {
+                out << Cli::humanIdentify(value.toObject()) << Qt::flush;
+            }
+        });
+    }
+    DaemonClient client(daemonSocketPath());
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &app, [&] {
+        QTextStream(stderr) << QObject::tr("Daemon connection timed out.") << Qt::endl;
+        app.exit(1);
+    });
+    QObject::connect(&client, &DaemonClient::connectionFailed, &app,
+        [&](bool unavailable, const QString &message) {
+            QTextStream(stderr) << (unavailable ? QObject::tr("Daemon is not running.") : message)
+                                << Qt::endl;
+            app.exit(unavailable ? 3 : 1);
+        });
+    bool requested = false;
+    QObject::connect(&client, &DaemonClient::changed, &app, [&] {
+        if (!client.connected() || requested) {
+            return;
+        }
+        requested = true;
+        client.requestValue("devices.list", {}, [&](const QJsonValue &result, const QString &failure) {
+            if (!failure.isEmpty()) {
+                QTextStream(stderr) << failure << Qt::endl;
+                app.exit(1);
+                return;
+            }
+            QStringList ids;
+            for (const auto &entry : result.toArray()) {
+                ids.append(entry.toObject().value("id").toString());
+            }
+            QString error;
+            const auto id = Cli::resolveDevice(options.device, ids, &error);
+            if (!error.isEmpty()) {
+                QTextStream(stderr) << error << Qt::endl;
+                app.exit(1);
+                return;
+            }
+            QJsonObject target{{"id", id}};
+            if (!options.zone.isEmpty()) {
+                target.insert("zone", options.zone);
+            }
+            client.request("identify.start", {{"targets", QJsonArray{target}}},
+                [&](const QJsonObject &reply, const QString &err) {
+                    if (!err.isEmpty()) {
+                        QTextStream(stderr) << err << Qt::endl;
+                        app.exit(1);
+                        return;
+                    }
+                    QTextStream(stdout) << (options.json
+                        ? QString::fromUtf8(QJsonDocument(reply).toJson(QJsonDocument::Compact)) + '\n'
+                        : Cli::humanIdentify(reply)) << Qt::flush;
+                    app.exit(0);
+                });
+        });
+    });
+    deadline.start(6000);
+    QTimer::singleShot(0, &client, &DaemonClient::connectToDaemon);
+    return app.exec();
+}
+
 int devicesCommand(QCoreApplication &app, const Cli::Options &options)
 {
     return sendOneRequest(app, "devices.list", {}, options.json,
@@ -960,6 +1031,8 @@ int main(int argc, char *argv[])
         });
     case Cli::Command::Profile:
         return profileCommand(app, options);
+    case Cli::Command::Identify:
+        return identifyCommand(app, options);
     case Cli::Command::Devices:
         return devicesCommand(app, options);
     case Cli::Command::Device:
@@ -981,6 +1054,7 @@ int main(int argc, char *argv[])
                                           "export <id> <file> [--replace] | delete <id>] [--json] | "
                                           "profile [list | save <name> [--replace] | apply <name> | update <name> | "
                                           "rename <name> <new-name> | duplicate <name> <new-name> | delete <name>] [--json] | "
+                                          "identify (<device-id> [zone-id] | --stop) [--json] | "
                                           "effect [id] [name=value ...] [--json] | "
                                           "output [--device id] [gamma=value saturation=value brightness=value "
                                           "red=value green=value blue=value] [--json] | "

@@ -9,7 +9,7 @@ class DaemonClient;
 
 namespace Cli {
 enum class Command {
-    Output, Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Profile, Help, Version, Error
+    Output, Window, Doctor, Daemon, Status, Theme, Devices, Device, Color, Effects, Effect, Layout, Profile, Identify, Help, Version, Error
 };
 
 enum class LayoutAction {
@@ -30,6 +30,7 @@ struct Options {
     bool shapeSet = false;
     QJsonValue shape;
     bool reset = false;
+    bool stop = false;
     LayoutAction layoutAction = LayoutAction::Default;
     EffectsAction effectsAction = EffectsAction::List;
     QString effect;
@@ -57,6 +58,7 @@ QString humanDevice(const QJsonObject &device);
 QString humanEffect(const QJsonValue &value);
 QString humanLayoutZones(const QJsonObject &zones);
 QString humanLayoutShapes(const QJsonObject &shapes);
+QString humanIdentify(const QJsonObject &result);
 Options parse(const QStringList &arguments);
 inline constexpr const char *Version = "0.1.0";
 }

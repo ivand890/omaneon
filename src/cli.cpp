@@ -19,6 +19,7 @@ Cli::Options Cli::parse(const QStringList &arguments)
                                           {"daemon", Command::Daemon}, {"status", Command::Status},
                                           {"devices", Command::Devices}, {"device", Command::Device},
                                           {"color", Command::Color}, {"profile", Command::Profile},
+                                          {"identify", Command::Identify},
                                           {"layout", Command::Layout}, {"effects", Command::Effects},
                                           {"theme", Command::Theme}, {"effect", Command::Effect},
                                           {"--help", Command::Help}, {"--version", Command::Version}};
@@ -63,6 +64,39 @@ Cli::Options Cli::parse(const QStringList &arguments)
         }
         if (replace) {
             result.profileParams.insert("replace", true);
+        }
+        return result;
+    }
+    if (result.command == Command::Identify) {
+        QStringList words;
+        for (const auto &argument : arguments.mid(1)) {
+            if (argument == "--json" && !result.json) {
+                result.json = true;
+            } else if (argument == "--stop" && !result.stop) {
+                result.stop = true;
+            } else if (!argument.isEmpty() && !argument.startsWith('-') && words.size() < 2) {
+                words.append(argument);
+            } else {
+                result.command = Command::Error;
+                result.error = QCoreApplication::translate("Cli", "Unexpected argument: %1").arg(argument);
+                return result;
+            }
+        }
+        if (result.stop && !words.isEmpty()) {
+            result.command = Command::Error;
+            result.error = QCoreApplication::translate("Cli", "Cannot combine --stop with a device or zone.");
+            return result;
+        }
+        if (!result.stop && words.isEmpty()) {
+            result.command = Command::Error;
+            result.error = QCoreApplication::translate("Cli", "Expected device id or --stop.");
+            return result;
+        }
+        if (!words.isEmpty()) {
+            result.device = words.first();
+        }
+        if (words.size() == 2) {
+            result.zone = words.last();
         }
         return result;
     }
@@ -626,6 +660,19 @@ QString Cli::humanStatus(const QJsonObject &status)
         text += QCoreApplication::translate("Cli", " (%1)").arg(screenError);
     }
     text += '\n';
+    const auto identify = status.value("identify").toObject();
+    if (identify.value("active").toBool()) {
+        QStringList targets;
+        for (const auto &entry : identify.value("targets").toArray()) {
+            const auto obj = entry.toObject();
+            const auto id = obj.value("id").toString();
+            const auto zone = obj.value("zone").toString();
+            targets.append(zone.isEmpty() ? id
+                : QCoreApplication::translate("Cli", "%1 (%2)").arg(id, zone));
+        }
+        text += QCoreApplication::translate("Cli", "Identifying: %1")
+            .arg(targets.join(QCoreApplication::translate("Cli", ", "))) + '\n';
+    }
     return text;
 }
 
@@ -715,6 +762,37 @@ QString Cli::humanLayoutShapes(const QJsonObject &shapes)
         } else {
             text += it.key() + "\t-\t" + formatShape(entry.value("shape")) + '\n';
         }
+    }
+    return text;
+}
+
+QString Cli::humanIdentify(const QJsonObject &result)
+{
+    if (!result.value("active").toBool()) {
+        return QCoreApplication::translate("Cli", "Stopped identifying.") + '\n';
+    }
+    const auto formatTarget = [](const QJsonObject &target) {
+        const auto id = target.value("id").toString();
+        const auto zone = target.value("zone").toString();
+        return zone.isEmpty() ? id
+            : QCoreApplication::translate("Cli", "%1 (%2)").arg(id, zone);
+    };
+    QStringList blinking;
+    for (const auto &entry : result.value("targets").toArray()) {
+        blinking.append(formatTarget(entry.toObject()));
+    }
+    QString text = QCoreApplication::translate("Cli", "Identifying: %1")
+        .arg(blinking.join(QCoreApplication::translate("Cli", ", "))) + '\n';
+    const auto skipped = result.value("skipped").toArray();
+    if (!skipped.isEmpty()) {
+        QStringList items;
+        for (const auto &entry : skipped) {
+            const auto obj = entry.toObject();
+            items.append(QCoreApplication::translate("Cli", "%1 (%2)")
+                .arg(formatTarget(obj), deviceStateLabel(obj.value("state").toString())));
+        }
+        text += QCoreApplication::translate("Cli", "Skipped: %1")
+            .arg(items.join(QCoreApplication::translate("Cli", ", "))) + '\n';
     }
     return text;
 }

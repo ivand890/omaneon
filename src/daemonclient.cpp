@@ -20,10 +20,17 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     connect(&m_editTimer, &QTimer::timeout, this, &DaemonClient::applyQueued);
     m_previewPoll.setInterval(100);
     connect(&m_previewPoll, &QTimer::timeout, this, &DaemonClient::pollPreview);
+    m_identifyPoll.setInterval(100);
+    connect(&m_identifyPoll, &QTimer::timeout, this, &DaemonClient::pollIdentifyStatus);
     connect(&m_socket, &QLocalSocket::connected, this, &DaemonClient::changed);
     connect(&m_socket, &QLocalSocket::readyRead, this, &DaemonClient::readReplies);
     connect(&m_socket, &QLocalSocket::disconnected, this, [this] {
         m_previewPoll.stop();
+        m_identifyPoll.stop();
+        m_identifyTargets.clear();
+        m_lastIdentifyRequest.clear();
+        m_identifyStatusFloor = 0;
+        m_identifyRequestId = 0;
         cancelLayoutDrag();
         m_buffer.clear();
         m_status = {};
@@ -91,6 +98,7 @@ void DaemonClient::connectToDaemon()
 void DaemonClient::startMonitoring(int intervalMs)
 {
     m_retry.start(intervalMs);
+    syncIdentifyPoll();
     connectToDaemon();
 }
 
@@ -307,6 +315,160 @@ void DaemonClient::setFillColor(const QString &color)
     });
 }
 
+void DaemonClient::acceptIdentifyState(const QJsonObject &identify)
+{
+    QList<Layout::Target> targets;
+    if (identify.value("active").toBool()) {
+        for (const auto &entry : identify.value("targets").toArray()) {
+            Layout::Target target;
+            if (Layout::targetFromJson(entry, &target)) {
+                targets.append(target);
+            }
+        }
+    }
+    m_identifyTargets = std::move(targets);
+    if (m_identifyTargets.isEmpty()) {
+        m_lastIdentifyRequest.clear();
+    } else if (!m_lastIdentifyRequest.isEmpty()) {
+        const bool subset = std::all_of(m_identifyTargets.cbegin(), m_identifyTargets.cend(),
+            [this](const Layout::Target &target) { return m_lastIdentifyRequest.contains(target); });
+        if (!subset) {
+            m_lastIdentifyRequest.clear();
+        }
+    }
+    syncStatusIdentify();
+    syncIdentifyPoll();
+}
+
+void DaemonClient::syncStatusIdentify()
+{
+    if (m_status.isEmpty()) {
+        return;
+    }
+    QJsonArray list;
+    for (const auto &target : std::as_const(m_identifyTargets)) {
+        list.append(Layout::targetToJson(target));
+    }
+    m_status.insert("identify", QJsonObject{{"active", !m_identifyTargets.isEmpty()}, {"targets", list}});
+}
+
+void DaemonClient::syncIdentifyPoll()
+{
+    if (connected() && !m_identifyTargets.isEmpty() && m_retry.isActive()) {
+        if (!m_identifyPoll.isActive()) {
+            m_identifyPoll.start();
+        }
+    } else {
+        m_identifyPoll.stop();
+    }
+}
+
+void DaemonClient::pollIdentifyStatus()
+{
+    if (!connected() || m_identifyTargets.isEmpty()) {
+        m_identifyPoll.stop();
+        return;
+    }
+    const bool statusPending = std::any_of(m_pending.cbegin(), m_pending.cend(),
+        [](const Pending &pending) { return pending.method == "status"; });
+    if (!statusPending) {
+        request("status", {}, [](const QJsonObject &, const QString &) {});
+    }
+}
+
+void DaemonClient::startIdentify(const QList<Layout::Target> &targets,
+                                 const QList<Layout::Target> &requested)
+{
+    if (!connected() || targets.isEmpty()) {
+        return;
+    }
+    QJsonArray array;
+    for (const auto &target : targets) {
+        array.append(Layout::targetToJson(target));
+    }
+    QList<Layout::Target> optimistic;
+    if (m_devices.isEmpty()) {
+        optimistic = targets;
+    } else {
+        QHash<QString, QVariantMap> byId;
+        for (const auto &value : std::as_const(m_devices)) {
+            const auto device = value.toMap();
+            byId.insert(device.value("id").toString(), device);
+        }
+        for (const auto &target : targets) {
+            const auto it = byId.constFind(target.device);
+            if (it == byId.cend() || it->value("state").toString() != QStringLiteral("running")) {
+                continue;
+            }
+            if (!target.zone.isEmpty()) {
+                const auto zones = it->value("zones").toList();
+                const bool found = std::any_of(zones.cbegin(), zones.cend(),
+                    [&target](const QVariant &z) { return z.toMap().value("id").toString() == target.zone; });
+                if (!found) {
+                    continue;
+                }
+            }
+            optimistic.append(target);
+        }
+    }
+    const auto previousTargets = m_identifyTargets;
+    const auto previousRequested = m_lastIdentifyRequest;
+    const quint64 reqId = m_nextId + 1;
+    // Ignore status polls sent before this command so a stale reply cannot clear or revive the highlight.
+    m_identifyStatusFloor = reqId;
+    m_identifyRequestId = reqId;
+    const bool appliedOptimistic = !optimistic.isEmpty();
+    if (appliedOptimistic) {
+        m_identifyTargets = optimistic;
+        m_lastIdentifyRequest = requested.isEmpty() ? targets : requested;
+        syncStatusIdentify();
+        syncIdentifyPoll();
+        emit changed();
+    }
+    request("identify.start", {{"targets", array}},
+        [this, reqId, appliedOptimistic, previousTargets, previousRequested]
+        (const QJsonObject &result, const QString &error) {
+            if (reqId != m_identifyRequestId) {
+                return;
+            }
+            m_error = error;
+            if (error.isEmpty()) {
+                acceptIdentifyState(result);
+            } else if (appliedOptimistic) {
+                m_identifyTargets = previousTargets;
+                m_lastIdentifyRequest = previousRequested;
+                syncStatusIdentify();
+                syncIdentifyPoll();
+            }
+            emit changed();
+        });
+}
+
+void DaemonClient::stopIdentify()
+{
+    if (!connected()) {
+        return;
+    }
+    const quint64 reqId = m_nextId + 1;
+    m_identifyStatusFloor = reqId;
+    m_identifyRequestId = reqId;
+    m_identifyTargets.clear();
+    m_lastIdentifyRequest.clear();
+    syncStatusIdentify();
+    syncIdentifyPoll();
+    emit changed();
+    request("identify.stop", {}, [this, reqId](const QJsonObject &result, const QString &error) {
+        if (reqId != m_identifyRequestId) {
+            return;
+        }
+        m_error = error;
+        if (error.isEmpty()) {
+            acceptIdentifyState(result);
+        }
+        emit changed();
+    });
+}
+
 void DaemonClient::request(const QString &method, const QJsonObject &params, Reply reply, int timeoutMs)
 {
     requestValue(method, params, [reply](const QJsonValue &value, const QString &error) {
@@ -407,8 +569,18 @@ void DaemonClient::readReplies()
                 pending.reply({}, tr("Invalid daemon status."));
                 continue;
             }
-            if (id.toULongLong() > m_statusFloor) {
+            const quint64 replyId = id.toULongLong();
+            bool notify = false;
+            if (replyId > m_identifyStatusFloor) {
+                acceptIdentifyState(status.value("identify").toObject());
+                notify = true;
+            }
+            if (replyId > m_statusFloor) {
                 acceptProfileState(status, "status");
+                notify = true;
+            }
+            if (notify) {
+                syncStatusIdentify();
                 emit changed();
             }
         } else if (pending.method.startsWith("profile.")) {
