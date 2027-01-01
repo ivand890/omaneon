@@ -214,6 +214,17 @@ same factor only when needed to fit. If the current order cannot fit, a later
 item can fill a gap in an earlier row. Press `Ctrl+Z` to undo the whole
 arrangement.
 
+Select a single device or zone (including a group member isolated with `I` or
+`Ctrl+Click`) and press `Super+C` (`Ctrl+C`) or click **Copy size** in the
+inspector to capture its width, height, rotation and shape as shown. Select one
+or more items or a group and press `Super+V` (`Ctrl+V`) or click **Paste size**
+to apply the copied size and rotation while keeping each item's center, or press
+`Super+Shift+V` (`Ctrl+Shift+V`) or click **Paste size and shape** to apply the
+shape and its options as well to items that can have one. The copy lives inside
+the window without touching the system clipboard, keeps exact dimensions (also
+for rings), applies atomically in one undo step, and leaves `Super+C`/`Super+V`
+and `Ctrl+C`/`Ctrl+V` working normally inside text fields.
+
 Open **Profiles** in the header to save the current setup, rename, duplicate
 or delete a profile. Use the arrow keys to select a profile and Enter to apply
 it. When the header shows **Unsaved**, choose **Update** to keep changes in
@@ -269,6 +280,9 @@ the active profile. Applying any profile discards those changes.
 | Arrange | S | Split into zones or rejoin |
 | Arrange | F2 | Rename selected zone |
 | Arrange | A | Arrange canvas or selection |
+| Arrange | Super+C / Ctrl+C | Copy size, rotation and shape |
+| Arrange | Super+V / Ctrl+V | Paste size and rotation |
+| Arrange | Super+Shift+V / Ctrl+Shift+V | Paste size, rotation and shape |
 | Arrange | 0 | Reset selected placements |
 | Arrange | Double-click | Reset selected placements |
 | Arrange | Ctrl+Z | Undo |

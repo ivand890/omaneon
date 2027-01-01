@@ -41,7 +41,7 @@ QT += gui-private
 HEADERS += ../src/settings.h ../src/profiles.h
 SOURCES += ../src/settings.cpp ../src/profiles.cpp
 
-SOURCES += product_tests.cpp profile_tests.cpp shape_tests.cpp order_tests.cpp hidden_tests.cpp group_tests.cpp arrange_tests.cpp
+SOURCES += product_tests.cpp profile_tests.cpp shape_tests.cpp order_tests.cpp hidden_tests.cpp group_tests.cpp arrange_tests.cpp copysize_tests.cpp
 
 HEADERS += ../src/layouteditor.h
 SOURCES += ../src/layouteditor.cpp

@@ -378,6 +378,7 @@ int runOrderTests(int argc, char **argv);
 int runHiddenTests(int argc, char **argv);
 int runGroupTests(int argc, char **argv);
 int runArrangeTests(int argc, char **argv);
+int runCopySizeTests(int argc, char **argv);
 int runProductTests(int argc, char **argv);
 
 int runInstallationTests(int argc, char **argv);
@@ -411,7 +412,7 @@ int main(int argc, char **argv)
         {"EffectFileTests", runEffectFileTests},
         {"ProfileTests", runProfileTests}, {"ShapeTests", runShapeTests}, {"OrderTests", runOrderTests},
         {"HiddenTests", runHiddenTests}, {"GroupTests", runGroupTests},
-        {"ArrangeTests", runArrangeTests},
+        {"ArrangeTests", runArrangeTests}, {"CopySizeTests", runCopySizeTests},
         {"InstallationTests", runInstallationTests}, {"ProductTests", runProductTests}
     };
     if (!testClass.isEmpty()) {
@@ -443,6 +444,7 @@ int main(int argc, char **argv)
     result |= runHiddenTests(argc, argv);
     result |= runGroupTests(argc, argv);
     result |= runArrangeTests(argc, argv);
+    result |= runCopySizeTests(argc, argv);
     return result | runProductTests(argc, argv);
 }
 #include "omaneon_tests.moc"
