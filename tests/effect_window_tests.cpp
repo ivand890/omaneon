@@ -21,6 +21,8 @@
 #include <QUuid>
 #include <QtTest>
 #include <functional>
+#include <qpa/qplatformdialoghelper.h>
+#include <sys/stat.h>
 
 namespace {
 
@@ -588,15 +590,22 @@ private slots:
         QObject *dialog = h.obj("effectFileDialog");
         QVERIFY(dialogs && exportPicker && dialog);
 
-        // Suggested export filename is <id>.qml.
+        // Suggested export filename is <id>.qml, and the picker disables native overwrite prompts
+        // so the window is the single place that confirms overwrites.
         const auto solidEntry = h.findCatalogEntry("solid", false);
         QVERIFY(!solidEntry.isEmpty());
-        QVariant prepared;
-        QVERIFY(QMetaObject::invokeMethod(dialogs, "prepareExportPicker",
-                                          Q_RETURN_ARG(QVariant, prepared),
-                                          Q_ARG(QVariant, solidEntry)));
-        QVERIFY(prepared.toBool());
-        QVERIFY(exportPicker->property("selectedFile").toUrl().toLocalFile().endsWith("/solid.qml"));
+        QVERIFY(exportPicker->property("options").toInt() & QFileDialogOptions::DontConfirmOverwrite);
+
+        const QString emptyExportDir = h.workDir + "/empty-export";
+        QVERIFY(QDir().mkpath(emptyExportDir));
+        dialogs->setProperty("lastFolder", QUrl::fromLocalFile(emptyExportDir));
+        QVERIFY(QMetaObject::invokeMethod(dialogs, "openExportPicker", Q_ARG(QVariant, solidEntry)));
+        QTRY_VERIFY(exportPicker->property("visible").toBool());
+        QCOMPARE(exportPicker->property("currentFolder").toUrl().toLocalFile(), emptyExportDir);
+        QCOMPARE(exportPicker->property("selectedFile").toUrl().toLocalFile(),
+                 emptyExportDir + "/solid.qml");
+        QVERIFY(QMetaObject::invokeMethod(exportPicker, "close"));
+        QTRY_VERIFY(!exportPicker->property("visible").toBool());
 
         // Export user effect to a path with spaces, #, % and non-ASCII: exact bytes round-trip.
         const auto exactEntry = h.findCatalogEntry("exact_fx", true);
@@ -608,12 +617,37 @@ private slots:
         QTRY_COMPARE(readBytes(outPath), exactSource);
         QVERIFY(!dialog->property("visible").toBool());
 
-        // Overwrite an existing unchanged file (as confirmed by the Save dialog).
+        // Exporting over an existing file always asks in the window with Cancel focused.
         const QByteArray oldContent = "old content before overwrite";
         writeBytes(outPath, oldContent);
         h.pickExport(exactEntry, QUrl::fromLocalFile(outPath));
-        QTRY_COMPARE(readBytes(outPath), exactSource);
-        QVERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
+        QCOMPARE(readBytes(outPath), oldContent);
+        auto *cancel = h.item("effectDialogCancel");
+        QVERIFY(cancel);
+        QTRY_VERIFY(cancel->hasActiveFocus());
+        // Pressing Return activates Cancel and leaves the existing file untouched.
+        QTest::keyClick(h.window, Qt::Key_Return);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(readBytes(outPath), oldContent);
+
+        // Exporting again and clicking Replace overwrites the unchanged file.
+        h.pickExport(exactEntry, QUrl::fromLocalFile(outPath));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
+        QTRY_VERIFY(cancel->hasActiveFocus());
+        h.clickItem("effectExportReplace");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(readBytes(outPath), exactSource);
+
+        // Exporting to a directory stays an error.
+        h.pickExport(solidEntry, QUrl::fromLocalFile(outDir));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("export-error"));
+        QVERIFY(h.item("effectDialogError")->property("text").toString().contains("directory"));
+        h.clickItem("effectDialogClose");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
 
         // Reject non-local URL cleanly.
         h.pickExport(solidEntry, QUrl("https://example.com/solid.qml"));
@@ -738,30 +772,96 @@ private slots:
         QTRY_VERIFY(!dialog->property("visible").toBool());
         QCOMPARE(readBytes(appearedPath), QByteArray("do not clobber me"));
 
-        // Case B: existing destination changes while effects.export is in flight -> prompt, then Replace.
-        const QString changedPath = root.filePath("changed.qml");
-        writeBytes(changedPath, "original");
+        // Case B: destination swapped AFTER the Replace prompt opened -> asks again with Cancel focused.
+        const QString swappedPath = root.filePath("swapped.qml");
+        writeBytes(swappedPath, "original content");
         QVERIFY(QMetaObject::invokeMethod(dialogs, "prepareExportPicker",
                                           Q_RETURN_ARG(QVariant, prepared),
                                           Q_ARG(QVariant, solidEntry)));
         QVERIFY(QMetaObject::invokeMethod(dialogs, "handleExportFilePicked",
-                                          Q_ARG(QVariant, QVariant::fromValue(QUrl::fromLocalFile(changedPath)))));
+                                          Q_ARG(QVariant, QVariant::fromValue(QUrl::fromLocalFile(swappedPath)))));
         const QJsonValue exportReq2 = drainUntil("effects.export");
         QVERIFY(!exportReq2.isUndefined());
-        writeBytes(changedPath, "changed concurrently with different length!");
         replyExport(exportReq2);
 
         QTRY_VERIFY(dialog->property("opened").toBool());
         QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
-        QCOMPARE(readBytes(changedPath), QByteArray("changed concurrently with different length!"));
         QTRY_VERIFY(cancel->hasActiveFocus());
 
+        // Swap the destination with a different file before clicking Replace.
+        QVERIFY(QFile::remove(swappedPath));
+        writeBytes(swappedPath, "swapped file content!");
         auto *replaceBtn = findItem(window->contentItem(), "effectExportReplace");
         QVERIFY(replaceBtn && replaceBtn->isVisible() && replaceBtn->isEnabled());
-        const QPoint pt = replaceBtn->mapToScene(replaceBtn->boundingRect().center()).toPoint();
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
+        const auto clickReplace = [&] {
+            const QPoint pt = replaceBtn->mapToScene(replaceBtn->boundingRect().center()).toPoint();
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pt);
+        };
+        clickReplace();
+        // Must NOT overwrite the swapped file; stays open, updates prompt, and re-focuses Cancel.
+        QCOMPARE(readBytes(swappedPath), QByteArray("swapped file content!"));
+        QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
+        QVERIFY(dialog->property("visible").toBool());
+        QVERIFY(findItem(window->contentItem(), "effectDialogMessage")
+                    ->property("text").toString().contains("changed"));
+        QTRY_VERIFY(cancel->hasActiveFocus());
+
+        // Metadata-only change (chmod changes mode + ctime while size and mtime stay unchanged)
+        // also re-prompts instead of overwriting.
+        QCOMPARE(::chmod(QFile::encodeName(swappedPath).constData(), 0600), 0);
+        clickReplace();
+        QCOMPARE(readBytes(swappedPath), QByteArray("swapped file content!"));
+        QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
+        QTRY_VERIFY(cancel->hasActiveFocus());
+
+        // Clicking Replace again with the destination matching the latest snapshot overwrites it.
+        clickReplace();
         QTRY_VERIFY(!dialog->property("visible").toBool());
-        QCOMPARE(readBytes(changedPath), exportedBytes);
+        QCOMPARE(readBytes(swappedPath), exportedBytes);
+
+        // Case C: destination disappears before Replace -> writes with replace = false and succeeds.
+        const QString vanishedPath = root.filePath("vanished.qml");
+        writeBytes(vanishedPath, "will vanish");
+        QVERIFY(QMetaObject::invokeMethod(dialogs, "prepareExportPicker",
+                                          Q_RETURN_ARG(QVariant, prepared),
+                                          Q_ARG(QVariant, solidEntry)));
+        QVERIFY(QMetaObject::invokeMethod(dialogs, "handleExportFilePicked",
+                                          Q_ARG(QVariant, QVariant::fromValue(QUrl::fromLocalFile(vanishedPath)))));
+        const QJsonValue exportReq3 = drainUntil("effects.export");
+        QVERIFY(!exportReq3.isUndefined());
+        replyExport(exportReq3);
+
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
+        QVERIFY(QFile::remove(vanishedPath));
+        clickReplace();
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(readBytes(vanishedPath), exportedBytes);
+
+        // Case D: destination is replaced by a directory before Replace -> error, never succeeds.
+        const QString dirRacePath = root.filePath("became_dir.qml");
+        writeBytes(dirRacePath, "initially a file");
+        QVERIFY(QMetaObject::invokeMethod(dialogs, "prepareExportPicker",
+                                          Q_RETURN_ARG(QVariant, prepared),
+                                          Q_ARG(QVariant, solidEntry)));
+        QVERIFY(QMetaObject::invokeMethod(dialogs, "handleExportFilePicked",
+                                          Q_ARG(QVariant, QVariant::fromValue(QUrl::fromLocalFile(dirRacePath)))));
+        const QJsonValue exportReq4 = drainUntil("effects.export");
+        QVERIFY(!exportReq4.isUndefined());
+        replyExport(exportReq4);
+
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
+        QVERIFY(QFile::remove(dirRacePath));
+        QVERIFY(QDir().mkpath(dirRacePath));
+        clickReplace();
+        QTRY_COMPARE(dialog->property("mode").toString(), QString("export-error"));
+        QVERIFY(QFileInfo(dirRacePath).isDir());
+        auto *closeBtn = findItem(window->contentItem(), "effectDialogClose");
+        QVERIFY(closeBtn);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          closeBtn->mapToScene(closeBtn->boundingRect().center()).toPoint());
+        QTRY_VERIFY(!dialog->property("visible").toBool());
 
         QVERIFY(warnings.isEmpty());
     }
@@ -1140,6 +1240,337 @@ private slots:
         QVERIFY(!client.effectFileBusy());
 
         QVERIFY(warnings.isEmpty());
+    }
+
+    void importExportFileUrlHostValidation()
+    {
+        WindowHarness h;
+        h.prepareDirs();
+        h.start(60000, "rainbow");
+
+        QObject *dialog = h.obj("effectFileDialog");
+        QVERIFY(dialog);
+        const auto solidEntry = h.findCatalogEntry("solid", false);
+        QVERIFY(!solidEntry.isEmpty());
+
+        const QString srcDir = h.workDir + "/host #1 café";
+        const QString srcPath = srcDir + "/local_host_fx.qml";
+        const QByteArray fxBytes = makeEffect("Localhost FX", "#3399ff");
+        writeBytes(srcPath, fxBytes);
+
+        // File URLs with non-empty, non-localhost hosts (and ports/userinfo) must be rejected.
+        const QList<QUrl> rejectedUrls{
+            QUrl("file://tmp/x.qml"),
+            QUrl("file://example.com/tmp/x.qml"),
+            QUrl("file://127.0.0.1/tmp/x.qml"),
+            QUrl("file://localhost:8080" + srcPath),
+            QUrl("file://user@localhost" + srcPath),
+            QUrl("https://example.com/remote.qml")
+        };
+        for (const QUrl &badUrl : rejectedUrls) {
+            h.pickImport(badUrl);
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QCOMPARE(dialog->property("mode").toString(), QString("import-error"));
+            QVERIFY(h.item("effectDialogError")->property("text").toString().contains("local files"));
+            h.clickItem("effectDialogClose");
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+
+            h.pickExport(solidEntry, badUrl);
+            QTRY_VERIFY(dialog->property("opened").toBool());
+            QCOMPARE(dialog->property("mode").toString(), QString("export-error"));
+            QVERIFY(h.item("effectDialogError")->property("text").toString().contains("local files"));
+            h.clickItem("effectDialogClose");
+            QTRY_VERIFY(!dialog->property("visible").toBool());
+        }
+
+        // file://localhost/... maps to the local path for import (including special characters).
+        QUrl localhostImportUrl = QUrl::fromLocalFile(srcPath);
+        localhostImportUrl.setHost(QStringLiteral("localhost"));
+        h.pickImport(localhostImportUrl);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("import-trust"));
+        h.clickItem("effectImportTrustConfirm");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(!h.findCatalogEntry("local_host_fx", true).isEmpty());
+        QCOMPARE(readBytes(h.userEffectsDir + "/local_host_fx.qml"), fxBytes);
+
+        // Uppercase LOCALHOST host also works for import.
+        const QString upperPath = h.workDir + "/upper_host_fx.qml";
+        const QByteArray upperBytes = makeEffect("Upper Host FX", "#55cc22");
+        writeBytes(upperPath, upperBytes);
+        QUrl upperHostUrl = QUrl::fromLocalFile(upperPath);
+        upperHostUrl.setHost(QStringLiteral("LOCALHOST"));
+        h.pickImport(upperHostUrl);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("import-trust"));
+        h.clickItem("effectImportTrustConfirm");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(!h.findCatalogEntry("upper_host_fx", true).isEmpty());
+
+        // file://localhost/... maps to the local path for export.
+        const auto importedEntry = h.findCatalogEntry("local_host_fx", true);
+        QVERIFY(!importedEntry.isEmpty());
+        const QString outPath = srcDir + "/exported_localhost.qml";
+        QUrl localhostExportUrl = QUrl::fromLocalFile(outPath);
+        localhostExportUrl.setHost(QStringLiteral("localhost"));
+        h.pickExport(importedEntry, localhostExportUrl);
+        QTRY_COMPARE(readBytes(outPath), fxBytes);
+        QVERIFY(!dialog->property("visible").toBool());
+
+        h.verifyNoWarnings();
+    }
+
+    void untrustedDisplayTextAndTrustWarningGeometryAtMinSize()
+    {
+        WindowHarness h;
+        h.prepareDirs();
+        h.start(60000, "rainbow");
+
+        h.window->resize(640, 460);
+        QTRY_COMPARE(h.window->width(), 640);
+        QTRY_COMPARE(h.window->height(), 460);
+        QTRY_VERIFY(h.window->property("compact").toBool());
+
+        QObject *dialog = h.obj("effectFileDialog");
+        QVERIFY(dialog);
+        const QRectF windowBounds(0, 0, 640, 460);
+        const QChar repl(QChar::ReplacementCharacter);
+
+        auto verifyInsideWindow = [&](const QString &name) -> QRectF {
+            QQuickItem *it = h.item(name);
+            if (!it || !it->isVisible()) {
+                return {};
+            }
+            return it->mapRectToScene(it->boundingRect());
+        };
+        auto assertFullyInside = [&](const QString &name, QRectF *out = nullptr) {
+            QRectF r;
+            QTRY_VERIFY2(!(r = verifyInsideWindow(name)).isEmpty(), qPrintable("Not visible: " + name));
+            QVERIFY2(windowBounds.contains(r),
+                     qPrintable(QString("%1 rect (%2,%3 %4x%5) outside 640x460")
+                                    .arg(name).arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height())));
+            if (out) {
+                *out = r;
+            }
+        };
+
+        // 1. Filename with 40 newlines at 640x460: warning and both buttons stay fully inside window.
+        const QString newlineFileName = QStringLiteral("a") + QString(40, QLatin1Char('\n'))
+            + QStringLiteral("b.qml");
+        const QString newlinePath = h.workDir + "/" + newlineFileName;
+        const QByteArray newlineFxBytes = makeEffect("From Newlines", "#44cc88");
+        writeBytes(newlinePath, newlineFxBytes);
+
+        h.pickImport(QUrl::fromLocalFile(newlinePath));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("import-trust"));
+        QTRY_VERIFY(h.item("effectDialogCancel")->hasActiveFocus());
+
+        const QString shownNewlineSubject = h.item("effectDialogSubject")->property("text").toString();
+        QVERIFY(!shownNewlineSubject.contains(QLatin1Char('\n')));
+        QVERIFY(shownNewlineSubject.contains(repl));
+
+        QRectF warnRect1, cancelRect1, importRect1;
+        assertFullyInside("effectTrustWarning", &warnRect1);
+        assertFullyInside("effectDialogCancel", &cancelRect1);
+        assertFullyInside("effectImportTrustConfirm", &importRect1);
+        QVERIFY(warnRect1.bottom() <= cancelRect1.top());
+        QVERIFY(warnRect1.bottom() <= importRect1.top());
+
+        // Real file bytes were read from the unsanitized path and can be imported after rename.
+        QTest::keyClick(h.window, Qt::Key_Tab);
+        QTRY_VERIFY(h.item("effectImportTrustConfirm")->hasActiveFocus());
+        QTest::keyClick(h.window, Qt::Key_Return);
+        QTRY_COMPARE(dialog->property("mode").toString(), QString("import-id"));
+        h.item("effectImportIdField")->setProperty("text", QString("from_newlines"));
+        QTest::keyClick(h.window, Qt::Key_Return);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(!h.findCatalogEntry("from_newlines", true).isEmpty());
+        QCOMPARE(readBytes(h.userEffectsDir + "/from_newlines.qml"), newlineFxBytes);
+
+        // 2. 251-character base name (+ ".qml" = 255 bytes) at 640x460: warning and buttons fit.
+        const QString longName = QString(251, QLatin1Char('a')) + QStringLiteral(".qml");
+        const QString longPath = h.workDir + "/" + longName;
+        writeBytes(longPath, makeEffect("Long Name", "#aa8844"));
+
+        h.pickImport(QUrl::fromLocalFile(longPath));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("import-trust"));
+        QTRY_VERIFY(h.item("effectDialogCancel")->hasActiveFocus());
+
+        QRectF warnRect2, cancelRect2, importRect2;
+        assertFullyInside("effectTrustWarning", &warnRect2);
+        assertFullyInside("effectDialogCancel", &cancelRect2);
+        assertFullyInside("effectImportTrustConfirm", &importRect2);
+        QVERIFY(warnRect2.bottom() <= cancelRect2.top());
+        QVERIFY(warnRect2.bottom() <= importRect2.top());
+        QVERIFY(h.item("effectDialogSubject")->height() <= 60);
+
+        QTest::keyClick(h.window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+
+        // 3. Error dialog with newlines + bidi + separators in path sanitizes subject & error and fits.
+        const QString evilDir = h.workDir + "/" + QStringLiteral("dir")
+            + QString(12, QLatin1Char('\n')) + QChar(0x202E) + QChar(0x2028) + QStringLiteral("end");
+        QVERIFY(QDir().mkpath(evilDir));
+        h.pickImport(QUrl::fromLocalFile(evilDir));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("import-error"));
+        const QString errSubject = h.item("effectDialogSubject")->property("text").toString();
+        const QString errText = h.item("effectDialogError")->property("text").toString();
+        for (const QString &shown : {errSubject, errText}) {
+            QVERIFY(!shown.contains(QLatin1Char('\n')));
+            QVERIFY(!shown.contains(QChar(0x202E)));
+            QVERIFY(!shown.contains(QChar(0x2028)));
+            QVERIFY(shown.contains(repl));
+        }
+        assertFullyInside("effectDialogClose");
+        h.clickItem("effectDialogClose");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+
+        // 4. Effect name with control chars, bidi RLO, and line/paragraph separators is sanitized
+        // in both the list row and the delete dialog while deleting the real effect ID.
+        const QString trickyEffectPath = h.workDir + "/tricky_name.qml";
+        const QByteArray trickySource =
+            "import QtQuick\n"
+            "Item {\n"
+            "    readonly property string name: \"Evil\\n\\t\\u202e\\u2028\\u2029Name\"\n"
+            "    Rectangle { anchors.fill: parent; color: \"#cc2244\" }\n"
+            "}\n";
+        writeBytes(trickyEffectPath, trickySource);
+        h.pickImport(QUrl::fromLocalFile(trickyEffectPath));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        h.clickItem("effectImportTrustConfirm");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(!h.findCatalogEntry("tricky_name", true).isEmpty());
+
+        auto *rowName = h.item("effectName-tricky_name");
+        QVERIFY(rowName);
+        const QString expectedSanitizedName =
+            QStringLiteral("Evil") + QString(5, repl) + QStringLiteral("Name");
+        QCOMPARE(rowName->property("text").toString(), expectedSanitizedName);
+
+        // Export overwrite prompt on a path containing newline + bidi sanitizes subject & message
+        // while replacing the real unsanitized path on disk.
+        const QString trickyExportPath = h.workDir + "/"
+            + QStringLiteral("ex\n") + QChar(0x202E) + QStringLiteral("out.qml");
+        writeBytes(trickyExportPath, "prior");
+        h.pickExport(h.findCatalogEntry("tricky_name", true), QUrl::fromLocalFile(trickyExportPath));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("export-overwrite"));
+        const QString overwriteSubj = h.item("effectDialogSubject")->property("text").toString();
+        const QString overwriteMsg = h.item("effectDialogMessage")->property("text").toString();
+        for (const QString &shown : {overwriteSubj, overwriteMsg}) {
+            QVERIFY(!shown.contains(QLatin1Char('\n')));
+            QVERIFY(!shown.contains(QChar(0x202E)));
+            QVERIFY(shown.contains(repl));
+        }
+        assertFullyInside("effectDialogCancel");
+        assertFullyInside("effectExportReplace");
+        h.clickItem("effectExportReplace");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QCOMPARE(readBytes(trickyExportPath), trickySource);
+
+        // Delete dialog shows sanitized effect name and deletes the real ID.
+        h.clickItem("effectDelete-user-tricky_name");
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(dialog->property("mode").toString(), QString("delete-confirm"));
+        QVERIFY(h.item("effectDialogSubject")->property("text").toString().contains(expectedSanitizedName));
+        assertFullyInside("effectDialogCancel");
+        assertFullyInside("effectDeleteConfirm");
+        h.clickItem("effectDeleteConfirm");
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QTRY_VERIFY(h.findCatalogEntry("tricky_name", true).isEmpty());
+
+        h.verifyNoWarnings();
+    }
+
+    void catalogRefreshPreservesRowActionFocus()
+    {
+        WindowHarness h;
+        h.prepareDirs();
+        writeBytes(h.userEffectsDir + "/row_fx.qml", makeEffect("Row FX", "#557799"));
+        // Short poll interval so imports/deletes from a second client refresh the list automatically.
+        h.start(50, "rainbow");
+
+        QQuickItem *effectList = h.item("effectList");
+        QObject *exportPicker = h.obj("exportEffectFileDialog");
+        QVERIFY(effectList && exportPicker);
+
+        int rowIdx = -1;
+        for (int i = 0; i < h.client->effects().size(); ++i) {
+            const auto entry = h.client->effects().at(i).toMap();
+            if (entry.value("id").toString() == "row_fx" && entry.value("user").toBool()) {
+                rowIdx = i;
+                break;
+            }
+        }
+        QVERIFY(rowIdx >= 0);
+
+        // Focus row_fx's Export button via keyboard Tab from the effect list.
+        effectList->setProperty("currentIndex", rowIdx);
+        effectList->forceActiveFocus(Qt::TabFocusReason);
+        QTRY_VERIFY(effectList->hasActiveFocus());
+        QTest::keyClick(h.window, Qt::Key_Tab);
+        QPointer<QQuickItem> oldExportBtn = h.item("effectExport-user-row_fx");
+        QVERIFY(oldExportBtn);
+        QTRY_VERIFY(oldExportBtn->hasActiveFocus());
+        QCOMPARE(h.window->activeFocusItem(), oldExportBtn.data());
+
+        // Second client imports another effect that sorts before row_fx, refreshing and shifting the list.
+        const auto ext1 = rpcCall(h.control, "effects.import", {
+            {"id", "aaa_external_1"},
+            {"data", QString::fromLatin1(makeEffect("AAA External 1", "#118844").toBase64())},
+            {"trust", true}
+        });
+        QVERIFY2(!ext1.contains("error"), qPrintable(QJsonDocument(ext1).toJson()));
+        QTRY_VERIFY(!h.findCatalogEntry("aaa_external_1", true).isEmpty());
+
+        // Focus must stay on row_fx's recreated Export button, NOT drop to effectList.
+        QTRY_VERIFY(h.item("effectExport-user-row_fx")
+                    && h.item("effectExport-user-row_fx")->hasActiveFocus());
+        QVERIFY(oldExportBtn.isNull() || oldExportBtn.data() != h.item("effectExport-user-row_fx"));
+        QCOMPARE(h.window->activeFocusItem(), h.item("effectExport-user-row_fx"));
+        QVERIFY(h.window->activeFocusItem() != effectList);
+
+        // Pressing Enter activates Export (not applying row_fx as the active effect).
+        QTest::keyClick(h.window, Qt::Key_Return);
+        QTRY_VERIFY(exportPicker->property("visible").toBool());
+        QCOMPARE(h.client->effect().value("id").toString(), QString("rainbow"));
+        QVERIFY(QMetaObject::invokeMethod(exportPicker, "close"));
+        QTRY_VERIFY(!exportPicker->property("visible").toBool());
+        // Closing the fallback FileDialog window offscreen leaves the main window inactive until reactivated.
+        h.window->requestActivate();
+        QTRY_VERIFY(h.window->isActive());
+
+        // Move focus to row_fx's Delete button, then import another effect from the second client.
+        auto *delBtn = h.item("effectDelete-user-row_fx");
+        QVERIFY(delBtn && delBtn->isVisible() && delBtn->isEnabled());
+        delBtn->forceActiveFocus(Qt::TabFocusReason);
+        QTRY_COMPARE(h.window->activeFocusItem(), delBtn);
+
+        const auto ext2 = rpcCall(h.control, "effects.import", {
+            {"id", "aaa_external_2"},
+            {"data", QString::fromLatin1(makeEffect("AAA External 2", "#229955").toBase64())},
+            {"trust", true}
+        });
+        QVERIFY2(!ext2.contains("error"), qPrintable(QJsonDocument(ext2).toJson()));
+        QTRY_VERIFY(!h.findCatalogEntry("aaa_external_2", true).isEmpty());
+
+        QTRY_VERIFY(h.item("effectDelete-user-row_fx")
+                    && h.item("effectDelete-user-row_fx")->hasActiveFocus());
+        QCOMPARE(h.window->activeFocusItem(), h.item("effectDelete-user-row_fx"));
+
+        // If the second client deletes row_fx while its Delete button has focus, focus falls back to the list.
+        const auto delReply = rpcCall(h.control, "effects.delete", {{"id", "row_fx"}});
+        QVERIFY2(!delReply.contains("error"), qPrintable(QJsonDocument(delReply).toJson()));
+        QTRY_VERIFY(h.findCatalogEntry("row_fx", true).isEmpty());
+        QTRY_VERIFY(effectList->hasActiveFocus());
+        QQuickItem *currentRow = effectList->property("currentItem").value<QQuickItem *>();
+        QVERIFY(h.window->activeFocusItem() == effectList
+                || h.window->activeFocusItem() == currentRow);
+
+        h.verifyNoWarnings();
     }
 };
 

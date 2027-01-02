@@ -1,5 +1,6 @@
 #include "daemonclient.h"
 #include "daemon.h"
+#include "displaytext.h"
 #include "effectfiles.h"
 #include "parameters.h"
 #include <QBuffer>
@@ -1567,6 +1568,35 @@ void DaemonClient::resetDeviceOutput(const QString &device)
     });
 }
 
+namespace {
+bool localFilePath(const QUrl &url, QString *pathOut)
+{
+    if (!url.isValid() || !url.isLocalFile()) {
+        return false;
+    }
+    if (url.port() != -1 || !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment()) {
+        return false;
+    }
+    const QString host = url.host();
+    if (!host.isEmpty() && host.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) != 0) {
+        return false;
+    }
+    QUrl normalized = url;
+    if (!host.isEmpty()) {
+        // Clear "localhost" so toLocalFile() maps file://localhost/path to /path.
+        normalized.setHost(QString());
+    }
+    const QString path = normalized.toLocalFile();
+    if (path.isEmpty() || path.contains(QChar('\0')) || path.startsWith(QStringLiteral("//"))) {
+        return false;
+    }
+    if (pathOut) {
+        *pathOut = path;
+    }
+    return true;
+}
+} // namespace
+
 int DaemonClient::maxEffectIdLength() const
 {
     return EffectFiles::MaxIdLength;
@@ -1575,6 +1605,11 @@ int DaemonClient::maxEffectIdLength() const
 QString DaemonClient::effectTrustWarning() const
 {
     return EffectFiles::trustWarning();
+}
+
+QString DaemonClient::sanitizeDisplayText(const QString &text)
+{
+    return DisplayText::sanitize(text);
 }
 
 QUrl DaemonClient::defaultEffectFolder() const
@@ -1589,8 +1624,9 @@ QUrl DaemonClient::defaultEffectFolder() const
 QUrl DaemonClient::suggestedExportUrl(const QString &id, const QUrl &folder) const
 {
     QString dir;
-    if (folder.isLocalFile()) {
-        const QFileInfo info(folder.toLocalFile());
+    QString folderPath;
+    if (localFilePath(folder, &folderPath)) {
+        const QFileInfo info(folderPath);
         if (info.isDir()) {
             dir = info.absoluteFilePath();
         }
@@ -1602,6 +1638,40 @@ QUrl DaemonClient::suggestedExportUrl(const QString &id, const QUrl &folder) con
         return QUrl::fromLocalFile(dir);
     }
     return QUrl::fromLocalFile(QDir(dir).filePath(id + QStringLiteral(".qml")));
+}
+
+DaemonClient::ExportTargetState DaemonClient::snapshotExportTarget(
+    const QString &path, ExportTargetSnapshot *out, QString *error)
+{
+    *out = {};
+    const QByteArray encoded = QFile::encodeName(path);
+    struct stat st {};
+    if (::lstat(encoded.constData(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            if (error) {
+                *error = tr("Cannot write effect file: %1 is a directory.").arg(path);
+            }
+            return ExportTargetState::IsDir;
+        }
+        out->valid = true;
+        out->dev = st.st_dev;
+        out->ino = st.st_ino;
+        out->size = st.st_size;
+        out->mode = st.st_mode;
+        out->mtimeSec = st.st_mtim.tv_sec;
+        out->mtimeNsec = st.st_mtim.tv_nsec;
+        out->ctimeSec = st.st_ctim.tv_sec;
+        out->ctimeNsec = st.st_ctim.tv_nsec;
+        return ExportTargetState::Exists;
+    }
+    if (errno == ENOENT) {
+        return ExportTargetState::Missing;
+    }
+    if (error) {
+        *error = tr("Cannot write effect file %1: %2")
+                     .arg(path, QString::fromLocal8Bit(std::strerror(errno)));
+    }
+    return ExportTargetState::Error;
 }
 
 void DaemonClient::clearPendingImport()
@@ -1619,6 +1689,7 @@ void DaemonClient::clearPendingExport()
     m_pendingExportId.clear();
     m_pendingExportPath.clear();
     m_pendingExportBytes.clear();
+    m_pendingExportSnapshot = {};
 }
 
 void DaemonClient::cancelEffectOperation()
@@ -1663,10 +1734,10 @@ QVariantMap DaemonClient::prepareEffectImport(const QUrl &fileUrl)
     if (!connected()) {
         return {{"ok", false}, {"error", tr("Daemon is not connected.")}};
     }
-    if (!fileUrl.isLocalFile()) {
+    QString path;
+    if (!localFilePath(fileUrl, &path)) {
         return {{"ok", false}, {"error", tr("Only local files can be imported.")}};
     }
-    const QString path = fileUrl.toLocalFile();
     const QString fileName = QFileInfo(path).fileName();
     QByteArray bytes;
     QString error;
@@ -1803,42 +1874,19 @@ QVariantMap DaemonClient::exportEffect(const QString &id, const QUrl &destinatio
     if (id.isEmpty()) {
         return {{"state", "error"}, {"error", tr("Expected effect id.")}};
     }
-    if (!destinationUrl.isLocalFile()) {
+    QString path;
+    if (!localFilePath(destinationUrl, &path)) {
         return {{"state", "error"}, {"error", tr("Only local files can be exported.")}};
     }
-    const QString path = destinationUrl.toLocalFile();
     if (path.isEmpty() || path.endsWith('/')) {
         return {{"state", "error"}, {"error", tr("Invalid destination path: %1").arg(path)}};
-    }
-
-    // Record whether the destination already existed when accepted in the Save dialog so
-    // an appeared or modified file is never overwritten without explicit confirmation.
-    ExportTargetSnapshot snapshot;
-    const QByteArray encodedPath = QFile::encodeName(path);
-    struct stat st {};
-    if (::lstat(encodedPath.constData(), &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
-            return {{"state", "error"},
-                    {"error", tr("Cannot write effect file: %1 is a directory.").arg(path)}};
-        }
-        snapshot.existed = true;
-        snapshot.dev = st.st_dev;
-        snapshot.ino = st.st_ino;
-        snapshot.size = st.st_size;
-        snapshot.mode = st.st_mode;
-        snapshot.mtimeSec = st.st_mtim.tv_sec;
-        snapshot.mtimeNsec = st.st_mtim.tv_nsec;
-    } else if (errno != ENOENT) {
-        return {{"state", "error"},
-                {"error", tr("Cannot write effect file %1: %2")
-                              .arg(path, QString::fromLocal8Bit(std::strerror(errno)))}};
     }
 
     m_effectFileBusy = true;
     emit effectFileBusyChanged();
     const quint64 generation = m_effectFileGeneration;
     requestDetailed("effects.export", {{"id", id}},
-        [this, generation, id, path, snapshot]
+        [this, generation, id, path]
         (const QJsonValue &value, const QString &, const QString &error) {
             if (generation != m_effectFileGeneration) {
                 return;
@@ -1857,59 +1905,47 @@ QVariantMap DaemonClient::exportEffect(const QString &id, const QUrl &destinatio
                 return;
             }
 
-            bool allowReplace = false;
-            if (snapshot.existed) {
-                struct stat current {};
-                const QByteArray encoded = QFile::encodeName(path);
-                if (::lstat(encoded.constData(), &current) == 0) {
-                    if (S_ISDIR(current.st_mode)) {
-                        emit effectExportFinished(
-                            QStringLiteral("error"), id, path,
-                            tr("Cannot write effect file: %1 is a directory.").arg(path));
-                        return;
-                    }
-                    const bool unchanged = current.st_dev == snapshot.dev
-                        && current.st_ino == snapshot.ino
-                        && current.st_size == snapshot.size
-                        && current.st_mode == snapshot.mode
-                        && current.st_mtim.tv_sec == snapshot.mtimeSec
-                        && current.st_mtim.tv_nsec == snapshot.mtimeNsec;
-                    if (!unchanged) {
-                        m_hasPendingExport = true;
-                        m_pendingExportId = id;
-                        m_pendingExportPath = path;
-                        m_pendingExportBytes = std::move(bytes);
-                        emit effectExportFinished(
-                            QStringLiteral("exists"), id, path,
-                            tr("The file '%1' changed after you selected it. Replace it?")
-                                .arg(QFileInfo(path).fileName()));
-                        return;
-                    }
-                    allowReplace = true;
-                } else if (errno != ENOENT) {
-                    emit effectExportFinished(
-                        QStringLiteral("error"), id, path,
-                        tr("Cannot write effect file %1: %2")
-                            .arg(path, QString::fromLocal8Bit(std::strerror(errno))));
-                    return;
-                }
-            }
-
+            // Always try a non-replacing write first so the window is the single place that
+            // asks before overwriting (e.g. after defaultSuffix adds ".qml").
             QString writeError;
             bool alreadyExists = false;
-            if (EffectFiles::writeExportFile(path, bytes, allowReplace, &writeError, {}, &alreadyExists)) {
+            if (EffectFiles::writeExportFile(path, bytes, false, &writeError, {}, &alreadyExists)) {
                 emit effectExportFinished(QStringLiteral("ok"), id, path, {});
-            } else if (alreadyExists) {
+                return;
+            }
+            if (!alreadyExists) {
+                emit effectExportFinished(QStringLiteral("error"), id, path, writeError);
+                return;
+            }
+
+            ExportTargetSnapshot snapshot;
+            QString statError;
+            auto state = snapshotExportTarget(path, &snapshot, &statError);
+            if (state == ExportTargetState::Missing) {
+                alreadyExists = false;
+                if (EffectFiles::writeExportFile(path, bytes, false, &writeError, {}, &alreadyExists)) {
+                    emit effectExportFinished(QStringLiteral("ok"), id, path, {});
+                    return;
+                }
+                if (!alreadyExists) {
+                    emit effectExportFinished(QStringLiteral("error"), id, path, writeError);
+                    return;
+                }
+                state = snapshotExportTarget(path, &snapshot, &statError);
+            }
+            if (state == ExportTargetState::Exists) {
                 m_hasPendingExport = true;
                 m_pendingExportId = id;
                 m_pendingExportPath = path;
                 m_pendingExportBytes = std::move(bytes);
+                m_pendingExportSnapshot = snapshot;
                 emit effectExportFinished(
                     QStringLiteral("exists"), id, path,
                     tr("The file '%1' already exists. Replace it?").arg(QFileInfo(path).fileName()));
-            } else {
-                emit effectExportFinished(QStringLiteral("error"), id, path, writeError);
+                return;
             }
+            emit effectExportFinished(QStringLiteral("error"), id, path,
+                                      statError.isEmpty() ? writeError : statError);
         }, 5000);
     return {{"state", "pending"}, {"id", id}, {"path", path}};
 }
@@ -1922,12 +1958,54 @@ QVariantMap DaemonClient::confirmExportOverwrite()
     const QString id = m_pendingExportId;
     const QString path = m_pendingExportPath;
     const QByteArray bytes = m_pendingExportBytes;
-    clearPendingExport();
+    const ExportTargetSnapshot expected = m_pendingExportSnapshot;
 
+    ExportTargetSnapshot current;
+    QString statError;
+    const auto state = snapshotExportTarget(path, &current, &statError);
+    if (state == ExportTargetState::IsDir || state == ExportTargetState::Error) {
+        clearPendingExport();
+        return {{"state", "error"}, {"id", id}, {"path", path}, {"error", statError}};
+    }
+
+    if (state == ExportTargetState::Exists) {
+        if (!expected.matches(current)) {
+            // Destination changed before Replace was clicked: re-snapshot and ask again.
+            m_pendingExportSnapshot = current;
+            return {{"state", "exists"}, {"id", id}, {"path", path},
+                    {"error", tr("The file '%1' changed after you selected it. Replace it?")
+                                  .arg(QFileInfo(path).fileName())}};
+        }
+        clearPendingExport();
+        QString writeError;
+        if (EffectFiles::writeExportFile(path, bytes, true, &writeError)) {
+            return {{"state", "ok"}, {"id", id}, {"path", path}};
+        }
+        return {{"state", "error"}, {"id", id}, {"path", path}, {"error", writeError}};
+    }
+
+    // Disappeared before Replace was clicked: publish atomically without replace.
     QString writeError;
-    if (EffectFiles::writeExportFile(path, bytes, true, &writeError)) {
+    bool alreadyExists = false;
+    if (EffectFiles::writeExportFile(path, bytes, false, &writeError, {}, &alreadyExists)) {
+        clearPendingExport();
         return {{"state", "ok"}, {"id", id}, {"path", path}};
     }
+    if (alreadyExists) {
+        ExportTargetSnapshot raced;
+        QString raceStatError;
+        const auto raceState = snapshotExportTarget(path, &raced, &raceStatError);
+        if (raceState == ExportTargetState::Exists) {
+            m_pendingExportSnapshot = raced;
+            return {{"state", "exists"}, {"id", id}, {"path", path},
+                    {"error", tr("The file '%1' changed after you selected it. Replace it?")
+                                  .arg(QFileInfo(path).fileName())}};
+        }
+        clearPendingExport();
+        return {{"state", "error"}, {"id", id}, {"path", path},
+                {"error", raceStatError.isEmpty() ? writeError : raceStatError}};
+    }
+    clearPendingExport();
     return {{"state", "error"}, {"id", id}, {"path", path}, {"error", writeError}};
 }
 

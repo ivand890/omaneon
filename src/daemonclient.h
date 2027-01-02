@@ -54,6 +54,7 @@ public:
     bool effectFileBusy() const { return m_effectFileBusy; }
     int maxEffectIdLength() const;
     Q_INVOKABLE QString effectTrustWarning() const;
+    Q_INVOKABLE static QString sanitizeDisplayText(const QString &text);
     Q_INVOKABLE QUrl defaultEffectFolder() const;
     Q_INVOKABLE QUrl suggestedExportUrl(const QString &id, const QUrl &folder = {}) const;
     Q_INVOKABLE QVariantMap prepareEffectImport(const QUrl &fileUrl);
@@ -134,14 +135,27 @@ private:
         QString method;
     };
     struct ExportTargetSnapshot {
-        bool existed = false;
+        bool valid = false;
         dev_t dev = 0;
         ino_t ino = 0;
         off_t size = 0;
         mode_t mode = 0;
         time_t mtimeSec = 0;
         long mtimeNsec = 0;
+        time_t ctimeSec = 0;
+        long ctimeNsec = 0;
+        bool matches(const ExportTargetSnapshot &other) const
+        {
+            return valid && other.valid
+                && dev == other.dev && ino == other.ino
+                && size == other.size && mode == other.mode
+                && mtimeSec == other.mtimeSec && mtimeNsec == other.mtimeNsec
+                && ctimeSec == other.ctimeSec && ctimeNsec == other.ctimeNsec;
+        }
     };
+    enum class ExportTargetState { Exists, Missing, IsDir, Error };
+    static ExportTargetState snapshotExportTarget(const QString &path, ExportTargetSnapshot *out,
+                                                  QString *error);
     void requestDetailed(const QString &method, const QJsonObject &params, DetailedValueReply reply,
                          int timeoutMs = 2000);
     void refreshEffects(const QString &reloadedActiveId = {}, std::function<void()> done = {});
@@ -248,6 +262,7 @@ private:
     QString m_pendingExportId;
     QString m_pendingExportPath;
     QByteArray m_pendingExportBytes;
+    ExportTargetSnapshot m_pendingExportSnapshot;
     quint64 m_statusFloor = 0;
     quint64 m_lightingRevision = 0;
     QVariantList m_devices;

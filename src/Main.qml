@@ -520,12 +520,56 @@ ApplicationWindow {
                         effectList.forceActiveFocus(Qt.TabFocusReason)
                     }
 
+                    function restoreEffectsFocus(focusedRowKey, focusedAction, target) {
+                        if (effectDialogs.dialogVisible || profiles.menuVisible || win.helpVisible)
+                            return
+                        if (focusedAction.length > 0 && focusedRowKey.length > 0
+                                && target >= 0 && target < effectList.count) {
+                            const entry = effectsModel[target]
+                            if (entry && effectRowKey(entry) === focusedRowKey) {
+                                let delegate = effectList.itemAtIndex(target)
+                                if (!delegate) {
+                                    effectList.positionViewAtIndex(target, ListView.Contain)
+                                    delegate = effectList.itemAtIndex(target)
+                                }
+                                const btn = delegate
+                                    ? (focusedAction === "export" ? delegate.exportAction
+                                       : focusedAction === "delete" ? delegate.deleteAction : null)
+                                    : null
+                                if (btn && btn.visible && btn.enabled) {
+                                    btn.forceActiveFocus(Qt.TabFocusReason)
+                                    return
+                                }
+                            }
+                        }
+                        effectList.forceActiveFocus(Qt.TabFocusReason)
+                    }
+
                     // Replacing daemonClient.effects resets ListView; restore the row and focus.
                     function syncEffectsModel() {
                         const oldList = effectsModel || []
                         const oldIdx = effectList.currentIndex
-                        const oldEntry = (oldIdx >= 0 && oldIdx < oldList.length) ? oldList[oldIdx] : null
-                        const hadFocus = effectList.activeFocus || isDescendant(win.activeFocusItem, effectList)
+                        let oldEntry = (oldIdx >= 0 && oldIdx < oldList.length) ? oldList[oldIdx] : null
+                        const focusedItem = win.activeFocusItem
+                        const hadFocus = effectList.activeFocus || isDescendant(focusedItem, effectList)
+                        let focusedRowKey = ""
+                        let focusedAction = ""
+                        if (focusedItem && isDescendant(focusedItem, effectList)) {
+                            let cur = focusedItem
+                            while (cur && cur !== effectList) {
+                                if (cur.rowKey !== undefined) {
+                                    focusedRowKey = cur.rowKey
+                                    if (cur.exportAction && isDescendant(focusedItem, cur.exportAction))
+                                        focusedAction = "export"
+                                    else if (cur.deleteAction && isDescendant(focusedItem, cur.deleteAction))
+                                        focusedAction = "delete"
+                                    if (cur.modelData)
+                                        oldEntry = cur.modelData
+                                    break
+                                }
+                                cur = cur.parent
+                            }
+                        }
                         const next = daemonClient.effects || []
                         effectsModel = next
                         if (highlightedImportId.length > 0
@@ -534,7 +578,7 @@ ApplicationWindow {
                         }
                         let target = -1
                         if (oldEntry) {
-                            const oldKey = effectRowKey(oldEntry)
+                            const oldKey = focusedRowKey.length > 0 ? focusedRowKey : effectRowKey(oldEntry)
                             target = next.findIndex(e => effectRowKey(e) === oldKey)
                             if (target < 0)
                                 target = next.findIndex(e => e.id === oldEntry.id && !!e.user === !!oldEntry.user)
@@ -544,6 +588,8 @@ ApplicationWindow {
                             target = 0
                         }
                         effectList.currentIndex = target
+                        if (hadFocus && focusedAction.length > 0 && effectList.visible && effectList.count > 0)
+                            effectList.forceLayout()
                         if (oldEntry && target >= 0) {
                             Qt.callLater(() => {
                                 if (effectList.currentIndex >= 0 && effectList.currentIndex < effectList.count)
@@ -551,7 +597,7 @@ ApplicationWindow {
                             })
                         }
                         if (hadFocus && !effectDialogs.dialogVisible && !profiles.menuVisible && !win.helpVisible)
-                            effectList.forceActiveFocus(Qt.TabFocusReason)
+                            restoreEffectsFocus(focusedRowKey, focusedAction, target)
                     }
 
                     Component.onCompleted: syncEffectsModel()
@@ -685,7 +731,11 @@ ApplicationWindow {
                                     readonly property bool isCurrent: effectList.currentIndex === index
                                     readonly property bool isImported: !isBroken && isUser
                                         && effectsPanel.highlightedImportId === modelData.id
-                                    readonly property string displayName: win.dynamicText(modelData.name) || (modelData.id || "")
+                                    readonly property string rowKey: effectsPanel.effectRowKey(modelData)
+                                    readonly property Item exportAction: exportButton
+                                    readonly property Item deleteAction: deleteButton
+                                    readonly property string displayName: daemonClient.sanitizeDisplayText(
+                                        win.dynamicText(modelData.name) || (modelData.id || ""))
                                     readonly property bool rowHovered: selectButton.hovered
                                         || exportButton.hovered || deleteButton.hovered
 
@@ -738,6 +788,7 @@ ApplicationWindow {
                                                         font.bold: effectRow.isActive
                                                         font.pixelSize: 13
                                                         elide: Text.ElideRight
+                                                        maximumLineCount: 1
                                                         horizontalAlignment: Text.AlignLeft
                                                         Layout.fillWidth: true
                                                         Layout.minimumWidth: 0
@@ -766,7 +817,8 @@ ApplicationWindow {
                                                 }
                                                 Label {
                                                     visible: effectRow.isBroken
-                                                    text: qsTr("Effect error: %1").arg(win.errorText(effectRow.modelData.error))
+                                                    text: qsTr("Effect error: %1").arg(
+                                                        daemonClient.sanitizeDisplayText(win.errorText(effectRow.modelData.error)))
                                                     textFormat: Text.PlainText
                                                     color: theme.error
                                                     font.pixelSize: 11

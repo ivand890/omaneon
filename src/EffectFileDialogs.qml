@@ -40,6 +40,8 @@ Item {
     function restoreFocus() {
         const target = previousFocus
         previousFocus = null
+        if (root.Window.window)
+            root.Window.window.requestActivate()
         if (target && target.visible && target.enabled)
             target.forceActiveFocus(Qt.TabFocusReason)
     }
@@ -205,6 +207,7 @@ Item {
         title: qsTr("Export effect")
         fileMode: FileDialog.SaveFile
         defaultSuffix: "qml"
+        options: FileDialog.DontConfirmOverwrite
         nameFilters: [qsTr("QML effects (*.qml)"), qsTr("All files (*)")]
         onAccepted: {
             if (currentFolder.toString().length > 0)
@@ -403,6 +406,8 @@ Item {
                 root.exportTargetId = ""
                 root.exportTargetName = ""
                 close()
+            } else if (res.state === "exists") {
+                openExportOverwrite(res.path || fileName, res.error || "")
             } else {
                 openError("export-error", root.exportTargetName || res.id || "", res.error || "")
             }
@@ -454,6 +459,7 @@ Item {
             Label {
                 objectName: "effectDialogTitle"
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 text: dialog.mode === "import-trust" ? qsTr("Import effect?")
                     : dialog.mode === "import-id"
                         ? (dialog.conflictKind === "bundled" ? qsTr("Choose another effect ID")
@@ -476,19 +482,25 @@ Item {
                 objectName: "effectDialogSubject"
                 visible: text.length > 0
                 Layout.fillWidth: true
-                text: dialog.fileName.length > 0 ? qsTr("File: %1").arg(dialog.fileName)
-                    : dialog.targetName.length > 0 ? qsTr("Effect: %1").arg(dialog.targetName)
-                    : ""
+                Layout.minimumWidth: 0
+                text: dialog.fileName.length > 0
+                    ? qsTr("File: %1").arg(daemonClient.sanitizeDisplayText(dialog.fileName))
+                    : dialog.targetName.length > 0
+                        ? qsTr("Effect: %1").arg(daemonClient.sanitizeDisplayText(dialog.targetName))
+                        : ""
                 textFormat: Text.PlainText
                 color: theme.foreground
                 font.pixelSize: 13
                 font.bold: dialog.mode === "import-trust" || dialog.mode === "delete-confirm"
                 wrapMode: Text.WrapAnywhere
+                maximumLineCount: 2
+                elide: Text.ElideRight
             }
 
             Rectangle {
                 visible: dialog.mode === "import-trust"
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 implicitHeight: warningLabel.implicitHeight + 16
                 radius: Math.max(4, theme.radius)
                 color: theme.surface
@@ -517,11 +529,14 @@ Item {
                 objectName: "effectDialogMessage"
                 visible: dialog.message.length > 0
                 Layout.fillWidth: true
-                text: dialog.message
+                Layout.minimumWidth: 0
+                text: daemonClient.sanitizeDisplayText(dialog.message)
                 textFormat: Text.PlainText
                 color: dialog.mode === "delete-active" ? theme.warning : theme.secondaryText
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
+                maximumLineCount: 6
+                elide: Text.ElideRight
             }
 
             TextField {
@@ -543,11 +558,14 @@ Item {
                 objectName: "effectDialogError"
                 visible: dialog.error.length > 0
                 Layout.fillWidth: true
-                text: root.errorText(dialog.error)
+                Layout.minimumWidth: 0
+                text: daemonClient.sanitizeDisplayText(root.errorText(dialog.error))
                 textFormat: Text.PlainText
                 color: theme.error
                 font.pixelSize: 13
                 wrapMode: Text.Wrap
+                maximumLineCount: 6
+                elide: Text.ElideRight
             }
 
             RowLayout {
