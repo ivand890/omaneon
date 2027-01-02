@@ -290,6 +290,9 @@ the active profile. Applying any profile discards those changes.
 | Effects | J | Next effect |
 | Effects | K | Previous effect |
 | Effects | Enter | Apply effect |
+| Effects | Ctrl+I | Import effect |
+| Effects | E | Export effect |
+| Effects | Delete | Delete user effect |
 | General | Ctrl+Tab | Leave canvas for controls |
 | General | Ctrl+P | Open profiles |
 | General | ? | Show shortcuts |
@@ -329,9 +332,16 @@ Effects use `effects/` under the configuration directory (default
 overrides those search paths, with its first entry acting as the user effects
 directory.
 
-To share an effect, export it with `omaneon effects export <id> <file>` (pass
-`--replace` to overwrite an existing file) and import it with
-`omaneon effects import <file> [--as <id>] [--replace] [--trust]`. Effect files
+To share an effect, use the **Effects** panel in the window or the CLI. In the
+window, click **Import** (or press `Ctrl+I`) to pick a `.qml` file, review the
+trust warning shown on every import, and rename or explicitly replace a taken
+name; imported effects are highlighted in the list without changing the active
+lighting. Healthy effects have an **Export** action (`E`) that suggests
+`<id>.qml`, and your own effects carry a **User** badge with a **Delete** action
+(`Delete`) that asks for confirmation (including broken user effects; select
+another effect first before deleting the active one). From the CLI, export with
+`omaneon effects export <id> <file>` (pass `--replace` to overwrite an existing
+file) and import with `omaneon effects import <file> [--as <id>] [--replace] [--trust]`. Effect files
 must be valid UTF-8 and at most 256 KiB; comments and formatting are preserved
 unchanged, and current parameter values are not included. An effect is a QML
 program that runs with your user permissions, so only import effects from an

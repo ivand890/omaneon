@@ -356,8 +356,11 @@ bool readSourceFile(const QString &path, QByteArray *bytes, QString *error)
 }
 
 bool writeExportFile(const QString &path, const QByteArray &bytes, bool replace, QString *error,
-                     const std::function<void()> &beforePublish)
+                     const std::function<void()> &beforePublish, bool *alreadyExists)
 {
+    if (alreadyExists) {
+        *alreadyExists = false;
+    }
     if (path.isEmpty() || path.endsWith('/')) {
         *error = QObject::tr("Invalid destination path: %1").arg(path);
         return false;
@@ -382,6 +385,9 @@ bool writeExportFile(const QString &path, const QByteArray &bytes, bool replace,
             return false;
         }
         if (!replace) {
+            if (alreadyExists) {
+                *alreadyExists = true;
+            }
             *error = QObject::tr("File already exists: %1. Pass --replace to overwrite.").arg(path);
             return false;
         }
@@ -395,6 +401,9 @@ bool writeExportFile(const QString &path, const QByteArray &bytes, bool replace,
         return true;
     }
     if (!replace && err == EEXIST) {
+        if (alreadyExists) {
+            *alreadyExists = true;
+        }
         *error = QObject::tr("File already exists: %1. Pass --replace to overwrite.").arg(path);
     } else {
         *error = QObject::tr("Cannot write effect file %1: %2").arg(path, errnoText(err));

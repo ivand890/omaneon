@@ -80,6 +80,9 @@ Item {
         {section: qsTr("Effects"), keys: qsTr("J"), action: qsTr("Next effect")},
         {section: qsTr("Effects"), keys: qsTr("K"), action: qsTr("Previous effect")},
         {section: qsTr("Effects"), keys: qsTr("Enter"), action: qsTr("Apply effect")},
+        {section: qsTr("Effects"), keys: qsTr("Ctrl+I"), action: qsTr("Import effect")},
+        {section: qsTr("Effects"), keys: qsTr("E"), action: qsTr("Export effect")},
+        {section: qsTr("Effects"), keys: qsTr("Delete"), action: qsTr("Delete user effect")},
 
         // General
         {section: qsTr("General"), keys: qsTr("Ctrl+Tab"), action: qsTr("Leave canvas for controls")},
