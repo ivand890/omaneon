@@ -304,7 +304,11 @@ identically.
   user's permissions and has no sandbox, nothing from a file is executed or
   stored until the user accepts the warning ("Warning: An effect is a program
   that runs with your user permissions. Only import effects from an author you
-  trust."). The CLI prompts interactively on a terminal; `--trust` accepts in
+  trust."). The window reads the chosen file once and shows this warning on
+  every import with Cancel initially focused before sending anything to the
+  daemon; taken bundled names require renaming, taken user names offer rename
+  or explicit replace, and a new effect is highlighted in the list without
+  selecting it. The CLI prompts interactively on a terminal; `--trust` accepts in
   advance and is required without an interactive terminal or with `--json`.
   `effects.import` requires `"trust": true`. With `--json`, stdout contains only
   JSON and never the warning or prompt.

@@ -10,8 +10,10 @@
 #include <QObject>
 #include <QTimer>
 #include <QProcess>
+#include <QUrl>
 #include <QVariantMap>
 #include <functional>
+#include <sys/types.h>
 
 class DaemonClient : public QObject
 {
@@ -24,6 +26,8 @@ class DaemonClient : public QObject
     Q_PROPERTY(QString fillColor READ fillColor NOTIFY changed)
     Q_PROPERTY(QVariantList effects READ effects NOTIFY effectsChanged)
     Q_PROPERTY(QVariantMap effect READ effect NOTIFY changed)
+    Q_PROPERTY(bool effectFileBusy READ effectFileBusy NOTIFY effectFileBusyChanged)
+    Q_PROPERTY(int maxEffectIdLength READ maxEffectIdLength CONSTANT)
     Q_PROPERTY(QVariantMap output READ output NOTIFY changed)
     Q_PROPERTY(QVariantMap layout READ layout NOTIFY changed)
     Q_PROPERTY(QString preview READ preview NOTIFY previewChanged)
@@ -47,6 +51,19 @@ public:
     QString error() const { return m_startError.isEmpty() ? m_error : m_startError; }
     QVariantList effects() const { return m_effects; }
     QVariantMap effect() const { return m_effect; }
+    bool effectFileBusy() const { return m_effectFileBusy; }
+    int maxEffectIdLength() const;
+    Q_INVOKABLE QString effectTrustWarning() const;
+    Q_INVOKABLE static QString sanitizeDisplayText(const QString &text);
+    Q_INVOKABLE QUrl defaultEffectFolder() const;
+    Q_INVOKABLE QUrl suggestedExportUrl(const QString &id, const QUrl &folder = {}) const;
+    Q_INVOKABLE QVariantMap prepareEffectImport(const QUrl &fileUrl);
+    Q_INVOKABLE QVariantMap acceptEffectImportTrust();
+    Q_INVOKABLE QVariantMap submitEffectImport(const QString &id, bool replace = false);
+    Q_INVOKABLE QVariantMap exportEffect(const QString &id, const QUrl &destinationUrl);
+    Q_INVOKABLE QVariantMap confirmExportOverwrite();
+    Q_INVOKABLE QVariantMap deleteEffect(const QString &id);
+    Q_INVOKABLE void cancelEffectOperation();
     QVariantMap output() const { return m_output; }
     Q_INVOKABLE void setOutput(const QString &device, const QString &key, const QVariant &value);
     Q_INVOKABLE void resetOutput();
@@ -96,6 +113,11 @@ signals:
     void profileFinished(const QString &action, const QString &error);
     void previewChanged();
     void effectsChanged();
+    void effectFileBusyChanged();
+    void effectImportFinished(const QString &state, const QString &id, const QString &error);
+    void effectExportFinished(const QString &state, const QString &id, const QString &path,
+                              const QString &error);
+    void effectDeleteFinished(const QString &state, const QString &id, const QString &error);
     void connectionFailed(bool unavailable, const QString &message);
 
 private:
@@ -105,11 +127,40 @@ private:
     friend class HiddenTests;
     friend class GroupTests;
     friend class CopySizeTests;
+    friend class EffectWindowTests;
+    using DetailedValueReply = std::function<void(const QJsonValue &, const QString &, const QString &)>;
     struct Pending {
-        ValueReply reply;
+        DetailedValueReply reply;
         QTimer *timer;
         QString method;
     };
+    struct ExportTargetSnapshot {
+        bool valid = false;
+        dev_t dev = 0;
+        ino_t ino = 0;
+        off_t size = 0;
+        mode_t mode = 0;
+        time_t mtimeSec = 0;
+        long mtimeNsec = 0;
+        time_t ctimeSec = 0;
+        long ctimeNsec = 0;
+        bool matches(const ExportTargetSnapshot &other) const
+        {
+            return valid && other.valid
+                && dev == other.dev && ino == other.ino
+                && size == other.size && mode == other.mode
+                && mtimeSec == other.mtimeSec && mtimeNsec == other.mtimeNsec
+                && ctimeSec == other.ctimeSec && ctimeNsec == other.ctimeNsec;
+        }
+    };
+    enum class ExportTargetState { Exists, Missing, IsDir, Error };
+    static ExportTargetState snapshotExportTarget(const QString &path, ExportTargetSnapshot *out,
+                                                  QString *error);
+    void requestDetailed(const QString &method, const QJsonObject &params, DetailedValueReply reply,
+                         int timeoutMs = 2000);
+    void refreshEffects(const QString &reloadedActiveId = {}, std::function<void()> done = {});
+    void clearPendingImport();
+    void clearPendingExport();
     void requestLighting(const QString &method, const QJsonObject &params, Reply reply);
     void acceptProfileState(const QJsonObject &result, const QString &action);
     void sendOutputEdits();
@@ -200,6 +251,18 @@ private:
     QJsonObject m_status;
     QVariantList m_profiles;
     bool m_profileBusy = false;
+    bool m_effectFileBusy = false;
+    quint64 m_effectFileGeneration = 0;
+    bool m_hasPendingImport = false;
+    bool m_pendingImportTrusted = false;
+    QByteArray m_pendingImportBytes;
+    QString m_pendingImportFileName;
+    QString m_pendingImportId;
+    bool m_hasPendingExport = false;
+    QString m_pendingExportId;
+    QString m_pendingExportPath;
+    QByteArray m_pendingExportBytes;
+    ExportTargetSnapshot m_pendingExportSnapshot;
     quint64 m_statusFloor = 0;
     quint64 m_lightingRevision = 0;
     QVariantList m_devices;

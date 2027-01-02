@@ -17,6 +17,7 @@ class I18nTests : public QObject
     Q_OBJECT
 private slots:
     void errorParts();
+    void sanitizeDisplayText();
     void dynamicLookup();
     void bundledCatalog();
 };
@@ -32,6 +33,36 @@ void I18nTests::errorParts()
         QCOMPARE(DisplayText::error(opaque)["message"].toString(), opaque);
         QVERIFY(DisplayText::error(opaque)["file"].toString().isEmpty());
     }
+}
+
+void I18nTests::sanitizeDisplayText()
+{
+    const QChar repl(QChar::ReplacementCharacter);
+    // Clean text (ASCII, spaces, HTML-like chars, accented UTF-8, non-BMP emoji) stays unchanged.
+    for (const QString &clean : {QString(), QStringLiteral("Solid"),
+                                 QStringLiteral("<b>Bright</b> #1 50% café"),
+                                 QString::fromUtf8("\xF0\x9F\x8C\x88 rainbow.qml")}) {
+        QCOMPARE(DisplayText::sanitize(clean), clean);
+    }
+
+    // C0 controls, DEL, C1 controls, line/paragraph separators, and all 12 bidi controls.
+    const QList<ushort> unsafeCodes{
+        0x0000, 0x0007, 0x0008, 0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x001B, 0x001F,
+        0x007F, 0x0080, 0x0085, 0x009B, 0x009F,
+        0x2028, 0x2029,
+        0x061C, 0x200E, 0x200F,
+        0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+        0x2066, 0x2067, 0x2068, 0x2069
+    };
+    for (const ushort code : unsafeCodes) {
+        const QString input = QStringLiteral("a") + QChar(code) + QStringLiteral("b");
+        const QString expected = QStringLiteral("a") + repl + QStringLiteral("b");
+        QCOMPARE(DisplayText::sanitize(input), expected);
+    }
+
+    const QString spoofed = QStringLiteral("safe") + QChar(0x202E) + QStringLiteral("lmq.png");
+    QCOMPARE(DisplayText::sanitize(spoofed),
+             QStringLiteral("safe") + repl + QStringLiteral("lmq.png"));
 }
 
 void I18nTests::dynamicLookup()

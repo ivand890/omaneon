@@ -21,7 +21,8 @@ bool decodeBase64Source(const QString &encoded, QByteArray *bytes, QString *erro
 
 bool readSourceFile(const QString &path, QByteArray *bytes, QString *error);
 bool writeExportFile(const QString &path, const QByteArray &bytes, bool replace, QString *error,
-                     const std::function<void()> &beforePublish = {});
+                     const std::function<void()> &beforePublish = {},
+                     bool *alreadyExists = nullptr);
 
 QString trustWarning();
 bool confirmImport(const QString &id, const QString &filePath, bool trust, bool json,

@@ -5,4 +5,5 @@
 
 namespace DisplayText {
 QVariantMap error(const QString &source);
+QString sanitize(const QString &source);
 }

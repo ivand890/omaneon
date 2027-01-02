@@ -5304,7 +5304,7 @@ private slots:
         // Filter by section name.
         QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
         typeText("effects");
-        QCOMPARE(list->property("count").toInt(), 3);
+        QCOMPARE(list->property("count").toInt(), 6);
 
         // Typing 'q' or '?' in search filters text without quitting or closing the overlay.
         QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);

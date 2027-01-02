@@ -1,10 +1,19 @@
 #include "daemonclient.h"
 #include "daemon.h"
+#include "displaytext.h"
+#include "effectfiles.h"
 #include "parameters.h"
 #include <QBuffer>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QStandardPaths>
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <sys/stat.h>
 
 DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
     : QObject(parent), m_path(socketPath)
@@ -41,8 +50,11 @@ DaemonClient::DaemonClient(const QString &socketPath, QObject *parent)
         m_color.clear();
         m_previewImage = QImage();
         m_preview.clear();
+        m_effects.clear();
+        emit effectsChanged();
         m_effect.clear();
         m_edits.clear();
+        cancelEffectOperation();
         emit previewChanged();
         emit changed();
         failAll(tr("Daemon disconnected."));
@@ -317,8 +329,17 @@ void DaemonClient::request(const QString &method, const QJsonObject &params, Rep
 void DaemonClient::requestValue(const QString &method, const QJsonObject &params, ValueReply reply,
                                 int timeoutMs)
 {
+    requestDetailed(method, params, [reply = std::move(reply)]
+                    (const QJsonValue &value, const QString &, const QString &error) {
+        reply(value, error);
+    }, timeoutMs);
+}
+
+void DaemonClient::requestDetailed(const QString &method, const QJsonObject &params,
+                                   DetailedValueReply reply, int timeoutMs)
+{
     if (!connected()) {
-        reply({}, tr("Daemon is not connected."));
+        reply({}, {}, tr("Daemon is not connected."));
         return;
     }
     const QString id = QString::number(++m_nextId);
@@ -331,7 +352,7 @@ void DaemonClient::requestValue(const QString &method, const QJsonObject &params
         }
         const auto pending = m_pending.take(id);
         pending.timer->deleteLater();
-        pending.reply({}, tr("Daemon request timed out."));
+        pending.reply({}, {}, tr("Daemon request timed out."));
     });
     timer->start(timeoutMs);
     const QJsonObject request{{"id", id}, {"method", method}, {"params", params}};
@@ -345,7 +366,7 @@ void DaemonClient::failAll(const QString &message)
     for (const auto &item : pending) {
         item.timer->stop();
         item.timer->deleteLater();
-        item.reply({}, message);
+        item.reply({}, {}, message);
     }
 }
 
@@ -395,8 +416,9 @@ void DaemonClient::readReplies()
         pending.timer->stop();
         pending.timer->deleteLater();
         if (error) {
-            pending.reply({}, object.value("error").toObject().value("message")
-                          .toString(tr("Daemon request failed.")));
+            const auto errObj = object.value("error").toObject();
+            pending.reply({}, errObj.value("code").toString(),
+                          errObj.value("message").toString(tr("Daemon request failed.")));
             continue;
         }
         const auto value = object.value("result");
@@ -404,7 +426,7 @@ void DaemonClient::readReplies()
             const auto status = value.toObject();
             if (!status.value("version").isString() || status.value("protocol").toInt() != 1
                 || !status.value("pid").isDouble() || !status.value("uptimeSeconds").isDouble()) {
-                pending.reply({}, tr("Invalid daemon status."));
+                pending.reply({}, {}, tr("Invalid daemon status."));
                 continue;
             }
             if (id.toULongLong() > m_statusFloor) {
@@ -415,7 +437,7 @@ void DaemonClient::readReplies()
             // Ignore older polls arriving after the command's authoritative state.
             m_statusFloor = id.toULongLong();
         }
-        pending.reply(value, {});
+        pending.reply(value, {}, {});
     }
 }
 
@@ -1544,4 +1566,483 @@ void DaemonClient::resetDeviceOutput(const QString &device)
         }
         emit changed();
     });
+}
+
+namespace {
+bool localFilePath(const QUrl &url, QString *pathOut)
+{
+    if (!url.isValid() || !url.isLocalFile()) {
+        return false;
+    }
+    if (url.port() != -1 || !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment()) {
+        return false;
+    }
+    const QString host = url.host();
+    if (!host.isEmpty() && host.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) != 0) {
+        return false;
+    }
+    QUrl normalized = url;
+    if (!host.isEmpty()) {
+        // Clear "localhost" so toLocalFile() maps file://localhost/path to /path.
+        normalized.setHost(QString());
+    }
+    const QString path = normalized.toLocalFile();
+    if (path.isEmpty() || path.contains(QChar('\0')) || path.startsWith(QStringLiteral("//"))) {
+        return false;
+    }
+    if (pathOut) {
+        *pathOut = path;
+    }
+    return true;
+}
+} // namespace
+
+int DaemonClient::maxEffectIdLength() const
+{
+    return EffectFiles::MaxIdLength;
+}
+
+QString DaemonClient::effectTrustWarning() const
+{
+    return EffectFiles::trustWarning();
+}
+
+QString DaemonClient::sanitizeDisplayText(const QString &text)
+{
+    return DisplayText::sanitize(text);
+}
+
+QUrl DaemonClient::defaultEffectFolder() const
+{
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::HomeLocation);
+    if (dir.isEmpty()) {
+        dir = QDir::homePath();
+    }
+    return QUrl::fromLocalFile(dir);
+}
+
+QUrl DaemonClient::suggestedExportUrl(const QString &id, const QUrl &folder) const
+{
+    QString dir;
+    QString folderPath;
+    if (localFilePath(folder, &folderPath)) {
+        const QFileInfo info(folderPath);
+        if (info.isDir()) {
+            dir = info.absoluteFilePath();
+        }
+    }
+    if (dir.isEmpty()) {
+        dir = defaultEffectFolder().toLocalFile();
+    }
+    if (id.isEmpty() || id.contains('/') || id.contains(QChar('\0'))) {
+        return QUrl::fromLocalFile(dir);
+    }
+    return QUrl::fromLocalFile(QDir(dir).filePath(id + QStringLiteral(".qml")));
+}
+
+DaemonClient::ExportTargetState DaemonClient::snapshotExportTarget(
+    const QString &path, ExportTargetSnapshot *out, QString *error)
+{
+    *out = {};
+    const QByteArray encoded = QFile::encodeName(path);
+    struct stat st {};
+    if (::lstat(encoded.constData(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            if (error) {
+                *error = tr("Cannot write effect file: %1 is a directory.").arg(path);
+            }
+            return ExportTargetState::IsDir;
+        }
+        out->valid = true;
+        out->dev = st.st_dev;
+        out->ino = st.st_ino;
+        out->size = st.st_size;
+        out->mode = st.st_mode;
+        out->mtimeSec = st.st_mtim.tv_sec;
+        out->mtimeNsec = st.st_mtim.tv_nsec;
+        out->ctimeSec = st.st_ctim.tv_sec;
+        out->ctimeNsec = st.st_ctim.tv_nsec;
+        return ExportTargetState::Exists;
+    }
+    if (errno == ENOENT) {
+        return ExportTargetState::Missing;
+    }
+    if (error) {
+        *error = tr("Cannot write effect file %1: %2")
+                     .arg(path, QString::fromLocal8Bit(std::strerror(errno)));
+    }
+    return ExportTargetState::Error;
+}
+
+void DaemonClient::clearPendingImport()
+{
+    m_hasPendingImport = false;
+    m_pendingImportTrusted = false;
+    m_pendingImportBytes.clear();
+    m_pendingImportFileName.clear();
+    m_pendingImportId.clear();
+}
+
+void DaemonClient::clearPendingExport()
+{
+    m_hasPendingExport = false;
+    m_pendingExportId.clear();
+    m_pendingExportPath.clear();
+    m_pendingExportBytes.clear();
+    m_pendingExportSnapshot = {};
+}
+
+void DaemonClient::cancelEffectOperation()
+{
+    ++m_effectFileGeneration;
+    clearPendingImport();
+    clearPendingExport();
+    if (m_effectFileBusy) {
+        m_effectFileBusy = false;
+        emit effectFileBusyChanged();
+    }
+}
+
+void DaemonClient::refreshEffects(const QString &reloadedActiveId, std::function<void()> done)
+{
+    requestValue("effects.list", {}, [this, done = std::move(done)]
+                 (const QJsonValue &result, const QString &error) {
+        const auto effects = result.toArray().toVariantList();
+        if (error.isEmpty() && effects != m_effects) {
+            m_effects = effects;
+            emit effectsChanged();
+        }
+        if (done) {
+            done();
+        }
+    }, 5000);
+    if (!reloadedActiveId.isEmpty() && reloadedActiveId == m_effect.value("id").toString()) {
+        requestLighting("effect.get", {}, [this](const QJsonObject &result, const QString &error) {
+            const bool editing = std::any_of(m_edits.keyBegin(), m_edits.keyEnd(),
+                [](const QString &key) { return key.startsWith('/'); });
+            if (error.isEmpty() && !editing) {
+                m_effect = result.toVariantMap();
+                emit changed();
+            }
+        });
+    }
+}
+
+QVariantMap DaemonClient::prepareEffectImport(const QUrl &fileUrl)
+{
+    cancelEffectOperation();
+    if (!connected()) {
+        return {{"ok", false}, {"error", tr("Daemon is not connected.")}};
+    }
+    QString path;
+    if (!localFilePath(fileUrl, &path)) {
+        return {{"ok", false}, {"error", tr("Only local files can be imported.")}};
+    }
+    const QString fileName = QFileInfo(path).fileName();
+    QByteArray bytes;
+    QString error;
+    // Read once before the trust warning so the file cannot change between warning and import.
+    if (!EffectFiles::readSourceFile(path, &bytes, &error)) {
+        return {{"ok", false}, {"fileName", fileName}, {"error", error}};
+    }
+    m_hasPendingImport = true;
+    m_pendingImportTrusted = false;
+    m_pendingImportBytes = std::move(bytes);
+    m_pendingImportFileName = fileName;
+    m_pendingImportId = EffectFiles::deriveIdFromPath(path);
+    return {{"ok", true}, {"fileName", m_pendingImportFileName}, {"id", m_pendingImportId}};
+}
+
+QVariantMap DaemonClient::acceptEffectImportTrust()
+{
+    if (!connected()) {
+        cancelEffectOperation();
+        return {{"state", "error"}, {"error", tr("Daemon is not connected.")}};
+    }
+    if (!m_hasPendingImport) {
+        return {{"state", "error"}, {"error", tr("No effect file is ready to import.")}};
+    }
+    m_pendingImportTrusted = true;
+    return submitEffectImport(m_pendingImportId, false);
+}
+
+QVariantMap DaemonClient::submitEffectImport(const QString &id, bool replace)
+{
+    if (!connected()) {
+        cancelEffectOperation();
+        return {{"state", "error"}, {"error", tr("Daemon is not connected.")}};
+    }
+    if (m_effectFileBusy) {
+        return {{"state", "busy"}};
+    }
+    if (!m_hasPendingImport || !m_pendingImportTrusted) {
+        return {{"state", "error"},
+                {"error", tr("Importing an effect requires explicit trust confirmation.")}};
+    }
+    if (id.size() > EffectFiles::MaxIdLength) {
+        return {{"state", "invalid_id"}, {"id", id},
+                {"error", tr("Effect ID is too long (at most %1 characters).").arg(EffectFiles::MaxIdLength)}};
+    }
+    if (!EffectFiles::validImportId(id)) {
+        return {{"state", "invalid_id"}, {"id", id},
+                {"error", tr("Invalid effect ID. Use ASCII letters, digits, '-' and '_', starting with a letter or digit.")}};
+    }
+
+    // Decide collisions from the structured catalog fields rather than translated error text.
+    bool bundled = false;
+    bool existingUser = false;
+    for (const auto &entry : std::as_const(m_effects)) {
+        const auto map = entry.toMap();
+        if (map.value("id").toString() == id) {
+            if (map.value("user").toBool()) {
+                existingUser = true;
+            } else {
+                bundled = true;
+            }
+        }
+    }
+    if (bundled) {
+        return {{"state", "bundled"}, {"id", id},
+                {"error", tr("'%1' is a bundled effect and cannot be replaced. Choose another ID.").arg(id)}};
+    }
+    if (!replace && existingUser) {
+        return {{"state", "exists"}, {"id", id},
+                {"error", tr("An effect with the ID '%1' already exists. Choose another ID or replace it.").arg(id)}};
+    }
+
+    m_effectFileBusy = true;
+    emit effectFileBusyChanged();
+    const quint64 generation = m_effectFileGeneration;
+    const QJsonObject params{
+        {"id", id},
+        {"data", QString::fromLatin1(m_pendingImportBytes.toBase64())},
+        {"trust", true},
+        {"replace", replace}
+    };
+    requestDetailed("effects.import", params,
+        [this, generation, id](const QJsonValue &, const QString &code, const QString &error) {
+            if (generation != m_effectFileGeneration) {
+                if (error.isEmpty() && connected()) {
+                    refreshEffects(id);
+                }
+                return;
+            }
+            if (error.isEmpty()) {
+                clearPendingImport();
+                refreshEffects(id, [this, generation, id] {
+                    if (generation != m_effectFileGeneration) {
+                        return;
+                    }
+                    m_effectFileBusy = false;
+                    emit effectFileBusyChanged();
+                    emit effectImportFinished(QStringLiteral("ok"), id, {});
+                });
+                return;
+            }
+            m_effectFileBusy = false;
+            emit effectFileBusyChanged();
+            if (code == QStringLiteral("effect_bundled")) {
+                if (connected()) {
+                    refreshEffects({});
+                }
+                emit effectImportFinished(
+                    QStringLiteral("bundled"), id,
+                    tr("'%1' is a bundled effect and cannot be replaced. Choose another ID.").arg(id));
+            } else if (code == QStringLiteral("effect_exists")) {
+                if (connected()) {
+                    refreshEffects({});
+                }
+                emit effectImportFinished(
+                    QStringLiteral("exists"), id,
+                    tr("An effect with the ID '%1' already exists. Choose another ID or replace it.").arg(id));
+            } else if (code == QStringLiteral("invalid_params") && !EffectFiles::validImportId(id)) {
+                emit effectImportFinished(QStringLiteral("invalid_id"), id, error);
+            } else {
+                clearPendingImport();
+                emit effectImportFinished(QStringLiteral("error"), id, error);
+            }
+        }, 5000);
+    return {{"state", "pending"}, {"id", id}};
+}
+
+QVariantMap DaemonClient::exportEffect(const QString &id, const QUrl &destinationUrl)
+{
+    cancelEffectOperation();
+    if (!connected()) {
+        return {{"state", "error"}, {"error", tr("Daemon is not connected.")}};
+    }
+    if (id.isEmpty()) {
+        return {{"state", "error"}, {"error", tr("Expected effect id.")}};
+    }
+    QString path;
+    if (!localFilePath(destinationUrl, &path)) {
+        return {{"state", "error"}, {"error", tr("Only local files can be exported.")}};
+    }
+    if (path.isEmpty() || path.endsWith('/')) {
+        return {{"state", "error"}, {"error", tr("Invalid destination path: %1").arg(path)}};
+    }
+
+    m_effectFileBusy = true;
+    emit effectFileBusyChanged();
+    const quint64 generation = m_effectFileGeneration;
+    requestDetailed("effects.export", {{"id", id}},
+        [this, generation, id, path]
+        (const QJsonValue &value, const QString &, const QString &error) {
+            if (generation != m_effectFileGeneration) {
+                return;
+            }
+            m_effectFileBusy = false;
+            emit effectFileBusyChanged();
+            if (!error.isEmpty()) {
+                emit effectExportFinished(QStringLiteral("error"), id, path, error);
+                return;
+            }
+            QByteArray bytes;
+            QString decodeError;
+            if (!EffectFiles::decodeBase64Source(value.toObject().value("data").toString(),
+                                                 &bytes, &decodeError)) {
+                emit effectExportFinished(QStringLiteral("error"), id, path, decodeError);
+                return;
+            }
+
+            // Always try a non-replacing write first so the window is the single place that
+            // asks before overwriting (e.g. after defaultSuffix adds ".qml").
+            QString writeError;
+            bool alreadyExists = false;
+            if (EffectFiles::writeExportFile(path, bytes, false, &writeError, {}, &alreadyExists)) {
+                emit effectExportFinished(QStringLiteral("ok"), id, path, {});
+                return;
+            }
+            if (!alreadyExists) {
+                emit effectExportFinished(QStringLiteral("error"), id, path, writeError);
+                return;
+            }
+
+            ExportTargetSnapshot snapshot;
+            QString statError;
+            auto state = snapshotExportTarget(path, &snapshot, &statError);
+            if (state == ExportTargetState::Missing) {
+                alreadyExists = false;
+                if (EffectFiles::writeExportFile(path, bytes, false, &writeError, {}, &alreadyExists)) {
+                    emit effectExportFinished(QStringLiteral("ok"), id, path, {});
+                    return;
+                }
+                if (!alreadyExists) {
+                    emit effectExportFinished(QStringLiteral("error"), id, path, writeError);
+                    return;
+                }
+                state = snapshotExportTarget(path, &snapshot, &statError);
+            }
+            if (state == ExportTargetState::Exists) {
+                m_hasPendingExport = true;
+                m_pendingExportId = id;
+                m_pendingExportPath = path;
+                m_pendingExportBytes = std::move(bytes);
+                m_pendingExportSnapshot = snapshot;
+                emit effectExportFinished(
+                    QStringLiteral("exists"), id, path,
+                    tr("The file '%1' already exists. Replace it?").arg(QFileInfo(path).fileName()));
+                return;
+            }
+            emit effectExportFinished(QStringLiteral("error"), id, path,
+                                      statError.isEmpty() ? writeError : statError);
+        }, 5000);
+    return {{"state", "pending"}, {"id", id}, {"path", path}};
+}
+
+QVariantMap DaemonClient::confirmExportOverwrite()
+{
+    if (!m_hasPendingExport) {
+        return {{"state", "error"}, {"error", tr("No effect export is pending.")}};
+    }
+    const QString id = m_pendingExportId;
+    const QString path = m_pendingExportPath;
+    const QByteArray bytes = m_pendingExportBytes;
+    const ExportTargetSnapshot expected = m_pendingExportSnapshot;
+
+    ExportTargetSnapshot current;
+    QString statError;
+    const auto state = snapshotExportTarget(path, &current, &statError);
+    if (state == ExportTargetState::IsDir || state == ExportTargetState::Error) {
+        clearPendingExport();
+        return {{"state", "error"}, {"id", id}, {"path", path}, {"error", statError}};
+    }
+
+    if (state == ExportTargetState::Exists) {
+        if (!expected.matches(current)) {
+            // Destination changed before Replace was clicked: re-snapshot and ask again.
+            m_pendingExportSnapshot = current;
+            return {{"state", "exists"}, {"id", id}, {"path", path},
+                    {"error", tr("The file '%1' changed after you selected it. Replace it?")
+                                  .arg(QFileInfo(path).fileName())}};
+        }
+        clearPendingExport();
+        QString writeError;
+        if (EffectFiles::writeExportFile(path, bytes, true, &writeError)) {
+            return {{"state", "ok"}, {"id", id}, {"path", path}};
+        }
+        return {{"state", "error"}, {"id", id}, {"path", path}, {"error", writeError}};
+    }
+
+    // Disappeared before Replace was clicked: publish atomically without replace.
+    QString writeError;
+    bool alreadyExists = false;
+    if (EffectFiles::writeExportFile(path, bytes, false, &writeError, {}, &alreadyExists)) {
+        clearPendingExport();
+        return {{"state", "ok"}, {"id", id}, {"path", path}};
+    }
+    if (alreadyExists) {
+        ExportTargetSnapshot raced;
+        QString raceStatError;
+        const auto raceState = snapshotExportTarget(path, &raced, &raceStatError);
+        if (raceState == ExportTargetState::Exists) {
+            m_pendingExportSnapshot = raced;
+            return {{"state", "exists"}, {"id", id}, {"path", path},
+                    {"error", tr("The file '%1' changed after you selected it. Replace it?")
+                                  .arg(QFileInfo(path).fileName())}};
+        }
+        clearPendingExport();
+        return {{"state", "error"}, {"id", id}, {"path", path},
+                {"error", raceStatError.isEmpty() ? writeError : raceStatError}};
+    }
+    clearPendingExport();
+    return {{"state", "error"}, {"id", id}, {"path", path}, {"error", writeError}};
+}
+
+QVariantMap DaemonClient::deleteEffect(const QString &id)
+{
+    cancelEffectOperation();
+    if (!connected()) {
+        return {{"state", "error"}, {"error", tr("Daemon is not connected.")}};
+    }
+    if (id.isEmpty()) {
+        return {{"state", "error"}, {"error", tr("Expected effect id.")}};
+    }
+    m_effectFileBusy = true;
+    emit effectFileBusyChanged();
+    const quint64 generation = m_effectFileGeneration;
+    requestDetailed("effects.delete", {{"id", id}},
+        [this, generation, id](const QJsonValue &, const QString &code, const QString &error) {
+            if (generation != m_effectFileGeneration) {
+                if (error.isEmpty() && connected()) {
+                    refreshEffects({});
+                }
+                return;
+            }
+            if (error.isEmpty()) {
+                refreshEffects({}, [this, generation, id] {
+                    if (generation != m_effectFileGeneration) {
+                        return;
+                    }
+                    m_effectFileBusy = false;
+                    emit effectFileBusyChanged();
+                    emit effectDeleteFinished(QStringLiteral("ok"), id, {});
+                });
+                return;
+            }
+            m_effectFileBusy = false;
+            emit effectFileBusyChanged();
+            emit effectDeleteFinished(code.isEmpty() ? QStringLiteral("error") : code, id, error);
+        }, 5000);
+    return {{"state", "pending"}, {"id", id}};
 }

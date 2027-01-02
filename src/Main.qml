@@ -74,87 +74,101 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+P"
         enabled: !win.editing && daemonClient.connected && !win.helpVisible && !profiles.menuVisible
+                 && !effectDialogs.dialogVisible
         onActivated: profiles.openMenu()
     }
     Shortcut {
+        sequence: "Ctrl+I"
+        enabled: !win.editing && daemonClient.connected && !win.helpVisible && !profiles.menuVisible
+                 && !effectDialogs.dialogVisible && win.page === "lights" && !daemonClient.effectFileBusy
+        onActivated: {
+            if (win.compact)
+                win.compactTab = "effects"
+            effectDialogs.openImportPicker()
+        }
+    }
+    Shortcut {
         sequences: ["?", "Shift+?"]
-        enabled: !win.typing && !profiles.menuVisible
+        enabled: !win.typing && !profiles.menuVisible && !effectDialogs.dialogVisible
         onActivated: win.helpVisible = !win.helpVisible
     }
     Shortcut {
         sequence: "Q"
-        enabled: !win.typing && !profiles.menuVisible
+        enabled: !win.typing && !profiles.menuVisible && !effectDialogs.dialogVisible
         onActivated: Qt.quit()
     }
     Shortcut {
         sequence: "Ctrl+G"
-        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canGroup
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
+                 && win.page === "lights" && editor.canGroup
         onActivated: editor.group()
     }
     Shortcut {
         sequence: "Ctrl+Shift+G"
-        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.canUngroup
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
+                 && win.page === "lights" && editor.canUngroup
         onActivated: editor.ungroup()
     }
     Shortcut {
         sequence: "G"
-        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
                  && daemonClient.connected && win.page === "lights"
         onActivated: editor.listView = editor.listView === "groups" ? "devices" : "groups"
     }
     Shortcut {
         sequence: "V"
         autoRepeat: false
-        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
                  && daemonClient.connected && win.page === "lights" && editor.canToggleVisibility
         onActivated: editor.toggleSelectionVisibility()
     }
     Shortcut {
         sequence: "Shift+V"
         autoRepeat: false
-        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
                  && daemonClient.connected && win.page === "lights" && editor.hasHidden
         onActivated: editor.showAll()
     }
     Shortcut {
         sequences: ["Meta+C", "Ctrl+C"]
         autoRepeat: false
-        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
                  && daemonClient.connected && win.page === "lights" && editor.canCopySize
         onActivated: editor.copySize()
     }
     Shortcut {
         sequences: ["Meta+V", "Ctrl+V"]
         autoRepeat: false
-        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
                  && daemonClient.connected && win.page === "lights" && editor.canPasteSize
         onActivated: editor.pasteSize(false)
     }
     Shortcut {
         sequences: ["Meta+Shift+V", "Ctrl+Shift+V"]
         autoRepeat: false
-        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
                  && daemonClient.connected && win.page === "lights" && editor.canPasteShape
         onActivated: editor.pasteSize(true)
     }
     Shortcut {
         sequence: "Ctrl+Z"
-        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
         onActivated: daemonClient.undoLayout()
     }
     Shortcut {
         sequence: "Ctrl+Shift+Z"
-        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible
+        enabled: !win.editing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
         onActivated: daemonClient.redoLayout()
     }
     Shortcut {
         sequence: "Escape"
-        enabled: win.helpVisible
+        enabled: win.helpVisible && !effectDialogs.dialogVisible
         onActivated: win.helpVisible = false
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && win.page === "lights" && editor.selected.length > 0
+        enabled: !win.typing && !profiles.menuVisible && !win.helpVisible && !effectDialogs.dialogVisible
+                 && win.page === "lights" && editor.selected.length > 0
         onActivated: editor.selected = ""
     }
 
@@ -467,30 +481,200 @@ ApplicationWindow {
                     width: lightsWorkspace.sidebarWidth
                     height: Math.min(lightsWorkspace.effectsIdealHeight, lightsWorkspace.effectsMaxHeight)
 
+                    property var effectsModel: []
+                    property string highlightedImportId: ""
+
+                    function effectRowKey(entry) {
+                        if (!entry)
+                            return ""
+                        return (entry.user ? "user:" : "bundled:")
+                            + (entry.error ? "broken:" : "ok:")
+                            + (entry.id || "") + ":" + (entry.path || "")
+                    }
+
+                    function isDescendant(item, ancestor) {
+                        let current = item
+                        while (current) {
+                            if (current === ancestor)
+                                return true
+                            current = current.parent
+                        }
+                        return false
+                    }
+
+                    function focusImportedEffect(effectId) {
+                        if (win.compact)
+                            win.compactTab = "effects"
+                        const list = effectsModel || []
+                        let target = list.findIndex(e => e.id === effectId && !!e.user)
+                        if (target < 0)
+                            target = list.findIndex(e => e.id === effectId)
+                        highlightedImportId = target >= 0 ? effectId : ""
+                        if (target >= 0) {
+                            effectList.currentIndex = target
+                            Qt.callLater(() => {
+                                if (effectList.currentIndex >= 0 && effectList.currentIndex < effectList.count)
+                                    effectList.positionViewAtIndex(effectList.currentIndex, ListView.Contain)
+                            })
+                        }
+                        effectList.forceActiveFocus(Qt.TabFocusReason)
+                    }
+
+                    function restoreEffectsFocus(focusedRowKey, focusedAction, target) {
+                        if (effectDialogs.dialogVisible || profiles.menuVisible || win.helpVisible)
+                            return
+                        if (focusedAction.length > 0 && focusedRowKey.length > 0
+                                && target >= 0 && target < effectList.count) {
+                            const entry = effectsModel[target]
+                            if (entry && effectRowKey(entry) === focusedRowKey) {
+                                let delegate = effectList.itemAtIndex(target)
+                                if (!delegate) {
+                                    effectList.positionViewAtIndex(target, ListView.Contain)
+                                    delegate = effectList.itemAtIndex(target)
+                                }
+                                const btn = delegate
+                                    ? (focusedAction === "export" ? delegate.exportAction
+                                       : focusedAction === "delete" ? delegate.deleteAction : null)
+                                    : null
+                                if (btn && btn.visible && btn.enabled) {
+                                    btn.forceActiveFocus(Qt.TabFocusReason)
+                                    return
+                                }
+                            }
+                        }
+                        effectList.forceActiveFocus(Qt.TabFocusReason)
+                    }
+
+                    // Replacing daemonClient.effects resets ListView; restore the row and focus.
+                    function syncEffectsModel() {
+                        const oldList = effectsModel || []
+                        const oldIdx = effectList.currentIndex
+                        let oldEntry = (oldIdx >= 0 && oldIdx < oldList.length) ? oldList[oldIdx] : null
+                        const focusedItem = win.activeFocusItem
+                        const hadFocus = effectList.activeFocus || isDescendant(focusedItem, effectList)
+                        let focusedRowKey = ""
+                        let focusedAction = ""
+                        if (focusedItem && isDescendant(focusedItem, effectList)) {
+                            let cur = focusedItem
+                            while (cur && cur !== effectList) {
+                                if (cur.rowKey !== undefined) {
+                                    focusedRowKey = cur.rowKey
+                                    if (cur.exportAction && isDescendant(focusedItem, cur.exportAction))
+                                        focusedAction = "export"
+                                    else if (cur.deleteAction && isDescendant(focusedItem, cur.deleteAction))
+                                        focusedAction = "delete"
+                                    if (cur.modelData)
+                                        oldEntry = cur.modelData
+                                    break
+                                }
+                                cur = cur.parent
+                            }
+                        }
+                        const next = daemonClient.effects || []
+                        effectsModel = next
+                        if (highlightedImportId.length > 0
+                                && !next.some(e => e.id === highlightedImportId && !!e.user)) {
+                            highlightedImportId = ""
+                        }
+                        let target = -1
+                        if (oldEntry) {
+                            const oldKey = focusedRowKey.length > 0 ? focusedRowKey : effectRowKey(oldEntry)
+                            target = next.findIndex(e => effectRowKey(e) === oldKey)
+                            if (target < 0)
+                                target = next.findIndex(e => e.id === oldEntry.id && !!e.user === !!oldEntry.user)
+                            if (target < 0 && next.length > 0)
+                                target = Math.max(0, Math.min(oldIdx, next.length - 1))
+                        } else if (next.length > 0) {
+                            target = 0
+                        }
+                        effectList.currentIndex = target
+                        if (hadFocus && focusedAction.length > 0 && effectList.visible && effectList.count > 0)
+                            effectList.forceLayout()
+                        if (oldEntry && target >= 0) {
+                            Qt.callLater(() => {
+                                if (effectList.currentIndex >= 0 && effectList.currentIndex < effectList.count)
+                                    effectList.positionViewAtIndex(effectList.currentIndex, ListView.Contain)
+                            })
+                        }
+                        if (hadFocus && !effectDialogs.dialogVisible && !profiles.menuVisible && !win.helpVisible)
+                            restoreEffectsFocus(focusedRowKey, focusedAction, target)
+                    }
+
+                    Component.onCompleted: syncEffectsModel()
+
+                    Connections {
+                        target: daemonClient
+                        function onEffectsChanged() {
+                            effectsPanel.syncEffectsModel()
+                        }
+                        function onChanged() {
+                            if (!daemonClient.connected)
+                                effectsPanel.highlightedImportId = ""
+                        }
+                    }
+
                     ColumnLayout {
                         anchors.fill: parent
                         spacing: 0
 
                         RowLayout {
                             id: effectsHeader
-                            visible: !win.compact
                             Layout.fillWidth: true
                             Layout.leftMargin: 14
-                            Layout.rightMargin: 14
-                            Layout.topMargin: 12
+                            Layout.rightMargin: win.compact ? 12 : 10
+                            Layout.topMargin: win.compact ? 6 : 8
                             Layout.bottomMargin: 4
+                            spacing: 6
                             Label {
                                 text: qsTr("Effects")
                                 color: theme.secondaryText
                                 font.pixelSize: 11
                                 font.bold: true
                                 font.capitalization: Font.AllUppercase
-                                Layout.fillWidth: true
                             }
                             Label {
                                 text: String(daemonClient.effects.length)
                                 color: theme.secondaryText
                                 font.pixelSize: 11
+                            }
+                            Item { Layout.fillWidth: true }
+                            Button {
+                                id: importEffectButton
+                                objectName: "importEffectButton"
+                                flat: true
+                                focusPolicy: Qt.StrongFocus
+                                enabled: daemonClient.connected && !daemonClient.effectFileBusy
+                                topInset: 0
+                                bottomInset: 0
+                                leftInset: 0
+                                rightInset: 0
+                                topPadding: 0
+                                bottomPadding: 0
+                                leftPadding: 8
+                                rightPadding: 8
+                                implicitHeight: win.compact ? 26 : 22
+                                text: qsTr("Import")
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Import effect")
+                                Keys.onReturnPressed: click()
+                                Keys.onEnterPressed: click()
+                                onClicked: effectDialogs.openImportPicker()
+                                background: Rectangle {
+                                    radius: Math.max(4, theme.radius)
+                                    color: parent.enabled && (parent.hovered || parent.visualFocus)
+                                        ? theme.surface : "transparent"
+                                    border.width: parent.visualFocus ? 2 : 1
+                                    border.color: parent.visualFocus ? theme.accent : theme.border
+                                    opacity: parent.enabled ? 1.0 : 0.55
+                                }
+                                contentItem: Label {
+                                    text: parent.text
+                                    textFormat: Text.PlainText
+                                    color: parent.enabled ? theme.foreground : theme.secondaryText
+                                    font.pixelSize: 12
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
                             }
                         }
 
@@ -510,7 +694,7 @@ ApplicationWindow {
                                 spacing: 2
                                 // Rows differ in height; creating them all keeps contentHeight exact.
                                 cacheBuffer: 10000
-                                model: daemonClient.effects
+                                model: effectsPanel.effectsModel
                                 activeFocusOnTab: true
                                 Keys.onPressed: event => {
                                     if (event.key === Qt.Key_J) {
@@ -521,56 +705,317 @@ ApplicationWindow {
                                         event.accepted = true
                                     } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                                         if (currentIndex >= 0 && currentIndex < model.length && !model[currentIndex].error) {
+                                            effectsPanel.highlightedImportId = ""
                                             editor.selected = ""
                                             daemonClient.selectEffect(model[currentIndex].id)
                                         }
                                         event.accepted = true
+                                    } else if (event.key === Qt.Key_E && event.modifiers === Qt.NoModifier) {
+                                        if (currentIndex >= 0 && currentIndex < model.length && !model[currentIndex].error)
+                                            effectDialogs.openExportPicker(model[currentIndex])
+                                        event.accepted = true
+                                    } else if ((event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace)
+                                               && event.modifiers === Qt.NoModifier) {
+                                        if (currentIndex >= 0 && currentIndex < model.length && model[currentIndex].user)
+                                            effectDialogs.openDeleteDialog(model[currentIndex])
+                                        event.accepted = true
                                     }
                                 }
-                                delegate: ItemDelegate {
+                                delegate: Rectangle {
+                                    id: effectRow
                                     required property var modelData
                                     required property int index
+                                    readonly property bool isBroken: !!(modelData.error && modelData.error.length > 0)
+                                    readonly property bool isUser: !!modelData.user
+                                    readonly property bool isActive: !isBroken && daemonClient.effect.id === modelData.id
+                                    readonly property bool isCurrent: effectList.currentIndex === index
+                                    readonly property bool isImported: !isBroken && isUser
+                                        && effectsPanel.highlightedImportId === modelData.id
+                                    readonly property string rowKey: effectsPanel.effectRowKey(modelData)
+                                    readonly property Item exportAction: exportButton
+                                    readonly property Item deleteAction: deleteButton
+                                    readonly property string displayName: daemonClient.sanitizeDisplayText(
+                                        win.dynamicText(modelData.name) || (modelData.id || ""))
+                                    readonly property bool rowHovered: selectButton.hovered
+                                        || exportButton.hovered || deleteButton.hovered
+
+                                    objectName: (isUser ? "effectRow-user-" : "effectRow-bundled-") + (modelData.id || "")
                                     width: ListView.view.width
-                                    height: modelData.error ? 48 : 30
-                                    padding: 0
-                                    leftPadding: 10
-                                    rightPadding: 10
-                                    highlighted: daemonClient.effect.id === modelData.id
-                                    enabled: !modelData.error
-                                    Accessible.name: win.dynamicText(modelData.name)
-                                    background: Rectangle {
-                                        color: parent.highlighted ? theme.selection
-                                            : (parent.hovered ? theme.surface : "transparent")
-                                        radius: Math.max(4, theme.radius)
-                                        border.width: effectList.activeFocus
-                                            && effectList.currentIndex === index ? 2 : 0
-                                        border.color: theme.accent
-                                    }
-                                    contentItem: ColumnLayout {
-                                        spacing: 1
-                                        Label {
-                                            objectName: "effectName-" + modelData.id
-                                            text: win.dynamicText(modelData.name)
-                                            color: parent.parent.highlighted ? theme.accentText : theme.foreground
-                                            font.bold: parent.parent.highlighted
-                                            font.pixelSize: 13
-                                            elide: Text.ElideRight
+                                    height: isBroken ? 48 : 30
+                                    radius: Math.max(4, theme.radius)
+                                    color: isActive ? theme.selection
+                                        : (isImported ? Qt.alpha(theme.accent, 0.16)
+                                            : (rowHovered ? theme.surface : "transparent"))
+                                    border.width: (effectList.activeFocus && isCurrent) ? 2 : (isImported ? 1 : 0)
+                                    border.color: theme.accent
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        spacing: 2
+
+                                        Button {
+                                            id: selectButton
+                                            objectName: (effectRow.isUser ? "effectSelect-user-" : "effectSelect-bundled-")
+                                                + (effectRow.modelData.id || "")
                                             Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            flat: true
+                                            focusPolicy: Qt.NoFocus
+                                            enabled: !effectRow.isBroken
+                                            topInset: 0
+                                            bottomInset: 0
+                                            leftInset: 0
+                                            rightInset: 0
+                                            topPadding: 0
+                                            bottomPadding: 0
+                                            leftPadding: 8
+                                            rightPadding: 4
+                                            Accessible.name: effectRow.isUser
+                                                ? qsTr("%1 · %2").arg(effectRow.displayName).arg(qsTr("User"))
+                                                : effectRow.displayName
+                                            background: Item {}
+                                            contentItem: ColumnLayout {
+                                                spacing: 1
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 5
+                                                    Label {
+                                                        objectName: "effectName-" + (effectRow.modelData.id || "")
+                                                        text: effectRow.displayName
+                                                        textFormat: Text.PlainText
+                                                        color: effectRow.isActive ? theme.accentText
+                                                            : (effectRow.isBroken ? theme.secondaryText : theme.foreground)
+                                                        font.bold: effectRow.isActive
+                                                        font.pixelSize: 13
+                                                        elide: Text.ElideRight
+                                                        maximumLineCount: 1
+                                                        horizontalAlignment: Text.AlignLeft
+                                                        Layout.fillWidth: true
+                                                        Layout.minimumWidth: 0
+                                                    }
+                                                    Rectangle {
+                                                        objectName: effectRow.isUser
+                                                            ? ("effectUserBadge-" + (effectRow.modelData.id || "")) : ""
+                                                        visible: effectRow.isUser
+                                                        radius: Math.max(3, theme.radius - 1)
+                                                        color: effectRow.isActive ? Qt.alpha(theme.accent, 0.2) : theme.surface
+                                                        border.width: 1
+                                                        border.color: effectRow.isImported ? theme.accent : theme.border
+                                                        implicitWidth: userBadgeLabel.implicitWidth + 8
+                                                        implicitHeight: userBadgeLabel.implicitHeight + 2
+                                                        Label {
+                                                            id: userBadgeLabel
+                                                            anchors.centerIn: parent
+                                                            text: qsTr("User")
+                                                            textFormat: Text.PlainText
+                                                            color: effectRow.isActive || effectRow.isImported
+                                                                ? theme.accentText : theme.secondaryText
+                                                            font.pixelSize: 10
+                                                            font.bold: true
+                                                        }
+                                                    }
+                                                }
+                                                Label {
+                                                    visible: effectRow.isBroken
+                                                    text: qsTr("Effect error: %1").arg(
+                                                        daemonClient.sanitizeDisplayText(win.errorText(effectRow.modelData.error)))
+                                                    textFormat: Text.PlainText
+                                                    color: theme.error
+                                                    font.pixelSize: 11
+                                                    elide: Text.ElideRight
+                                                    maximumLineCount: 1
+                                                    horizontalAlignment: Text.AlignLeft
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+                                            onClicked: {
+                                                effectList.currentIndex = effectRow.index
+                                                effectsPanel.highlightedImportId = ""
+                                                editor.selected = ""
+                                                daemonClient.selectEffect(effectRow.modelData.id)
+                                            }
                                         }
-                                        Label {
-                                            visible: !!modelData.error
-                                            text: qsTr("Effect error: %1").arg(win.errorText(modelData.error))
-                                            color: theme.error
-                                            font.pixelSize: 11
-                                            elide: Text.ElideRight
-                                            maximumLineCount: 1
-                                            Layout.fillWidth: true
+
+                                        Button {
+                                            id: exportButton
+                                            objectName: (effectRow.isUser ? "effectExport-user-" : "effectExport-bundled-")
+                                                + (effectRow.modelData.id || "")
+                                            visible: !effectRow.isBroken
+                                            enabled: daemonClient.connected && !daemonClient.effectFileBusy
+                                            flat: true
+                                            focusPolicy: effectRow.isCurrent ? Qt.StrongFocus : Qt.ClickFocus
+                                            activeFocusOnTab: effectRow.isCurrent
+                                            topInset: 0
+                                            bottomInset: 0
+                                            leftInset: 0
+                                            rightInset: 0
+                                            padding: 0
+                                            implicitWidth: win.compact ? 28 : 24
+                                            implicitHeight: win.compact ? 28 : 24
+                                            Layout.alignment: Qt.AlignVCenter
+                                            Layout.rightMargin: effectRow.isUser ? 0 : 3
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: qsTr("Export %1").arg(effectRow.displayName)
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Export effect")
+                                            Keys.onReturnPressed: click()
+                                            Keys.onEnterPressed: click()
+                                            onClicked: {
+                                                effectList.currentIndex = effectRow.index
+                                                effectDialogs.openExportPicker(effectRow.modelData)
+                                            }
+                                            background: Rectangle {
+                                                radius: Math.max(4, theme.radius)
+                                                color: exportButton.hovered ? theme.selection : "transparent"
+                                                border.width: exportButton.visualFocus ? 2 : 0
+                                                border.color: theme.accent
+                                            }
+                                            contentItem: Item {
+                                                implicitWidth: 14
+                                                implicitHeight: 14
+                                                readonly property color strokeColor: exportButton.hovered || exportButton.visualFocus
+                                                    ? theme.foreground
+                                                    : (effectRow.isActive ? theme.accentText : theme.secondaryText)
+                                                Item {
+                                                    anchors.centerIn: parent
+                                                    width: 14
+                                                    height: 14
+                                                    // Upward arrow shaft
+                                                    Rectangle {
+                                                        x: 6.2
+                                                        y: 2
+                                                        width: 1.6
+                                                        height: 7
+                                                        radius: 0.8
+                                                        color: parent.parent.strokeColor
+                                                    }
+                                                    // Arrowhead
+                                                    Rectangle {
+                                                        x: 3.3
+                                                        y: 3.5
+                                                        width: 4.6
+                                                        height: 1.6
+                                                        radius: 0.8
+                                                        rotation: -45
+                                                        color: parent.parent.strokeColor
+                                                        antialiasing: true
+                                                    }
+                                                    Rectangle {
+                                                        x: 6.1
+                                                        y: 3.5
+                                                        width: 4.6
+                                                        height: 1.6
+                                                        radius: 0.8
+                                                        rotation: 45
+                                                        color: parent.parent.strokeColor
+                                                        antialiasing: true
+                                                    }
+                                                    // Tray base and sides
+                                                    Rectangle {
+                                                        x: 2
+                                                        y: 11
+                                                        width: 10
+                                                        height: 1.6
+                                                        radius: 0.8
+                                                        color: parent.parent.strokeColor
+                                                    }
+                                                    Rectangle {
+                                                        x: 2
+                                                        y: 8
+                                                        width: 1.6
+                                                        height: 4.6
+                                                        radius: 0.8
+                                                        color: parent.parent.strokeColor
+                                                    }
+                                                    Rectangle {
+                                                        x: 10.4
+                                                        y: 8
+                                                        width: 1.6
+                                                        height: 4.6
+                                                        radius: 0.8
+                                                        color: parent.parent.strokeColor
+                                                    }
+                                                }
+                                            }
                                         }
-                                    }
-                                    onClicked: {
-                                        effectList.currentIndex = index
-                                        editor.selected = ""
-                                        daemonClient.selectEffect(modelData.id)
+
+                                        // Sibling of selectButton so broken user effects stay deletable.
+                                        Button {
+                                            id: deleteButton
+                                            objectName: effectRow.isUser
+                                                ? ("effectDelete-user-" + (effectRow.modelData.id || "")) : ""
+                                            visible: effectRow.isUser
+                                            enabled: daemonClient.connected && !daemonClient.effectFileBusy
+                                            flat: true
+                                            focusPolicy: effectRow.isCurrent ? Qt.StrongFocus : Qt.ClickFocus
+                                            activeFocusOnTab: effectRow.isCurrent
+                                            topInset: 0
+                                            bottomInset: 0
+                                            leftInset: 0
+                                            rightInset: 0
+                                            padding: 0
+                                            implicitWidth: win.compact ? 28 : 24
+                                            implicitHeight: win.compact ? 28 : 24
+                                            Layout.alignment: Qt.AlignVCenter
+                                            Layout.rightMargin: 3
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: qsTr("Delete %1").arg(effectRow.displayName)
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: qsTr("Delete effect")
+                                            Keys.onReturnPressed: click()
+                                            Keys.onEnterPressed: click()
+                                            onClicked: {
+                                                effectList.currentIndex = effectRow.index
+                                                effectDialogs.openDeleteDialog(effectRow.modelData)
+                                            }
+                                            background: Rectangle {
+                                                radius: Math.max(4, theme.radius)
+                                                color: deleteButton.hovered ? theme.selection : "transparent"
+                                                border.width: deleteButton.visualFocus ? 2 : 0
+                                                border.color: theme.accent
+                                            }
+                                            contentItem: Item {
+                                                implicitWidth: 14
+                                                implicitHeight: 14
+                                                readonly property color strokeColor: deleteButton.hovered || deleteButton.visualFocus
+                                                    ? theme.error
+                                                    : (effectRow.isActive ? theme.accentText : theme.secondaryText)
+                                                Item {
+                                                    anchors.centerIn: parent
+                                                    width: 14
+                                                    height: 14
+                                                    // Lid handle
+                                                    Rectangle {
+                                                        x: 5
+                                                        y: 1.5
+                                                        width: 4
+                                                        height: 1.5
+                                                        radius: 0.75
+                                                        color: parent.parent.strokeColor
+                                                    }
+                                                    // Lid bar
+                                                    Rectangle {
+                                                        x: 2
+                                                        y: 3.5
+                                                        width: 10
+                                                        height: 1.5
+                                                        radius: 0.75
+                                                        color: parent.parent.strokeColor
+                                                    }
+                                                    // Bin body
+                                                    Rectangle {
+                                                        x: 3
+                                                        y: 5
+                                                        width: 8
+                                                        height: 7.5
+                                                        radius: 1.5
+                                                        color: "transparent"
+                                                        border.width: 1.4
+                                                        border.color: parent.parent.strokeColor
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1848,6 +2293,20 @@ ApplicationWindow {
                 compact: win.compact
                 selectedDeviceId: win.setupDeviceId
                 onSelectDevice: deviceId => win.setupDeviceId = deviceId
+            }
+        }
+
+        EffectFileDialogs {
+            id: effectDialogs
+            objectName: "effectDialogs"
+            compact: win.compact
+            errorText: win.errorText
+            dynamicText: win.dynamicText
+            onEffectImported: effectId => effectsPanel.focusImportedEffect(effectId)
+            onEffectDeleted: effectId => {
+                if (effectsPanel.highlightedImportId === effectId)
+                    effectsPanel.highlightedImportId = ""
+                effectList.forceActiveFocus(Qt.TabFocusReason)
             }
         }
 

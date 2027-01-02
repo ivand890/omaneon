@@ -842,6 +842,10 @@ Applying a profile, seeing the count change or observing a switch to another
 profile cancels any drag, drops queued lighting edits and layout history and
 refreshes the setup, ignoring older replies.
 Saving a new profile in the window preserves layout history.
+The window also drives `effects.import`, `effects.export` and `effects.delete`
+over the control socket (with a 5000 ms timeout), pinning read bytes before
+the per-import trust warning, refreshing `effects.list` immediately after an
+import or delete, and preserving the effect list's current row and focus.
 The window subscribes to canvas frames while it is visible and unsubscribes when it
 is hidden, minimized or closed. Parameter controls coalesce edits every 60 ms on the C++ client. CLI status emits a single object containing `running: true`
 and the status fields, or `{"running":false}` when no daemon is listening.
